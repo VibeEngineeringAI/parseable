@@ -706,6 +706,7 @@ pub fn flatten_request<S: RowSink + ?Sized>(
                     Item::Scope(scope, url) => {
                         scope_fields = scope_span_fields(scope.as_ref());
                         scope_url = url;
+                        sink.trace_scope();
                     }
                     Item::Record(child) => {
                         let span: Span = decode_leaf(body, &child, names, max_record)?;

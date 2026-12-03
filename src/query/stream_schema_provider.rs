@@ -463,7 +463,7 @@ pub(super) struct SmallFileCacheSettings {
 }
 
 impl SmallFileCacheSettings {
-    fn from_server() -> Self {
+    fn compute_from_server() -> Self {
         let mode = PARSEABLE.options.mode;
         let force_stat = std::env::var("P_LOCAL_PARQUET_CACHE_VALIDATE")
             .is_ok_and(|value| value.eq_ignore_ascii_case("stat"));
@@ -482,6 +482,20 @@ impl SmallFileCacheSettings {
             budget,
             enabled: PARSEABLE.options.small_file_cache_enabled,
             local_validation,
+        }
+    }
+
+    /// Cached server small-file cache settings. Avoids per-query libc env
+    /// locks and blocking cgroup memory reads on Tokio worker threads.
+    fn from_server() -> Self {
+        #[cfg(test)]
+        {
+            Self::compute_from_server()
+        }
+        #[cfg(not(test))]
+        {
+            static CACHED: std::sync::OnceLock<SmallFileCacheSettings> = std::sync::OnceLock::new();
+            *CACHED.get_or_init(Self::compute_from_server)
         }
     }
 }

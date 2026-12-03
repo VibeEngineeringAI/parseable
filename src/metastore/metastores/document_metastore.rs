@@ -1101,7 +1101,9 @@ impl Metastore for $name {
             .put_object(&path, to_bytes(obj), tenant_id)
             .await;
         // Invalidate even on error: a failed PUT may still have landed.
-        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
+        // Only stream.json changed; keep untouched historical manifests cached.
+        crate::metastore::metadata_cache::METADATA_CACHE
+            .invalidate_stream_metadata(stream_name, tenant_id);
         Ok(result?)
     }
 
@@ -1261,7 +1263,11 @@ impl Metastore for $name {
         let encoded = encode_manifest_blocking(manifest).await?;
 
         let result = self.storage.put_object(&path, encoded, tenant_id).await;
-        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_manifest(
+            stream_name,
+            tenant_id,
+            path.as_str(),
+        );
         Ok(result?)
     }
 
@@ -1276,7 +1282,11 @@ impl Metastore for $name {
         let path = partition_path(stream_name, lower_bound, upper_bound, tenant_id)
             .join(&manifest_file_name);
         let result = self.storage.delete_object(&path, tenant_id).await;
-        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream(stream_name, tenant_id);
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_manifest(
+            stream_name,
+            tenant_id,
+            path.as_str(),
+        );
         Ok(result?)
     }
 

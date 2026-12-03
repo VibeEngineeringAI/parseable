@@ -668,6 +668,23 @@ impl ObjectStorage for Gcs {
         super::object_storage::get_cloud_metadata(self.client.as_ref(), path).await
     }
 
+    async fn get_metadata_if_none_match(
+        &self,
+        path: &RelativePath,
+        if_none_match: &str,
+        _tenant_id: &Option<String>,
+    ) -> Result<
+        super::object_storage::ConditionalGetMetadata,
+        super::object_storage::ConditionalMetadataError,
+    > {
+        super::object_storage::get_cloud_metadata_if_none_match(
+            self.client.as_ref(),
+            path,
+            if_none_match,
+        )
+        .await
+    }
+
     async fn put_metadata_conditional(
         &self,
         path: &RelativePath,

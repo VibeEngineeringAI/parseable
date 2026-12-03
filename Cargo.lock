@@ -4845,6 +4845,7 @@ dependencies = [
  "itertools 0.15.0",
  "lazy_static",
  "libc",
+ "memchr",
  "num_cpus",
  "object_store",
  "once_cell",

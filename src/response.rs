@@ -40,7 +40,15 @@ impl QueryResponse {
     /// serde's scalar conversions and null filling through a streaming visitor;
     /// complex schemas keep the original conversion path.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, QueryError> {
-        if self.fill_null
+        self.to_json_bytes_with_suffix(&[])
+    }
+
+    /// Like [`Self::to_json_bytes`], appending `suffix` (e.g. `b"\n"` for NDJSON)
+    /// before finalizing buffer capacity so `shrink_to_fit()` + `push(b'\n')`
+    /// never causes a second full-buffer reallocation and memcpy.
+    pub fn to_json_bytes_with_suffix(&self, suffix: &[u8]) -> Result<Vec<u8>, QueryError> {
+        let fill_null = self.fill_null && !self.fields.is_empty();
+        if fill_null
             || self
                 .records
                 .iter()
@@ -51,9 +59,11 @@ impl QueryResponse {
                 .iter()
                 .all(|batch| can_transcode_flat_json(batch.schema().fields()))
             {
-                return self.to_flat_json_bytes();
+                return self.to_flat_json_bytes_with_suffix(suffix);
             }
-            return Ok(serde_json::to_vec(&self.to_json()?)?);
+            let mut bytes = serde_json::to_vec(&self.to_json()?)?;
+            bytes.extend_from_slice(suffix);
+            return Ok(bytes);
         }
 
         debug!("Returning query results");
@@ -73,18 +83,34 @@ impl QueryResponse {
         if self.with_fields {
             bytes.push(b'}');
         }
+        bytes.extend_from_slice(suffix);
         Ok(bytes)
+    }
+
+    #[cfg(test)]
+    fn write_flat_records(&self) -> Result<Option<Vec<u8>>, QueryError> {
+        self.write_flat_records_with_suffix(&[])
+    }
+
+    #[cfg(test)]
+    fn transcode_arrow_json(&self) -> Result<Vec<u8>, QueryError> {
+        self.transcode_arrow_json_with_suffix(&[])
+    }
+
+    #[cfg(test)]
+    fn transcode_flat_records(&self, json: &[u8]) -> Result<Vec<u8>, QueryError> {
+        self.transcode_flat_records_with_suffix(json, &[])
     }
 
     /// Keep serde's existing scalar conversions while writing rows without
     /// allocating a Value tree or owned map keys and strings for each record.
-    fn to_flat_json_bytes(&self) -> Result<Vec<u8>, QueryError> {
+    fn to_flat_json_bytes_with_suffix(&self, suffix: &[u8]) -> Result<Vec<u8>, QueryError> {
         debug!("Returning query results");
-        match self.write_flat_records()? {
+        match self.write_flat_records_with_suffix(suffix)? {
             Some(bytes) => Ok(bytes),
             // The document transcode turns any unparsable scalar into an empty
             // record list; rerun it so failures keep exactly that result.
-            None => self.transcode_arrow_json(),
+            None => self.transcode_arrow_json_with_suffix(suffix),
         }
     }
 
@@ -96,7 +122,7 @@ impl QueryResponse {
     /// (`Timestamp(_, None)`) copy pure-ASCII output directly without serde
     /// re-parsing; `Float16`/`Float32` keep the legacy scalar round-trip.
     /// Returns `None` when a transcoded scalar fails to parse.
-    fn write_flat_records(&self) -> Result<Option<Vec<u8>>, QueryError> {
+    fn write_flat_records_with_suffix(&self, suffix: &[u8]) -> Result<Option<Vec<u8>>, QueryError> {
         let fields = if self.fill_null {
             self.fields.as_slice()
         } else {
@@ -219,6 +245,7 @@ impl QueryResponse {
         if self.with_fields {
             bytes.push(b'}');
         }
+        bytes.extend_from_slice(suffix);
         // The old transcode reserved about the response size up front; don't
         // keep a mostly unused doubled buffer alive while it is sent.
         if bytes.capacity() - bytes.len() > bytes.len() / 4 {
@@ -229,7 +256,7 @@ impl QueryResponse {
 
     /// Write Arrow's JSON document, then transcode it. This was the flat path
     /// before typed row writing and still defines its failure behavior.
-    fn transcode_arrow_json(&self) -> Result<Vec<u8>, QueryError> {
+    fn transcode_arrow_json_with_suffix(&self, suffix: &[u8]) -> Result<Vec<u8>, QueryError> {
         let mut writer = arrow_json::ArrayWriter::new(Vec::new());
         for batch in &self.records {
             writer.write(batch).map_err(anyhow::Error::from)?;
@@ -237,10 +264,14 @@ impl QueryResponse {
         writer.finish().map_err(anyhow::Error::from)?;
         let json = writer.into_inner();
 
-        self.transcode_flat_records(&json)
+        self.transcode_flat_records_with_suffix(&json, suffix)
     }
 
-    fn transcode_flat_records(&self, json: &[u8]) -> Result<Vec<u8>, QueryError> {
+    fn transcode_flat_records_with_suffix(
+        &self,
+        json: &[u8],
+        suffix: &[u8],
+    ) -> Result<Vec<u8>, QueryError> {
         let fields = if self.fill_null {
             self.fields.as_slice()
         } else {
@@ -262,7 +293,7 @@ impl QueryResponse {
             state.bytes.extend_from_slice(b",\"records\":");
         }
         let records_start = state.bytes.len();
-        state.bytes.reserve(json.len());
+        state.bytes.reserve(json.len() + suffix.len());
         let mut deserializer = serde_json::Deserializer::from_slice(json);
         let parsed = FlatRowsSeed { state: &mut state }
             .deserialize(&mut deserializer)
@@ -276,6 +307,7 @@ impl QueryResponse {
         if self.with_fields {
             state.bytes.push(b'}');
         }
+        state.bytes.extend_from_slice(suffix);
         Ok(state.bytes)
     }
 
@@ -1879,5 +1911,42 @@ mod tests {
         )])
         .unwrap();
         assert_flat_matches_legacy(vec![batch], vec!["d".into(), "missing".into()]);
+    }
+
+    #[test]
+    fn streaming_suffix_and_empty_fields_fill_null_match_legacy() {
+        use arrow_array::{Int64Array, StringArray, StructArray};
+        use arrow_schema::Fields;
+
+        let inner_fields = Fields::from(vec![
+            Arc::new(Field::new("a", DataType::Int64, true)),
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+        ]);
+        let struct_arr = StructArray::new(
+            inner_fields.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("x"), Some("y")])) as ArrayRef,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef),
+            ("nested", Arc::new(struct_arr) as ArrayRef),
+        ])
+        .unwrap();
+
+        let resp = QueryResponse {
+            records: vec![batch],
+            fields: Vec::new(),
+            fill_null: true,
+            with_fields: false,
+        };
+        let with_nl = resp.to_json_bytes_with_suffix(b"\n").unwrap();
+        let expected = format!(
+            "{}\n",
+            serde_json::to_string(&resp.to_json().unwrap()).unwrap()
+        );
+        assert_eq!(with_nl, expected.as_bytes());
     }
 }

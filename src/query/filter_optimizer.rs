@@ -62,14 +62,15 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, exec_err, internal_err, plan_err,
 };
-use datafusion::logical_expr::expr::{Cast, ScalarFunction};
+use datafusion::logical_expr::expr::{BinaryExpr, Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
+    ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use memchr::memchr2;
 use once_cell::sync::{Lazy, OnceCell};
 use regex::{Regex, RegexBuilder};
 
@@ -211,6 +212,24 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
             return Ok(Transformed::no(Expr::Like(like)));
         }
 
+        // Rewrite letter-free exact `ILIKE 'literal'` / `NOT ILIKE 'literal'`
+        // (no wildcards and no ASCII/Unicode case-folding letters) to `=` / `!=`
+        // so Parquet bloom filters and min/max row-group pruning activate.
+        if let Some(literal) = extract_case_invariant_exact_literal(pattern)
+            && let Some(scalar) = string_scalar_for_type(&expr_type, literal)
+        {
+            let op = if like.negated {
+                Operator::NotEq
+            } else {
+                Operator::Eq
+            };
+            return Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                like.expr,
+                op,
+                Box::new(Expr::Literal(scalar, None)),
+            ))));
+        }
+
         let Ok(matcher) = get_or_compile_matcher(pattern) else {
             // If regex compilation fails (e.g. adversarial multi-MB pattern),
             // defer to DataFusion's standard runtime error path without mutating `like.expr`.
@@ -291,6 +310,57 @@ fn is_supported_string_type(dt: &DataType) -> bool {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         ),
         _ => false,
+    }
+}
+
+/// If `pattern` has no wildcards (unescaped `%` or `_`) and every character in
+/// the unescaped literal is a non-alphabetic ASCII byte (guaranteed case-folding
+/// invariant across all Unicode scalar values), returns the exact literal string.
+fn extract_case_invariant_exact_literal(pattern: &str) -> Option<String> {
+    if !pattern.is_ascii() {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    if !bytes.contains(&b'\\') {
+        if bytes
+            .iter()
+            .any(|&b| b == b'%' || b == b'_' || b.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        return Some(pattern.to_owned());
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ch = if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                // Trailing unescaped backslash: let standard LIKE/regex decide.
+                return None;
+            }
+            bytes[i]
+        } else if b == b'%' || b == b'_' {
+            return None;
+        } else {
+            b
+        };
+        if ch.is_ascii_alphabetic() {
+            return None;
+        }
+        out.push(ch as char);
+        i += 1;
+    }
+    Some(out)
+}
+
+fn string_scalar_for_type(dt: &DataType, value: String) -> Option<ScalarValue> {
+    match dt {
+        DataType::Utf8 => Some(ScalarValue::Utf8(Some(value))),
+        DataType::LargeUtf8 => Some(ScalarValue::LargeUtf8(Some(value))),
+        DataType::Utf8View => Some(ScalarValue::Utf8View(Some(value))),
+        _ => None,
     }
 }
 
@@ -713,7 +783,7 @@ impl CompiledMatcher {
                         false
                     } else {
                         let s = array.value(i);
-                        if s.is_ascii() {
+                        if !has_unicode_ascii_fold_lead(s.as_bytes()) {
                             false
                         } else {
                             needle.fallback_regex()?.is_match(s)
@@ -781,13 +851,13 @@ impl CompiledMatcher {
                                 };
                                 if eq_masked(rest, &needle.lower[4..], &needle.mask[4..]) {
                                     true
-                                } else if rest.is_ascii() {
+                                } else if !has_unicode_ascii_fold_lead(rest) {
                                     false
                                 } else {
                                     needle.fallback_regex()?.is_match(array.value(i))
                                 }
                             }
-                        } else if p4.is_ascii() {
+                        } else if !has_unicode_ascii_fold_lead(p4) {
                             false
                         } else {
                             needle.fallback_regex()?.is_match(array.value(i))
@@ -828,9 +898,11 @@ impl CompiledMatcher {
                     } else if row_len <= 12 {
                         let vb = v.to_le_bytes();
                         let tail = &vb[4 + row_len - needle_len..4 + row_len];
+                        let window_start = row_len.saturating_sub(needle.max_exact_utf8_len);
+                        let window = &vb[4 + window_start..4 + row_len];
                         if eq_masked(tail, &needle.lower, &needle.mask) {
                             true
-                        } else if tail.is_ascii() {
+                        } else if !has_unicode_ascii_fold_lead(window) {
                             false
                         } else {
                             needle.fallback_regex()?.is_match(array.value(i))
@@ -871,7 +943,7 @@ impl CompiledMatcher {
                         let bytes = &vb[4..4 + row_len];
                         if needle.contains_ascii_ci(bytes) {
                             true
-                        } else if bytes.is_ascii() {
+                        } else if !has_unicode_ascii_fold_lead(bytes) {
                             false
                         } else {
                             needle.fallback_regex()?.is_match(array.value(i))
@@ -1074,7 +1146,7 @@ impl AsciiNeedle {
         if !self.needs_unicode_fallback
             || bytes.len() < self.lower.len()
             || bytes.len() > self.max_exact_utf8_len
-            || bytes.is_ascii()
+            || !has_unicode_ascii_fold_lead(bytes)
         {
             return Ok(false);
         }
@@ -1098,7 +1170,7 @@ impl AsciiNeedle {
         if eq_masked(prefix, &self.lower, &self.mask) {
             return Ok(true);
         }
-        if !self.needs_unicode_fallback || prefix.is_ascii() {
+        if !self.needs_unicode_fallback || !has_unicode_ascii_fold_lead(prefix) {
             return Ok(false);
         }
         Ok(self.fallback_regex()?.is_match(haystack))
@@ -1125,7 +1197,11 @@ impl AsciiNeedle {
         if eq_masked(suffix, &self.lower, &self.mask) {
             return Ok(true);
         }
-        if !self.needs_unicode_fallback || suffix.is_ascii() {
+        // Any matching trailing sequence has UTF-8 byte length <= max_exact_utf8_len,
+        // so the lead byte (`0xE2` / `0xC5`) of any folding partner must lie within
+        // that trailing window.
+        let window_start = bytes.len().saturating_sub(self.max_exact_utf8_len);
+        if !self.needs_unicode_fallback || !has_unicode_ascii_fold_lead(&bytes[window_start..]) {
             return Ok(false);
         }
         Ok(self.fallback_regex()?.is_match(haystack))
@@ -1140,7 +1216,7 @@ impl AsciiNeedle {
         if self.contains_ascii_ci(bytes) {
             return Ok(true);
         }
-        if !self.needs_unicode_fallback || bytes.is_ascii() {
+        if !self.needs_unicode_fallback || !has_unicode_ascii_fold_lead(bytes) {
             return Ok(false);
         }
         Ok(self.fallback_regex()?.is_match(haystack))
@@ -1396,6 +1472,18 @@ fn select_rare_positions(lower: &[u8]) -> (usize, usize) {
         }
     };
     (r1, r2)
+}
+
+/// Returns `true` iff `bytes` contains either UTF-8 lead byte of the only two
+/// non-ASCII Unicode simple-case-folding partners of ASCII letters:
+/// - `U+212A` (KELVIN SIGN `K`, UTF-8 `E2 84 AA` -> `'k'`)
+/// - `U+017F` (LATIN SMALL LETTER LONG S `ſ`, UTF-8 `C5 BF` -> `'s'`)
+///
+/// Uses SIMD `memchr2` so non-ASCII UTF-8 rows without `K`/`ſ` (e.g. CJK,
+/// Cyrillic, Arabic, emoji, accented Latin) never compile or run the regex fallback.
+#[inline]
+fn has_unicode_ascii_fold_lead(bytes: &[u8]) -> bool {
+    memchr2(0xE2, 0xC5, bytes).is_some()
 }
 
 #[inline]
@@ -2677,5 +2765,170 @@ mod tests {
             !explain.contains("CAST(s@1 AS Utf8View)"),
             "redundant dictionary-to-Utf8View cast should be unwrapped:\n{explain}"
         );
+    }
+
+    #[test]
+    fn exhaustive_unicode_bmp_case_folding_differential_against_arrow_ilike() {
+        use datafusion::arrow::array::{LargeStringArray, StringArray};
+        use datafusion::arrow::compute::kernels::comparison::{ilike, nilike};
+
+        // Build all valid Unicode BMP scalar values (0x0000..=0xFFFF) plus NULLs
+        // and multi-character edge cases (prefix/suffix/contains/long StringView).
+        let mut rows: Vec<Option<String>> = Vec::with_capacity(65_600);
+        rows.push(None);
+        rows.push(Some(String::new()));
+        for cp in 0u32..=0xFFFF {
+            if let Some(ch) = char::from_u32(cp) {
+                rows.push(Some(ch.to_string()));
+            }
+        }
+        // Add multi-char strings exercising exact, starts_with, ends_with, contains,
+        // non-ASCII without 0xE2/0xC5 (CJK/emoji/Latin-1), and long out-of-line views.
+        for extra in [
+            "K",
+            "ſ",
+            "aK",
+            "Ka",
+            "aKb",
+            "aſs",
+            "ſa",
+            "a\u{017F}",
+            "01234567890123456789K",
+            "01234567890123456789ſ",
+            "K01234567890123456789",
+            "ſ01234567890123456789",
+            "日本語のログメッセージエラー",
+            "🔥🚀 café résumé naïve",
+            "123-456_789",
+            "10.0.0.1:8080",
+            "k",
+            "K",
+            "s",
+            "S",
+            "disk",
+            "diſK",
+            "prefix_diſK_suffix",
+        ] {
+            rows.push(Some(extra.to_owned()));
+        }
+        rows.push(None);
+
+        let utf8 = StringArray::from(rows.clone());
+        let large = LargeStringArray::from(rows.clone());
+        let view = StringViewArray::from(rows.clone());
+
+        let patterns = [
+            "k",
+            "s",
+            "k%",
+            "s%",
+            "%k",
+            "%s",
+            "%k%",
+            "%s%",
+            "disk",
+            "%disk%",
+            "disk%",
+            "%disk",
+            "a",
+            "0",
+            "123-456\\_789",
+            "10.0.0.1:8080",
+            "",
+        ];
+
+        for pattern in patterns {
+            let matcher = Arc::new(CompiledMatcher::try_new(pattern).unwrap());
+            let pat_utf8 = StringArray::new_scalar(pattern);
+            let pat_large = LargeStringArray::new_scalar(pattern);
+            let pat_view = StringViewArray::new_scalar(pattern);
+
+            for negated in [false, true] {
+                let udf = CompiledILikeUdf::new(pattern.to_owned(), negated, Arc::clone(&matcher));
+
+                let expected_utf8 = if negated {
+                    nilike(&utf8, &pat_utf8).unwrap()
+                } else {
+                    ilike(&utf8, &pat_utf8).unwrap()
+                };
+                assert_eq!(
+                    udf.eval_array(&utf8).unwrap(),
+                    expected_utf8,
+                    "Utf8 mismatch for pattern={pattern:?} negated={negated}"
+                );
+
+                let expected_large = if negated {
+                    nilike(&large, &pat_large).unwrap()
+                } else {
+                    ilike(&large, &pat_large).unwrap()
+                };
+                assert_eq!(
+                    udf.eval_array(&large).unwrap(),
+                    expected_large,
+                    "LargeUtf8 mismatch for pattern={pattern:?} negated={negated}"
+                );
+
+                let expected_view = if negated {
+                    nilike(&view, &pat_view).unwrap()
+                } else {
+                    ilike(&view, &pat_view).unwrap()
+                };
+                assert_eq!(
+                    udf.eval_array(&view).unwrap(),
+                    expected_view,
+                    "StringView mismatch for pattern={pattern:?} negated={negated}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn letter_free_ilike_literal_rewrites_to_equality_for_pruning_with_3vl_parity() {
+        for dt in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let (schema, batches) = build_batches_for_type(&dt);
+            let ctx_opt = make_session(true, 16);
+            let ctx_ref = make_session(false, 16);
+            ctx_opt
+                .register_table(
+                    "t",
+                    Arc::new(MemTable::try_new(schema.clone(), vec![batches.clone()]).unwrap()),
+                )
+                .unwrap();
+            ctx_ref
+                .register_table(
+                    "t",
+                    Arc::new(MemTable::try_new(schema, vec![batches]).unwrap()),
+                )
+                .unwrap();
+
+            for sql in [
+                "SELECT id, s ILIKE '12345' FROM t ORDER BY id",
+                "SELECT id, s NOT ILIKE '12345' FROM t ORDER BY id",
+                "SELECT id, s ILIKE '' FROM t ORDER BY id",
+                "SELECT id, s ILIKE '10.0.0.1:8080' FROM t ORDER BY id",
+                "SELECT id, s ILIKE '100\\%' FROM t ORDER BY id",
+            ] {
+                let explain = datafusion::arrow::util::pretty::pretty_format_batches(
+                    &ctx_opt
+                        .sql(&format!("EXPLAIN {sql}"))
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap(),
+                )
+                .unwrap()
+                .to_string();
+                assert!(
+                    !explain.contains("compiled_ilike"),
+                    "letter-free literal ILIKE should rewrite to = / !=, not compiled_ilike:\n{explain}"
+                );
+                let got =
+                    collect_id_bool(&ctx_opt.sql(sql).await.unwrap().collect().await.unwrap());
+                let want =
+                    collect_id_bool(&ctx_ref.sql(sql).await.unwrap().collect().await.unwrap());
+                assert_eq!(got, want, "3VL parity mismatch for {dt:?} sql={sql}");
+            }
+        }
     }
 }

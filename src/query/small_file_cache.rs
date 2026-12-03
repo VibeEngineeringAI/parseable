@@ -285,7 +285,15 @@ impl CachedBody {
     }
 
     fn sync_metadata_charge(&self) -> usize {
+        // `self.metadata` is a OnceCell whose `memory_size()` is immutable and > 0
+        // once populated; short-circuit in O(1) on warm queries.
+        if self.metadata_charged.load(Ordering::Acquire) != 0 {
+            return 0;
+        }
         let total_meta = self.metadata.get().map_or(0, |m| m.memory_size());
+        if total_meta == 0 {
+            return 0;
+        }
         let mut delta = 0usize;
         let _ = self
             .metadata_charged
@@ -301,17 +309,27 @@ impl CachedBody {
         delta
     }
 
+    /// Returns `(metadata_result, metadata_charge_delta)`.
+    ///
+    /// Always reports `delta` alongside `Err` as well as `Ok` so callers charge
+    /// the cache whenever `self.metadata` was newly populated — even if a
+    /// `PageIndexPolicy::Required` check subsequently errors.
     fn get_or_parse_metadata(
         &self,
         options: Option<&ArrowReaderOptions>,
-    ) -> Result<(Arc<ParquetMetaData>, usize)> {
+    ) -> (Result<Arc<ParquetMetaData>>, usize) {
         if !can_cache_metadata(options) {
             let parsed = ParquetMetaDataReader::new()
                 .with_arrow_reader_options(options)
-                .parse_and_finish(&self.bytes)?;
-            #[cfg(test)]
-            self.parse_count.fetch_add(1, Ordering::Relaxed);
-            return Ok((Arc::new(parsed), 0));
+                .parse_and_finish(&self.bytes);
+            return match parsed {
+                Ok(parsed) => {
+                    #[cfg(test)]
+                    self.parse_count.fetch_add(1, Ordering::Relaxed);
+                    (Ok(Arc::new(parsed)), 0)
+                }
+                Err(err) => (Err(err), 0),
+            };
         }
 
         let column_policy = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
@@ -321,7 +339,7 @@ impl CachedBody {
         // (ignoring `Skip` on miss) because `self.bytes` is already in RAM
         // (0 extra I/O) and DataFusion's `load_page_index` can then short-circuit
         // with 0 syscalls, 0 parses, and 0 clones on warm queries.
-        let meta = self.metadata.get_or_try_init(|| {
+        let meta = match self.metadata.get_or_try_init(|| {
             let parsed = ParquetMetaDataReader::new()
                 .with_arrow_reader_options(options)
                 .with_column_index_policy(PageIndexPolicy::Optional)
@@ -330,21 +348,30 @@ impl CachedBody {
             #[cfg(test)]
             self.parse_count.fetch_add(1, Ordering::Relaxed);
             Ok::<_, ParquetError>(Arc::new(parsed))
-        })?;
+        }) {
+            Ok(meta) => meta,
+            Err(err) => return (Err(err), 0),
+        };
         let delta = self.sync_metadata_charge();
 
         let col_ok = column_policy != PageIndexPolicy::Required || meta.column_index().is_some();
         let off_ok = offset_policy != PageIndexPolicy::Required || meta.offset_index().is_some();
         if col_ok && off_ok {
-            return Ok((Arc::clone(meta), delta));
+            return (Ok(Arc::clone(meta)), delta);
         }
-        // Required index absent in file: let ParquetMetaDataReader emit its exact error.
-        let parsed = ParquetMetaDataReader::new()
+        // Required index absent in file: let ParquetMetaDataReader emit its exact error,
+        // still returning `delta` so the newly cached metadata is accounted for.
+        match ParquetMetaDataReader::new()
             .with_arrow_reader_options(options)
-            .parse_and_finish(&self.bytes)?;
-        #[cfg(test)]
-        self.parse_count.fetch_add(1, Ordering::Relaxed);
-        Ok((Arc::new(parsed), delta))
+            .parse_and_finish(&self.bytes)
+        {
+            Ok(parsed) => {
+                #[cfg(test)]
+                self.parse_count.fetch_add(1, Ordering::Relaxed);
+                (Ok(Arc::new(parsed)), delta)
+            }
+            Err(err) => (Err(err), delta),
+        }
     }
 }
 
@@ -1251,7 +1278,9 @@ async fn load_local_immutable(
                 fp,
             });
         }
-        let mut buf = Vec::with_capacity(size as usize);
+        // Reserve `size + 1` so `read_to_end`'s trailing EOF probe finds spare
+        // capacity instead of doubling the Vec and memcpying the whole file.
+        let mut buf = Vec::with_capacity((size as usize).saturating_add(1));
         file.read_to_end(&mut buf)?;
         let actual_size = buf.len() as u64;
         // Close FD immediately on drop so unlinked retention files never pin disk blocks.
@@ -2401,7 +2430,7 @@ impl AsyncFileReader for Reader {
             if let Some(body) = self.body.clone() {
                 // Fix S7: serve parsed ParquetMetaData bound to CachedBody
                 // without re-parsing Thrift footer on warm queries.
-                let (metadata, delta) = body.get_or_parse_metadata(options)?;
+                let (metadata_result, delta) = body.get_or_parse_metadata(options);
                 if delta > 0 {
                     let (scope, budget) = match self.mode {
                         ReaderMode::Remote { scope, budget } => (scope, budget),
@@ -2413,7 +2442,7 @@ impl AsyncFileReader for Reader {
                     ));
                     CACHE.charge_metadata(scope, &key_path, &body, delta, budget);
                 }
-                return Ok(metadata);
+                return metadata_result;
             }
             if let Some(pinned) = &mut self.pinned_local {
                 return pinned.get_metadata(options).await;
@@ -4694,7 +4723,8 @@ mod phase3_track3b_tests {
             tight_budget,
             None
         ));
-        let (meta, delta) = body.get_or_parse_metadata(None).unwrap();
+        let (meta_res, delta) = body.get_or_parse_metadata(None);
+        let meta = meta_res.unwrap();
         assert!(delta == meta.memory_size() && delta > 1);
         tight_cache.charge_metadata(702, &key, &body, delta, tight_budget);
         assert!(
@@ -5129,7 +5159,8 @@ mod phase3_track3b_tests {
             let key = Path::from(format!("file:///{}", obj.as_ref()));
             let body = Arc::new(CachedBody::new_local(bytes, path, None));
             assert!(CACHE.insert_with_epoch(990, key.clone(), Arc::clone(&body), MAX_BYTES, None));
-            let (_meta, delta) = body.get_or_parse_metadata(None).unwrap();
+            let (meta_res, delta) = body.get_or_parse_metadata(None);
+            let _meta = meta_res.unwrap();
             CACHE.charge_metadata(990, &key, &body, delta, MAX_BYTES);
             keys.push(key);
         }
@@ -5151,5 +5182,55 @@ mod phase3_track3b_tests {
             0,
             "soft pressure must release both raw bodies and bound ParquetMetaData"
         );
+    }
+
+    #[test]
+    fn required_page_index_error_still_reports_metadata_charge_delta_without_drift() {
+        let cache = ShardedCache::new();
+        let batch = RecordBatch::try_from_iter(vec![(
+            "value",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut raw = Vec::new();
+        let props = WriterProperties::builder()
+            .set_offset_index_disabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut raw, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let bytes = Bytes::from(raw);
+        let raw_len = bytes.len();
+        let key = Path::from("file:///required-index-accounting.parquet");
+        let body = Arc::new(CachedBody::new_local(
+            bytes,
+            std::path::PathBuf::from("/required-index-accounting.parquet"),
+            None,
+        ));
+        assert!(cache.insert_with_epoch(991, key.clone(), Arc::clone(&body), MAX_BYTES, None));
+        assert_eq!(cache.bytes(), raw_len);
+
+        // Request Required page index on a file built without page indices.
+        let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let (res, delta) = body.get_or_parse_metadata(Some(&opts));
+        assert!(
+            res.is_err(),
+            "expected error when required page index is absent"
+        );
+        assert!(
+            delta > 0,
+            "newly populated CachedBody metadata must report positive delta even on Required error"
+        );
+        cache.charge_metadata(991, &key, &body, delta, MAX_BYTES);
+        assert_eq!(cache.bytes(), raw_len + delta);
+
+        // Second call must short-circuit in O(1) with delta == 0.
+        let (ok_res, delta2) = body.get_or_parse_metadata(None);
+        assert!(ok_res.is_ok());
+        assert_eq!(delta2, 0);
+
+        // Removing the entry must drop cache.bytes() back to exact 0 (no drift).
+        cache.remove(991, &key);
+        assert_eq!(cache.bytes(), 0);
     }
 }

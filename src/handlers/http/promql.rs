@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Community PromQL HTTP API over existing OTLP metric datasets.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -644,7 +646,7 @@ async fn execute_query<T: Send + 'static>(
         let _permit = permit;
         // Read typed columns directly from each Arrow batch without
         // intermediate JSON serialization or per-row serde_json maps.
-        let mut grouped = BTreeMap::new();
+        let mut grouped = GroupedSeries::default();
         for batch in batches {
             group_rows(&plan, &mut grouped, &batch)?;
         }
@@ -1516,33 +1518,53 @@ impl<'a> LabelColumn<'a> {
     }
 
     #[inline]
-    fn value_at(&mut self, row: usize, scratch: &mut Vec<u8>) -> Result<Option<String>, ApiError> {
+    fn value_at(
+        &mut self,
+        row: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Option<Cow<'a, str>>, ApiError> {
         match self {
             Self::Utf8(arr) => Ok((!arr.is_null(row))
                 .then(|| arr.value(row))
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)),
+                .map(Cow::Borrowed)),
             Self::LargeUtf8(arr) => Ok((!arr.is_null(row))
                 .then(|| arr.value(row))
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)),
+                .map(Cow::Borrowed)),
             Self::Utf8View(arr) => Ok((!arr.is_null(row))
                 .then(|| arr.value(row))
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)),
+                .map(Cow::Borrowed)),
             Self::Float64(arr) => Ok((!arr.is_null(row))
-                .then(|| Number::from_f64(arr.value(row)).map(|n| n.to_string()))
+                .then(|| Number::from_f64(arr.value(row)).map(|n| Cow::Owned(n.to_string())))
                 .flatten()),
-            Self::Int64(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
-            Self::UInt64(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
-            Self::Int32(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
-            Self::UInt32(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
-            Self::Int16(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
-            Self::UInt16(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
-            Self::Int8(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
-            Self::UInt8(arr) => Ok((!arr.is_null(row)).then(|| arr.value(row).to_string())),
+            Self::Int64(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
+            Self::UInt64(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
+            Self::Int32(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
+            Self::UInt32(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
+            Self::Int16(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
+            Self::UInt16(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
+            Self::Int8(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
+            Self::UInt8(arr) => {
+                Ok((!arr.is_null(row)).then(|| Cow::Owned(arr.value(row).to_string())))
+            }
             Self::Boolean(arr) => Ok((!arr.is_null(row))
-                .then(|| if arr.value(row) { "true" } else { "false" }.to_owned())),
+                .then(|| Cow::Borrowed(if arr.value(row) { "true" } else { "false" }))),
             Self::Json(encoder) => {
                 if encoder.is_null(row) {
                     return Ok(None);
@@ -1556,7 +1578,7 @@ impl<'a> LabelColumn<'a> {
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
-                Ok((!label.is_empty()).then_some(label))
+                Ok((!label.is_empty()).then_some(Cow::Owned(label)))
             }
         }
     }
@@ -1569,7 +1591,12 @@ fn collect_label_columns<'a>(
     let schema = batch.schema_ref();
     let mut cols = Vec::with_capacity(schema.fields().len());
     for (field, array) in schema.fields().iter().zip(batch.columns()) {
-        if !is_label_field(field.name()) || matches!(field.data_type(), DataType::Null) {
+        // `__name__` is always set from `metric_name`, so skip any raw `__name__`
+        // column and keep columns sorted by key for canonical hashing/lookup.
+        if field.name() == "__name__"
+            || !is_label_field(field.name())
+            || matches!(field.data_type(), DataType::Null)
+        {
             continue;
         }
         cols.push((
@@ -1577,6 +1604,7 @@ fn collect_label_columns<'a>(
             LabelColumn::try_new(field, array.as_ref(), options)?,
         ));
     }
+    cols.sort_unstable_by_key(|(name, _)| *name);
     Ok(cols)
 }
 
@@ -1609,16 +1637,122 @@ fn metric_labels_at(
     for (key, col) in label_cols {
         if let Some(label) = col.value_at(row, scratch)? {
             // An absent label and an empty label have the same Prometheus identity.
-            labels.insert((*key).to_owned(), label);
+            labels.insert((*key).to_owned(), label.into_owned());
         }
     }
     labels.insert("__name__".to_owned(), name.to_owned());
     Ok(labels)
 }
 
+enum SeriesBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+/// Groups Arrow rows into Prometheus series by hashing borrowed `(key, value)`
+/// label pairs, avoiding per-row `BTreeMap` and `String` allocations on repeat
+/// rows and unmatched rows.
+#[derive(Default)]
+struct GroupedSeries {
+    entries: Vec<(Labels, Vec<Sample>)>,
+    by_hash: rustc_hash::FxHashMap<u64, SeriesBucket>,
+}
+
+impl GroupedSeries {
+    fn find(
+        &self,
+        hash: u64,
+        metric_name: &str,
+        sorted_labels: &[(&str, Cow<'_, str>)],
+    ) -> Option<usize> {
+        let bucket = self.by_hash.get(&hash)?;
+        match bucket {
+            SeriesBucket::One(idx) => {
+                labels_eq_borrowed(&self.entries[*idx].0, metric_name, sorted_labels)
+                    .then_some(*idx)
+            }
+            SeriesBucket::Many(indices) => indices
+                .iter()
+                .copied()
+                .find(|&idx| labels_eq_borrowed(&self.entries[idx].0, metric_name, sorted_labels)),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        hash: u64,
+        metric_name: &str,
+        sorted_labels: Vec<(&str, Cow<'_, str>)>,
+        sample: Sample,
+    ) -> Result<(), ApiError> {
+        if self.entries.len() >= promql::MAX_SERIES {
+            return Err(ApiError::execution("series limit exceeded"));
+        }
+        let mut labels = Labels::new();
+        for (k, v) in sorted_labels {
+            labels.insert(k.to_owned(), v.into_owned());
+        }
+        labels.insert("__name__".to_owned(), metric_name.to_owned());
+        let idx = self.entries.len();
+        self.entries.push((labels, vec![sample]));
+        match self.by_hash.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SeriesBucket::One(idx));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
+                SeriesBucket::One(existing) => {
+                    let prev = *existing;
+                    *slot.get_mut() = SeriesBucket::Many(vec![prev, idx]);
+                }
+                SeriesBucket::Many(vec) => vec.push(idx),
+            },
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn hash_borrowed_labels(metric_name: &str, sorted_labels: &[(&str, Cow<'_, str>)]) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write(metric_name.as_bytes());
+    hasher.write_u8(0);
+    for (k, v) in sorted_labels {
+        hasher.write(k.as_bytes());
+        hasher.write_u8(b'=');
+        hasher.write(v.as_bytes());
+        hasher.write_u8(0);
+    }
+    hasher.finish()
+}
+
+#[inline]
+fn labels_eq_borrowed(
+    labels: &Labels,
+    metric_name: &str,
+    sorted_labels: &[(&str, Cow<'_, str>)],
+) -> bool {
+    // `labels` always contains `"__name__"` plus every non-empty label in `sorted_labels`.
+    if labels.len() != sorted_labels.len() + 1 {
+        return false;
+    }
+    if labels.get("__name__").map(String::as_str) != Some(metric_name) {
+        return false;
+    }
+    let mut iter = labels.iter().filter(|(k, _)| k.as_str() != "__name__");
+    for (k, v) in sorted_labels {
+        let Some((ek, ev)) = iter.next() else {
+            return false;
+        };
+        if ek.as_str() != *k || ev.as_str() != v.as_ref() {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
+
 fn group_rows(
     plan: &QueryPlan,
-    grouped: &mut BTreeMap<Labels, Vec<Sample>>,
+    grouped: &mut GroupedSeries,
     batch: &RecordBatch,
 ) -> Result<(), ApiError> {
     if batch.num_rows() == 0 {
@@ -1633,13 +1767,27 @@ fn group_rows(
     let data_point_value = find_numeric_column(batch, "data_point_value");
     let mut label_cols = collect_label_columns(batch, &options)?;
     let mut scratch = Vec::new();
+    let mut row_labels: Vec<(&str, Cow<'_, str>)> = Vec::with_capacity(label_cols.len());
 
     for row in 0..batch.num_rows() {
-        let labels = metric_labels_at(&metric_name, &mut label_cols, row, &mut scratch)?;
-        if !plan
-            .selectors()
-            .iter()
-            .any(|selector| selector.matches(&labels))
+        let name = metric_name
+            .as_ref()
+            .and_then(|col| col.value_at(row))
+            .ok_or_else(|| ApiError::execution("missing metric name"))?;
+        row_labels.clear();
+        for (key, col) in &mut label_cols {
+            if let Some(label) = col.value_at(row, &mut scratch)? {
+                // An absent label and an empty label have the same Prometheus identity.
+                row_labels.push((*key, label));
+            }
+        }
+        let hash = hash_borrowed_labels(name, &row_labels);
+        let existing_idx = grouped.find(hash, name, &row_labels);
+        if existing_idx.is_none()
+            && !plan
+                .selectors()
+                .iter()
+                .any(|selector| selector.matches_borrowed(name, &row_labels))
         {
             continue;
         }
@@ -1678,20 +1826,24 @@ fn group_rows(
                 .and_then(|col| col.value_at(row))
                 .ok_or_else(|| ApiError::execution("metric is missing its numeric value"))?
         };
-        grouped.entry(labels).or_default().push(Sample {
+        let sample = Sample {
             timestamp_ms,
             value,
-        });
-        if grouped.len() > promql::MAX_SERIES {
-            return Err(ApiError::execution("series limit exceeded"));
+        };
+        if let Some(idx) = existing_idx {
+            grouped.entries[idx].1.push(sample);
+        } else {
+            let owned = std::mem::take(&mut row_labels);
+            grouped.insert(hash, name, owned, sample)?;
         }
     }
     Ok(())
 }
 
-fn finish_series(grouped: BTreeMap<Labels, Vec<Sample>>) -> Result<Vec<Series>, ApiError> {
-    let mut series = Vec::with_capacity(grouped.len());
-    for (labels, mut samples) in grouped {
+fn finish_series(mut grouped: GroupedSeries) -> Result<Vec<Series>, ApiError> {
+    grouped.entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let mut series = Vec::with_capacity(grouped.entries.len());
+    for (labels, mut samples) in grouped.entries {
         samples.sort_by_key(|sample| sample.timestamp_ms);
         if samples.windows(2).any(|pair| {
             pair[0].timestamp_ms == pair[1].timestamp_ms
@@ -1710,6 +1862,7 @@ fn finish_series(grouped: BTreeMap<Labels, Vec<Sample>>) -> Result<Vec<Series>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn saturated_preview_admission_preserves_browser_request_capacity() {
@@ -1903,7 +2056,7 @@ mod tests {
         plan: &QueryPlan,
         batches: &[RecordBatch],
     ) -> Result<Vec<Series>, ApiError> {
-        let mut grouped = BTreeMap::new();
+        let mut grouped = GroupedSeries::default();
         for batch in batches {
             group_rows(plan, &mut grouped, batch)?;
         }
@@ -2458,7 +2611,7 @@ mod tests {
 
         // Gauge instant & range evaluation across live -> stale -> live
         let gauge_plan = QueryPlan::parse("cpu_usage").unwrap();
-        let mut grouped = BTreeMap::new();
+        let mut grouped = GroupedSeries::default();
         group_rows(&gauge_plan, &mut grouped, &batch).unwrap();
         let series = finish_series(grouped).unwrap();
         assert_eq!(series.len(), 1);
@@ -2517,7 +2670,7 @@ mod tests {
 
         // Cumulative sum with NO_RECORDED_VALUE flag also produces STALE_NAN_BITS cleanly
         let sum_plan = QueryPlan::parse("http_requests_total").unwrap();
-        let mut sum_grouped = BTreeMap::new();
+        let mut sum_grouped = GroupedSeries::default();
         group_rows(&sum_plan, &mut sum_grouped, &batch).unwrap();
         let sum_series = finish_series(sum_grouped).unwrap();
         assert_eq!(sum_series.len(), 1);

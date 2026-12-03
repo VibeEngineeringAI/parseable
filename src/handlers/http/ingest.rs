@@ -1569,6 +1569,8 @@ pub enum PostError {
     },
     #[error("Ingest pipeline overloaded, please retry: {0}")]
     Overloaded(String),
+    #[error("{0}")]
+    PayloadTooLarge(String),
 }
 
 impl From<EventError> for PostError {
@@ -1628,6 +1630,8 @@ impl actix_web::ResponseError for PostError {
             StreamBeingDeleted(_) => StatusCode::CONFLICT,
 
             Overloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+
+            PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
 
             MetastoreError(e) => e.status_code(),
 

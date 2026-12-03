@@ -124,8 +124,11 @@ super::document_metastore::document_metastore!(
             let path =
                 crate::storage::object_storage::stream_data_path(stream_name, &[date], tenant_id);
             let result = self.storage.delete_partition(&path, tenant_id).await;
-            crate::metastore::metadata_cache::METADATA_CACHE
-                .invalidate_stream(stream_name, tenant_id);
+            crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream_partition(
+                stream_name,
+                date,
+                tenant_id,
+            );
             Ok(result?)
         }
 

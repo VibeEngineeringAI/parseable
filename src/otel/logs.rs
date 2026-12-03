@@ -618,9 +618,17 @@ pub(crate) fn scalar_attributes(attributes: &[KeyValue]) -> bool {
     attributes.iter().all(|a| {
         !matches!(
             a.value.as_ref().and_then(|v| v.value.as_ref()),
-            Some(OtelValue::KvlistValue(_) | OtelValue::ArrayValue(_))
+            Some(OtelValue::KvlistValue(_))
         )
     })
+}
+
+#[inline]
+fn value_arrow_data_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        _ => 0,
+    }
 }
 
 /// Disjoint scope and resource fields in insertion order, shared by a run of
@@ -630,6 +638,7 @@ pub(crate) struct LogEnvelope {
     scope_len: usize,
     bytes: usize,
     pub(crate) json_fields_len: u64,
+    pub(crate) arrow_data_bytes: usize,
 }
 
 fn log_record_key(key: &str) -> bool {
@@ -661,20 +670,21 @@ impl LogEnvelope {
         let mut fields = scope.clone();
         fields.extend(resource.iter().map(|(k, v)| (k.clone(), v.clone())));
         let bytes = map_bytes(&fields);
-        let json_fields_len = fields
-            .iter()
-            .map(|(k, v)| {
-                // Comma, quoted key, colon, and value (every log also has fixed fields).
-                string_json_len(k).unwrap() as u64
-                    + 2
-                    + crate::utils::json::flatten::json_compact_len(v)
-            })
-            .sum();
+        let mut json_fields_len = 0u64;
+        let mut arrow_data_bytes = 0usize;
+        for (k, v) in &fields {
+            // Comma, quoted key, colon, and value (every log also has fixed fields).
+            json_fields_len += string_json_len(k).unwrap() as u64
+                + 2
+                + crate::utils::json::flatten::json_compact_len(v);
+            arrow_data_bytes += value_arrow_data_bytes(v);
+        }
         Some(Self {
             fields,
             scope_len: scope.len(),
             bytes,
             json_fields_len,
+            arrow_data_bytes,
         })
     }
 }
@@ -725,10 +735,11 @@ impl ScalarLog {
         envelope: &Arc<LogEnvelope>,
         budget: &mut FlattenBudget,
     ) -> Result<Option<Self>, JsonFlattenError> {
-        // Only scalar bodies can bypass expansion. BytesValue is decoded as
-        // lossy UTF-8 and can carry JSON object text as well.
+        // Only scalar bodies (and ArrayValue, which serializes to a JSON array string
+        // starting with '[' and never triggers JSON object expansion) can bypass expansion.
+        // BytesValue is decoded as lossy UTF-8 and can carry JSON object text as well.
         let body_bytes = match record.body.as_ref().and_then(|v| v.value.as_ref()) {
-            Some(OtelValue::KvlistValue(_) | OtelValue::ArrayValue(_)) => return Ok(None),
+            Some(OtelValue::KvlistValue(_)) => return Ok(None),
             Some(OtelValue::StringValue(s)) => s.as_bytes(),
             Some(OtelValue::BytesValue(b)) => b.as_slice(),
             _ => &[],
@@ -810,6 +821,24 @@ impl ScalarLog {
             })
             .sum::<usize>();
         VALUE_BYTES + self.envelope.bytes + local + fixed
+    }
+
+    pub(crate) fn arrow_data_bytes(&self) -> usize {
+        let time_bytes: usize = self
+            .times
+            .iter()
+            .map(|t| match t {
+                LogTime::Epoch(_) => TIMESTAMP_LEN,
+                LogTime::Now(s) => s.len(),
+            })
+            .sum();
+        let id_bytes: usize = self.ids.iter().map(|id| id.len() * 2).sum();
+        let field_bytes: usize = self
+            .fields
+            .iter()
+            .map(|(_, value)| value_arrow_data_bytes(value))
+            .sum();
+        time_bytes + id_bytes + field_bytes
     }
 
     pub(crate) fn into_json(self) -> Value {

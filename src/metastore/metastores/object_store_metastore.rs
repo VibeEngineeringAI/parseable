@@ -138,8 +138,11 @@ super::document_metastore::document_metastore!(
             let path =
                 crate::storage::object_storage::stream_data_path(stream_name, &[date], tenant_id);
             let result = self.storage.delete_prefix(&path, tenant_id).await;
-            crate::metastore::metadata_cache::METADATA_CACHE
-                .invalidate_stream(stream_name, tenant_id);
+            crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream_partition(
+                stream_name,
+                date,
+                tenant_id,
+            );
             Ok(result?)
         }
 
@@ -1018,6 +1021,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_writes_invalidate_the_process_metadata_cache() {
         use crate::metastore::metadata_cache::METADATA_CACHE;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         crate::parseable::install_default_test_parseable();
         if !METADATA_CACHE.enabled() {
             return;
@@ -1028,33 +1032,67 @@ mod tests {
         };
         let stream = "metadata-cache-invalidation";
         let tenant = None;
-        let prime = || async {
-            METADATA_CACHE
-                .manifest(stream, &tenant, "m", || async {
-                    Ok::<_, MetastoreError>(Some(Manifest::default()))
-                })
-                .await
-                .unwrap();
-            assert!(
-                METADATA_CACHE
-                    .cached_manifest(stream, &tenant, "m")
-                    .is_some()
-            );
-        };
         let now = Utc::now();
+        let target_manifest_path = metastore
+            .get_manifest_path(stream, now, now, &tenant)
+            .await
+            .unwrap();
+        let prime = |path: &str| {
+            let path = path.to_owned();
+            let tenant = tenant.clone();
+            async move {
+                METADATA_CACHE
+                    .manifest(stream, &tenant, &path, || async {
+                        Ok::<_, MetastoreError>(Some(Manifest::default()))
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    METADATA_CACHE
+                        .cached_manifest(stream, &tenant, &path)
+                        .is_some()
+                );
+            }
+        };
 
-        prime().await;
+        // put_manifest invalidates the written manifest path while keeping unrelated
+        // historical manifests warm.
+        prime(&target_manifest_path).await;
+        prime("m").await;
         metastore
             .put_manifest(&Manifest::default(), stream, now, now, &tenant)
             .await
             .unwrap();
         assert!(
             METADATA_CACHE
-                .cached_manifest(stream, &tenant, "m")
+                .cached_manifest(stream, &tenant, &target_manifest_path)
                 .is_none()
         );
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_some()
+        );
 
-        prime().await;
+        // put_stream_json invalidates cached stream metadata while keeping historical
+        // manifests warm.
+        let json_loads = Arc::new(AtomicUsize::new(0));
+        let load_stream_json = || {
+            let loads = json_loads.clone();
+            let tenant = tenant.clone();
+            async move {
+                METADATA_CACHE
+                    .stream_format(stream, &tenant, || async move {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, MetastoreError>(crate::storage::ObjectStoreFormat::default())
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        load_stream_json().await;
+        assert_eq!(json_loads.load(Ordering::SeqCst), 1);
+        prime("m").await;
         metastore
             .put_stream_json(
                 &crate::storage::ObjectStoreFormat::default(),
@@ -1063,13 +1101,19 @@ mod tests {
             )
             .await
             .unwrap();
+        load_stream_json().await;
+        assert_eq!(
+            json_loads.load(Ordering::SeqCst),
+            2,
+            "put_stream_json must invalidate cached stream.json"
+        );
         assert!(
             METADATA_CACHE
                 .cached_manifest(stream, &tenant, "m")
-                .is_none()
+                .is_some()
         );
 
-        prime().await;
+        prime("m").await;
         metastore
             .put_schema(Schema::empty(), stream, &tenant)
             .await
@@ -1080,15 +1124,23 @@ mod tests {
                 .is_none()
         );
 
-        prime().await;
+        // delete_manifest invalidates the deleted manifest path while keeping
+        // unrelated historical manifests warm.
+        prime(&target_manifest_path).await;
+        prime("m").await;
         let _ = metastore.delete_manifest(stream, now, now, &tenant).await;
         assert!(
             METADATA_CACHE
-                .cached_manifest(stream, &tenant, "m")
+                .cached_manifest(stream, &tenant, &target_manifest_path)
                 .is_none()
         );
+        assert!(
+            METADATA_CACHE
+                .cached_manifest(stream, &tenant, "m")
+                .is_some()
+        );
 
-        prime().await;
+        prime("m").await;
         let _ = metastore
             .delete_stream_partition(stream, "date=2026-01-01", &tenant)
             .await;
@@ -1098,7 +1150,7 @@ mod tests {
                 .is_none()
         );
 
-        prime().await;
+        prime("m").await;
         let _ = metastore.delete_stream(stream, &tenant).await;
         assert!(
             METADATA_CACHE

@@ -818,6 +818,58 @@ impl From<object_store::Error> for ConditionalMetadataError {
     }
 }
 
+/// Outcome of a conditional `If-None-Match` metadata GET.
+#[derive(Debug)]
+pub enum ConditionalGetMetadata {
+    /// Object ETag matched `If-None-Match` (HTTP 304 Not Modified); cached copy is valid.
+    NotModified,
+    /// Object changed or had a different ETag; carries the fresh body and version.
+    Modified(VersionedMetadata),
+    /// Object does not exist (HTTP 404 Not Found).
+    NotFound,
+}
+
+/// Conditional `If-None-Match` GET for cloud object stores.
+pub(crate) async fn get_cloud_metadata_if_none_match(
+    store: &dyn object_store::ObjectStore,
+    path: &RelativePath,
+    if_none_match: &str,
+) -> Result<ConditionalGetMetadata, ConditionalMetadataError> {
+    let options = object_store::GetOptions {
+        if_none_match: Some(if_none_match.to_owned()),
+        ..Default::default()
+    };
+    let result = match store
+        .get_opts(&super::to_object_store_path(path), options)
+        .await
+    {
+        Ok(result) => result,
+        Err(object_store::Error::NotModified { .. }) => {
+            return Ok(ConditionalGetMetadata::NotModified);
+        }
+        Err(object_store::Error::NotFound { .. }) => {
+            return Ok(ConditionalGetMetadata::NotFound);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let version = MetadataVersion {
+        e_tag: result.meta.e_tag.clone(),
+        version: result.meta.version.clone(),
+    };
+    if version.e_tag.is_none() && version.version.is_none() {
+        return Err(ConditionalMetadataError::Unsupported(
+            "storage did not return an object version".into(),
+        ));
+    }
+    Ok(ConditionalGetMetadata::Modified(VersionedMetadata {
+        bytes: result
+            .bytes()
+            .await
+            .map_err(ConditionalMetadataError::from)?,
+        version,
+    }))
+}
+
 /// A single GET binds the returned bytes to their actual storage version.
 pub(crate) async fn get_cloud_metadata(
     store: &dyn object_store::ObjectStore,
@@ -900,6 +952,19 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
     ) -> Result<Option<VersionedMetadata>, ConditionalMetadataError> {
         Err(ConditionalMetadataError::Unsupported(
             "versioned GET".into(),
+        ))
+    }
+
+    /// Conditional `If-None-Match` GET returning `NotModified` (HTTP 304) when
+    /// the object's ETag still matches `if_none_match`, avoiding body transfer.
+    async fn get_metadata_if_none_match(
+        &self,
+        _path: &RelativePath,
+        _if_none_match: &str,
+        _tenant_id: &Option<String>,
+    ) -> Result<ConditionalGetMetadata, ConditionalMetadataError> {
+        Err(ConditionalMetadataError::Unsupported(
+            "conditional If-None-Match GET".into(),
         ))
     }
 
