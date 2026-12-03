@@ -24,26 +24,48 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-pub fn v1_v4(mut stream_metadata: Value) -> Value {
-    let stream_metadata_map = stream_metadata.as_object_mut().unwrap();
-    let stats = stream_metadata_map.get("stats").unwrap().clone();
-    let default_stats = json!({
+fn normalize_legacy_stats(stats: Option<&Value>) -> Value {
+    if let Some(stats_obj) = stats.and_then(Value::as_object)
+        && stats_obj.contains_key("lifetime_stats")
+    {
+        return Value::Object(stats_obj.clone());
+    }
+    let events = stats
+        .and_then(|s| s.get("events"))
+        .cloned()
+        .unwrap_or_else(|| json!(0));
+    let ingestion = stats
+        .and_then(|s| s.get("ingestion"))
+        .cloned()
+        .unwrap_or_else(|| json!(0));
+    let storage_val = stats
+        .and_then(|s| s.get("storage"))
+        .cloned()
+        .unwrap_or_else(|| json!(0));
+    json!({
         "lifetime_stats": {
-            "events": stats.get("events").unwrap(),
-            "ingestion": stats.get("ingestion").unwrap(),
-            "storage": stats.get("storage").unwrap()
+            "events": events,
+            "ingestion": ingestion,
+            "storage": storage_val
         },
         "current_stats": {
-            "events": stats.get("events").unwrap(),
-            "ingestion": stats.get("ingestion").unwrap(),
-            "storage": stats.get("storage").unwrap()
+            "events": events,
+            "ingestion": ingestion,
+            "storage": storage_val
         },
         "deleted_stats": {
             "events": 0,
             "ingestion": 0,
             "storage": 0
         }
-    });
+    })
+}
+
+pub fn v1_v4(mut stream_metadata: Value) -> Value {
+    let Some(stream_metadata_map) = stream_metadata.as_object_mut() else {
+        return stream_metadata;
+    };
+    let default_stats = normalize_legacy_stats(stream_metadata_map.get("stats"));
     stream_metadata_map.insert("stats".to_owned(), default_stats);
     stream_metadata_map.insert(
         "version".to_owned(),
@@ -64,25 +86,10 @@ pub fn v1_v4(mut stream_metadata: Value) -> Value {
 }
 
 pub fn v2_v4(mut stream_metadata: Value) -> Value {
-    let stream_metadata_map = stream_metadata.as_object_mut().unwrap();
-    let stats = stream_metadata_map.get("stats").unwrap().clone();
-    let default_stats = json!({
-        "lifetime_stats": {
-            "events": stats.get("events").unwrap(),
-            "ingestion": stats.get("ingestion").unwrap(),
-            "storage": stats.get("storage").unwrap()
-        },
-        "current_stats": {
-            "events": stats.get("events").unwrap(),
-            "ingestion": stats.get("ingestion").unwrap(),
-            "storage": stats.get("storage").unwrap()
-        },
-        "deleted_stats": {
-            "events": 0,
-            "ingestion": 0,
-            "storage": 0
-        }
-    });
+    let Some(stream_metadata_map) = stream_metadata.as_object_mut() else {
+        return stream_metadata;
+    };
+    let default_stats = normalize_legacy_stats(stream_metadata_map.get("stats"));
     stream_metadata_map.insert("stats".to_owned(), default_stats);
     stream_metadata_map.insert(
         "version".to_owned(),
@@ -104,26 +111,10 @@ pub fn v2_v4(mut stream_metadata: Value) -> Value {
 }
 
 pub fn v3_v4(mut stream_metadata: Value) -> Value {
-    let stream_metadata_map: &mut serde_json::Map<String, Value> =
-        stream_metadata.as_object_mut().unwrap();
-    let stats = stream_metadata_map.get("stats").unwrap().clone();
-    let default_stats = json!({
-        "lifetime_stats": {
-            "events": stats.get("events").unwrap(),
-            "ingestion": stats.get("ingestion").unwrap(),
-            "storage": stats.get("storage").unwrap()
-        },
-        "current_stats": {
-            "events": stats.get("events").unwrap(),
-            "ingestion": stats.get("ingestion").unwrap(),
-            "storage": stats.get("storage").unwrap()
-        },
-        "deleted_stats": {
-            "events": 0,
-            "ingestion": 0,
-            "storage": 0
-        }
-    });
+    let Some(stream_metadata_map) = stream_metadata.as_object_mut() else {
+        return stream_metadata;
+    };
+    let default_stats = normalize_legacy_stats(stream_metadata_map.get("stats"));
     stream_metadata_map.insert("stats".to_owned(), default_stats);
     stream_metadata_map.insert(
         "version".to_owned(),
@@ -134,14 +125,23 @@ pub fn v3_v4(mut stream_metadata: Value) -> Value {
         Value::String(storage::CURRENT_OBJECT_STORE_VERSION.into()),
     );
 
-    let snapshot = stream_metadata_map.get("snapshot").unwrap().clone();
-    let version = snapshot
-        .as_object()
-        .and_then(|meta| meta.get("version"))
-        .and_then(|version| version.as_str());
-    if matches!(version, Some("v1")) {
-        let updated_snapshot = v1_v2_snapshot_migration(snapshot);
-        stream_metadata_map.insert("snapshot".to_owned(), updated_snapshot);
+    if let Some(snapshot) = stream_metadata_map.get("snapshot").cloned() {
+        let version = snapshot
+            .as_object()
+            .and_then(|meta| meta.get("version"))
+            .and_then(|version| version.as_str());
+        if matches!(version, Some("v1")) {
+            let updated_snapshot = v1_v2_snapshot_migration(snapshot);
+            stream_metadata_map.insert("snapshot".to_owned(), updated_snapshot);
+        }
+    } else {
+        stream_metadata_map.insert(
+            "snapshot".to_owned(),
+            json!({
+                "version": CURRENT_SNAPSHOT_VERSION,
+                "manifest_list": []
+            }),
+        );
     }
 
     stream_metadata
@@ -270,28 +270,37 @@ pub fn v6_v7(mut stream_metadata: Value) -> Value {
 }
 
 fn v1_v2_snapshot_migration(mut snapshot: Value) -> Value {
-    let manifest_list = snapshot.get("manifest_list").unwrap();
     let mut new_manifest_list = Vec::new();
-    for manifest in manifest_list.as_array().unwrap() {
-        let manifest_map = manifest.as_object().unwrap();
-        let time_lower_bound = manifest_map.get("time_lower_bound").unwrap();
-        let time_upper_bound = manifest_map.get("time_upper_bound").unwrap();
-        let new_manifest = json!({
-            "manifest_path": manifest_map.get("manifest_path").unwrap(),
-            "time_lower_bound": time_lower_bound,
-            "time_upper_bound": time_upper_bound,
-            "events_ingested": 0,
-            "ingestion_size": 0,
-            "storage_size": 0
-        });
-        new_manifest_list.push(new_manifest);
+    if let Some(manifests) = snapshot.get("manifest_list").and_then(Value::as_array) {
+        for manifest in manifests {
+            let Some(manifest_map) = manifest.as_object() else {
+                continue;
+            };
+            let (Some(manifest_path), Some(time_lower_bound), Some(time_upper_bound)) = (
+                manifest_map.get("manifest_path"),
+                manifest_map.get("time_lower_bound"),
+                manifest_map.get("time_upper_bound"),
+            ) else {
+                continue;
+            };
+            let new_manifest = json!({
+                "manifest_path": manifest_path,
+                "time_lower_bound": time_lower_bound,
+                "time_upper_bound": time_upper_bound,
+                "events_ingested": 0,
+                "ingestion_size": 0,
+                "storage_size": 0
+            });
+            new_manifest_list.push(new_manifest);
+        }
     }
-    let snapshot_map: &mut serde_json::Map<String, Value> = snapshot.as_object_mut().unwrap();
-    snapshot_map.insert(
-        "version".to_owned(),
-        Value::String(CURRENT_SNAPSHOT_VERSION.into()),
-    );
-    snapshot_map.insert("manifest_list".to_owned(), Value::Array(new_manifest_list));
+    if let Some(snapshot_map) = snapshot.as_object_mut() {
+        snapshot_map.insert(
+            "version".to_owned(),
+            Value::String(CURRENT_SNAPSHOT_VERSION.into()),
+        );
+        snapshot_map.insert("manifest_list".to_owned(), Value::Array(new_manifest_list));
+    }
     snapshot
 }
 

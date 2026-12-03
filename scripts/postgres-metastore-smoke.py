@@ -484,7 +484,7 @@ try:
         def status(path, method='GET', body=None):
             try:
                 request(path, method, body)
-                return 200
+                return http_requests[-1]['status']
             except urllib.error.HTTPError as error:
                 return error.code
         def ready():
@@ -625,7 +625,21 @@ try:
         results[mode]['bucket_outage_readiness'] = 503
         run('docker', 'start', mini)
         wait_for(lambda: status('/readiness') == 200)
-        request('/logstream/smoke', 'DELETE')
+        def wait_stream_deleted(stream_name='smoke'):
+            def cleared():
+                if mode.startswith('postgres'):
+                    db = 'tls' if mode == 'postgres-tls' else 'parseable'
+                    rem = run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', db, '-Atc',
+                              f"SELECT count(*) FROM parseable_documents WHERE starts_with(key,'{stream_name}/');")
+                    if rem != '0':
+                        return False
+                keys_now = list_keys(env['P_S3_URL'], bucket)
+                if any(k.startswith(f'{stream_name}/') or k.startswith(f'.tombstones/{stream_name}/') for k in keys_now):
+                    return False
+                return status(f'/logstream/{stream_name}', 'DELETE') == 404
+            wait_for(cleared, 60)
+        assert status('/logstream/smoke', 'DELETE') == 202
+        wait_stream_deleted('smoke')
         if mode.startswith('postgres'):
             database = 'tls' if mode == 'postgres-tls' else 'parseable'
             remaining = run('docker', 'exec', pg, 'psql', '-U', 'postgres', '-d', database, '-Atc', "SELECT count(*) FROM parseable_documents WHERE starts_with(key,'smoke/');")
@@ -663,21 +677,33 @@ try:
                 sql = lambda text: run('docker', 'exec', pg, 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', database, '-Atc', text)
                 if fault == 'before-data':
                     sql("INSERT INTO parseable_documents(tenant,key,kind,body) VALUES('','smoke/.stream/.deleting','document',''::bytea);")
+                    stop()
+                    start()
+                    wait_for(ready)
+                    listing = json.loads(request('/logstream'))
+                    assert all(item.get('name') != 'smoke' for item in listing), listing
+                    assert status('/query', 'POST', query) >= 400, 'cold loader admitted deleting stream'
+                    assert status('/logstream/smoke', 'DELETE') in (202, 404)
                 else:
                     sql("CREATE FUNCTION smoke_delete_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected row deletion failure'; END $$; CREATE TRIGGER smoke_delete_fault BEFORE DELETE ON parseable_documents FOR EACH ROW EXECUTE FUNCTION smoke_delete_fault();")
-                    assert status('/logstream/smoke', 'DELETE') >= 400
+                    assert status('/logstream/smoke', 'DELETE') == 202
+                    wait_for(lambda: not any(k.startswith('smoke/') for k in list_keys(env['P_S3_URL'], bucket)), 60)
+                    assert sql("SELECT count(*) FROM parseable_documents WHERE key='smoke/.stream/.deleting';") == '1'
+                    stop()
+                    start()
+                    wait_for(ready)
+                    listing = json.loads(request('/logstream'))
+                    assert all(item.get('name') != 'smoke' for item in listing), listing
+                    assert status('/query', 'POST', query) >= 400, 'cold loader admitted deleting stream'
+                    assert status('/logstream/smoke', 'PUT') == 409, 'recreate admitted deleting stream'
                     sql('DROP TRIGGER smoke_delete_fault ON parseable_documents; DROP FUNCTION smoke_delete_fault();')
-                stop()
-                start()
-                wait_for(ready)
-                listing = json.loads(request('/logstream'))
-                assert all(item.get('name') != 'smoke' for item in listing), listing
-                assert status('/query', 'POST', query) >= 400, 'cold loader admitted deleting stream'
-                request('/logstream/smoke', 'DELETE')
+                    assert status('/logstream/smoke', 'DELETE') in (202, 404)
+                wait_stream_deleted('smoke')
                 assert sql("SELECT count(*) FROM parseable_documents WHERE starts_with(key,'smoke/');") == '0'
                 assert not any(k.startswith('smoke/') for k in list_keys(env['P_S3_URL'], bucket))
                 request('/logstream/smoke', 'PUT')
-                request('/logstream/smoke', 'DELETE')
+                assert status('/logstream/smoke', 'DELETE') == 202
+                wait_stream_deleted('smoke')
                 restart_faults.append(dict(step=fault, hidden=True, cold_load_rejected=True, http_retry=True, recreation=True))
                 request('/logstream/smoke', 'PUT')
             results[mode]['interrupted_deletion_restart'] = restart_faults

@@ -5248,11 +5248,17 @@ impl Stream {
         self.metadata.read().expect(LOCK_EXPECT).hot_tier_enabled
     }
 
-    /// Marks this stream as being deleted. Once set, this flag is never
-    /// cleared for this in-memory entry — a deletion in progress runs to
-    /// completion (or is resumed on restart), it is never cancelled.
+    /// Marks this stream as being deleted. Once set, this flag stays set until
+    /// deletion finishes (or is rolled back by `clear_deleting` if writing the
+    /// durable tombstone fails).
     pub fn mark_deleting(&self) {
         self.metadata.write().expect(LOCK_EXPECT).deleting = true;
+    }
+
+    /// Rolls back `mark_deleting()` when persisting the durable tombstone fails,
+    /// so a transient storage error does not permanently strand a stream.
+    pub fn clear_deleting(&self) {
+        self.metadata.write().expect(LOCK_EXPECT).deleting = false;
     }
 
     pub fn is_deleting(&self) -> bool {
@@ -5973,6 +5979,24 @@ impl Streams {
             }
         }
         names
+    }
+
+    /// Removes `stream_name` from memory ONLY if the currently registered entry
+    /// is still marked `is_deleting()`. Prevents a background deletion job or
+    /// delayed reconciliation from evicting a stream that was legitimately
+    /// recreated under the same name after deletion finished.
+    pub fn delete_if_still_deleting(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
+        let tenant_id = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let mut guard = self.write().expect(LOCK_EXPECT);
+        if let Some(tenant_streams) = guard.get_mut(tenant_id)
+            && tenant_streams
+                .get(stream_name)
+                .is_some_and(|stream| stream.is_deleting())
+        {
+            tenant_streams.remove(stream_name);
+            return true;
+        }
+        false
     }
 
     pub fn contains(&self, stream_name: &str, tenant_id: &Option<String>) -> bool {
@@ -9420,6 +9444,27 @@ mod tests {
         assert!(!stream.is_deleting());
         stream.mark_deleting();
         assert!(stream.is_deleting());
+        stream.clear_deleting();
+        assert!(!stream.is_deleting());
+    }
+
+    #[test]
+    fn test_delete_if_still_deleting_preserves_live_stream() {
+        let options = Arc::new(Options::default());
+        let streams = Streams::default();
+        let live = streams.get_or_create(
+            options,
+            "s1".to_owned(),
+            LogStreamMetadata::default(),
+            None,
+            &None,
+        );
+        assert!(!streams.delete_if_still_deleting("s1", &None));
+        assert!(streams.contains("s1", &None));
+
+        live.mark_deleting();
+        assert!(streams.delete_if_still_deleting("s1", &None));
+        assert!(!streams.contains("s1", &None));
     }
 
     #[test]

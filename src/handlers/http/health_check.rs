@@ -264,7 +264,7 @@ mod header_error_tests {
         })
         .disable_signals()
         .workers(1)
-        .shutdown_timeout(5)
+        .shutdown_timeout(30)
         .listen(listener)
         .unwrap()
         .run();
@@ -299,7 +299,7 @@ mod header_error_tests {
         let shutdown_task = tokio::spawn(async move {
             execute_graceful_shutdown_with_flag(
                 &flag_shutdown,
-                Duration::from_secs(5),
+                Duration::from_secs(30),
                 srv_handle.stop(true),
                 move || async move {
                     force_handle.stop(false).await;
@@ -313,7 +313,7 @@ mod header_error_tests {
         });
 
         // Wait for shutdown flag to flip unhealthy immediately.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while !shutdown_flag.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }

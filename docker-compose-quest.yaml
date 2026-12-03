@@ -1,7 +1,5 @@
-# Pin Quest until stream DELETE returns 202 (issue #151).
-# Find pin references: grep -rnE 'issue #151|f4a026e' .
-# Remove the pin in quest-source here and QUEST_SOURCE_REF in
-# .github/workflows/integration-test.yaml; the five extends callers can stay.
+# Quest is pinned to 163bce00fe (Quest #133, expecting 202 Accepted on stream
+# DELETE) so scripts/ci/quest-api-key-hash.patch applies deterministically.
 #
 # Quest built straight from this commit fails TestSmokeAPIKeyLifecycle/GetAPIKey:
 # it expects GET /api/prism/v1/apikeys/{id} to return the key, and this server
@@ -11,7 +9,7 @@
 services:
   quest-source:
     build:
-      context: https://github.com/parseablehq/quest.git#${QUEST_SOURCE_REF:-f4a026eecde1badde8776ff366a743f9bbca2e67}
+      context: https://github.com/parseablehq/quest.git#${QUEST_SOURCE_REF:-163bce00fe42343b17661324d24a9536571d4892}
     # Rebuild by default so changing QUEST_SOURCE_REF cannot reuse stale source.
     # The <project>-quest tag does not encode the ref: after changing
     # QUEST_SOURCE_REF, rebuild before using up --no-build.

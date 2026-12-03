@@ -6,17 +6,21 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use ulid::Ulid;
 
 use crate::{
-    apikeys::{ApiKeyError, CreateApiKeyRequest},
+    apikeys::{
+        ApiKeyError, ApiKeyType, CreateApiKeyRequest, PatchApiKeyRequest,
+        validate_api_key as validate_api_key_value,
+    },
     handlers::http::{
         modal::utils::rbac_utils::{get_metadata, put_metadata},
         rbac::{RBACError, UPDATE_LOCK},
     },
     parseable::DEFAULT_TENANT,
     rbac::{
-        Users,
+        GLOBAL_INGESTOR_ROLE, GLOBAL_QUERIER_ROLE, Users,
         map::{read_user_groups, roles, users},
         role::model::{DefaultPrivilege, Role, RoleType},
-        user::{User, UserType, hash_api_key},
+        role_exists, system_role,
+        user::{User, UserType, api_key_hint, hash_api_key},
     },
     utils::{get_user_and_tenant_from_request, is_admin},
 };
@@ -191,7 +195,7 @@ fn tenant_entries(
             let (granting_roles, granting_groups) = {
                 let all_groups = read_user_groups();
                 let all_roles = roles();
-                let granting_roles: HashSet<String> = all_roles
+                let mut granting_roles: HashSet<String> = all_roles
                     .get(tenant)
                     .into_iter()
                     .flatten()
@@ -202,6 +206,15 @@ fn tenant_entries(
                     })
                     .map(|(name, _)| name.clone())
                     .collect();
+                for name in [GLOBAL_INGESTOR_ROLE, GLOBAL_QUERIER_ROLE] {
+                    if let Some(role) = system_role(name)
+                        && privileges
+                            .iter()
+                            .any(|privilege| role_has_privilege(&role, privilege))
+                    {
+                        granting_roles.insert(name.to_owned());
+                    }
+                }
                 let granting_groups: HashSet<String> = all_groups
                     .get(tenant)
                     .into_iter()
@@ -266,19 +279,11 @@ fn validate_roles(
     tenant_id: &Option<String>,
 ) -> Result<(), ApiKeyError> {
     let tenant = tenant_or_default(tenant_id);
-    let missing: Vec<String> = {
-        let tenant_roles = roles();
-        role_names
-            .iter()
-            .filter(|r| {
-                tenant_roles
-                    .get(tenant)
-                    .map(|m| !m.contains_key(*r))
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect()
-    };
+    let missing: Vec<String> = role_names
+        .iter()
+        .filter(|r| !role_exists(tenant, r))
+        .cloned()
+        .collect();
     if !missing.is_empty() {
         return Err(ApiKeyError::Rbac(RBACError::RolesDoNotExist(missing)));
     }
@@ -307,11 +312,32 @@ pub async fn create_api_key(
 ) -> Result<impl Responder, ApiKeyError> {
     let (created_by, tenant_id) = verify_admin(&req)?;
 
+    if body.key_name.trim().is_empty() {
+        return Err(ApiKeyError::InvalidApiKeyName);
+    }
+
     let guard = UPDATE_LOCK.lock().await;
 
-    // Validate role assignments under the update lock so a concurrent role
-    // update cannot invalidate the check.
-    validate_roles(&body.roles, &tenant_id)?;
+    // Typed keys get server-managed roles; the existing UI/API flow keeps
+    // assigning explicit roles when apiKeyType is omitted.
+    let assigned_roles = match body.api_key_type {
+        Some(api_key_type) => {
+            if !body.roles.is_empty() {
+                return Err(ApiKeyError::ApiKeyTypeWithRoles);
+            }
+            let role = match api_key_type {
+                ApiKeyType::Ingestor => GLOBAL_INGESTOR_ROLE,
+                ApiKeyType::Query => GLOBAL_QUERIER_ROLE,
+            };
+            HashSet::from([role.to_string()])
+        }
+        None => {
+            // Validate role assignments under the update lock so a concurrent role
+            // update cannot invalidate the check.
+            validate_roles(&body.roles, &tenant_id)?;
+            body.roles
+        }
+    };
 
     // Duplicate key-name detection inside the same tenant.
     let existing = collect_tenant_api_keys(&tenant_id);
@@ -325,12 +351,25 @@ pub async fn create_api_key(
 
     let key_id = Ulid::new();
     // The key is kept only until the response is written: the user holds its hash
-    let api_key_value = generate_api_key_value();
+    let api_key_value = if let Some(api_key) = body.api_key {
+        validate_api_key_value(&api_key)?;
+        api_key
+    } else {
+        generate_api_key_value()
+    };
+    let candidate_hash = hash_api_key(&api_key_value);
+    if existing
+        .iter()
+        .filter_map(|user| user.as_api_key())
+        .any(|key| key.key_hash == candidate_hash)
+    {
+        return Err(ApiKeyError::DuplicateApiKey);
+    }
     let mut user = User::new_api_key(
         key_id,
         api_key_value.clone(),
         body.key_name,
-        body.roles,
+        assigned_roles,
         created_by,
         tenant_id.clone(),
     );
@@ -372,6 +411,115 @@ pub async fn create_api_key(
     }
 
     let response = ApiKeyResponse::created(&user, api_key_value)?;
+    Ok(HttpResponse::Ok().json(response))
+}
+
+/// PATCH /api/prism/v1/apikeys/{key_id}
+///
+/// Update a key's name and/or secret value without changing its identity or roles.
+/// Preserves the hash-only storage invariant: the server stores only `key_hash`
+/// and `key_hint`. Returns the new key value once when `apiKey` is rotated, or
+/// the masked key when only `keyName` is updated.
+pub async fn patch_api_key(
+    req: HttpRequest,
+    path: web::Path<String>,
+    web::Json(body): web::Json<PatchApiKeyRequest>,
+) -> Result<impl Responder, ApiKeyError> {
+    let (caller_userid, tenant_id) = verify_admin(&req)?;
+    let key_id_str = path.into_inner();
+    let key_id =
+        Ulid::from_string(&key_id_str).map_err(|_| ApiKeyError::KeyNotFound(key_id_str.clone()))?;
+    if body.key_name.is_none() && body.api_key.is_none() {
+        return Err(ApiKeyError::EmptyApiKeyUpdate);
+    }
+
+    let guard = UPDATE_LOCK.lock().await;
+    let existing = collect_tenant_api_keys(&tenant_id);
+    let mut user = existing
+        .iter()
+        .find(|user| user.as_api_key().is_some_and(|key| key.key_id == key_id))
+        .cloned()
+        .ok_or_else(|| ApiKeyError::KeyNotFound(key_id_str))?;
+    let current = user.as_api_key().expect("selected API key user");
+    let key_name = body.key_name.unwrap_or_else(|| current.key_name.clone());
+
+    if key_name.trim().is_empty() {
+        return Err(ApiKeyError::InvalidApiKeyName);
+    }
+
+    let rotated_key = if let Some(new_key) = body.api_key {
+        let new_hash = hash_api_key(&new_key);
+        if new_hash != current.key_hash {
+            validate_api_key_value(&new_key)?;
+            if existing.iter().any(|other| {
+                other
+                    .as_api_key()
+                    .is_some_and(|key| key.key_id != key_id && key.key_hash == new_hash)
+            }) {
+                return Err(ApiKeyError::DuplicateApiKey);
+            }
+            Some((new_key, new_hash))
+        } else {
+            // Re-submitting the same key value is a no-op; still return it as
+            // provided rather than failing validation or duplicate checks.
+            None
+        }
+    } else {
+        None
+    };
+
+    if existing.iter().any(|other| {
+        other
+            .as_api_key()
+            .is_some_and(|key| key.key_id != key_id && key.key_name == key_name)
+    }) {
+        return Err(ApiKeyError::DuplicateKeyName(key_name));
+    }
+
+    let changed = key_name != current.key_name || rotated_key.is_some();
+    if changed {
+        let key = match &mut user.ty {
+            UserType::ApiKey(key) => key,
+            _ => unreachable!("selected API key user"),
+        };
+        key.key_name.clone_from(&key_name);
+        if let Some((ref new_key, ref new_hash)) = rotated_key {
+            key.key_hash.clone_from(new_hash);
+            key.key_hint = api_key_hint(new_key);
+        }
+        key.modified_at = Utc::now();
+
+        let mut metadata = get_metadata(&tenant_id).await?;
+        let stored = metadata
+            .users
+            .iter_mut()
+            .find(|stored| stored.userid() == user.userid())
+            .ok_or_else(|| ApiKeyError::KeyNotFound(key_id.to_string()))?;
+        stored.clone_from(&user);
+        put_metadata(&metadata, &tenant_id).await?;
+        Users.put_user(user.clone());
+    }
+    // A retry also re-sends an already applied update to any lagging nodes.
+    if let Err(error) = crate::handlers::http::cluster::sync_user_creation(
+        &req,
+        user.clone(),
+        &None,
+        &tenant_id,
+        &caller_userid,
+    )
+    .await
+    {
+        if matches!(&error, RBACError::HeaderBuild(_)) {
+            return Err(error.into());
+        }
+        return Err(ApiKeyError::UpdateSyncFailed(error.to_string()));
+    }
+    drop(guard);
+
+    let response = match rotated_key {
+        Some((new_key, _)) => ApiKeyResponse::created(&user, new_key)?,
+        None => ApiKeyResponse::masked(&user)?,
+    };
     Ok(HttpResponse::Ok().json(response))
 }
 
@@ -1210,6 +1358,8 @@ mod tests {
                     key_name: key_name.clone(),
                     roles: role_set(role),
                     ttl_seconds: None,
+                    api_key: None,
+                    api_key_type: None,
                 };
                 let Err(err) = create_api_key(req.clone(), web::Json(body)).await else {
                     panic!("API key with role {role} must be rejected");
@@ -1221,5 +1371,254 @@ mod tests {
                 assert_eq!(err.status_code(), StatusCode::BAD_REQUEST, "role {role}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn create_patch_validate_and_get_api_key_preserve_hash_only_invariant() {
+        crate::parseable::install_default_test_parseable();
+        let _serial = rbac_state().await;
+
+        let admin_user = format!("apikey_admin_{}", Ulid::new()).to_lowercase();
+        let admin_role = format!("apikey_admins_{}", Ulid::new()).to_lowercase();
+        mut_roles()
+            .entry(DEFAULT_TENANT.to_owned())
+            .or_default()
+            .insert(
+                admin_role.clone(),
+                Role::create_user_role(vec![DefaultPrivilege::Admin]),
+            );
+        // Ensure StorageMetadata exists for default tenant in test metastore
+        let mut meta = get_metadata(&None)
+            .await
+            .unwrap_or_else(|_| crate::storage::StorageMetadata::default());
+        let (mut admin, _) = User::new_basic(admin_user.clone(), None, false);
+        admin.roles.insert(admin_role);
+        Users.put_user(admin.clone());
+        if !meta.users.iter().any(|u| u.userid() == admin.userid()) {
+            meta.users.push(admin.clone());
+        }
+        put_metadata(&meta, &None).await.unwrap();
+
+        let session_id = Ulid::new();
+        Users.new_session(
+            &admin,
+            SessionKey::SessionId(session_id),
+            chrono::TimeDelta::hours(1),
+        );
+        let cookie = Cookie::new("session", session_id.to_string());
+
+        let app = actix_test::init_service(
+            App::new().service(web::scope("/api/prism/v1").service(Server::get_apikeys_webscope())),
+        )
+        .await;
+
+        let key1_val = uuid::Uuid::new_v4().to_string();
+        let key1_name = format!("key1_{}", Ulid::new());
+
+        // 1. Unknown field in CreateApiKeyRequest -> 400 Bad Request
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/prism/v1/apikeys")
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({
+                    "keyName": key1_name,
+                    "bogusField": true
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. apiKeyType combined with roles -> 400 Bad Request
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/prism/v1/apikeys")
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({
+                    "keyName": key1_name,
+                    "apiKeyType": "ingestor",
+                    "roles": ["some-role"]
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Create typed ingestor key with caller-provided UUID v4
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/prism/v1/apikeys")
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({
+                    "keyName": key1_name,
+                    "apiKey": key1_val,
+                    "apiKeyType": "ingestor"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let created: serde_json::Value = actix_test::read_body_json(resp).await;
+        let key_id = created["keyId"].as_str().unwrap().to_owned();
+        assert_eq!(created["apiKey"], key1_val);
+        assert_eq!(created["keyName"], key1_name);
+        assert_eq!(created["roles"], serde_json::json!([GLOBAL_INGESTOR_ROLE]));
+
+        // 4. GET /apikeys/{id} returns masked key (hash-only invariant!)
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/api/prism/v1/apikeys/{key_id}"))
+                .cookie(cookie.clone())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let fetched: serde_json::Value = actix_test::read_body_json(resp).await;
+        let expected_mask1 = format!("****{}", &key1_val[key1_val.len() - 4..]);
+        assert_eq!(fetched["apiKey"], expected_mask1);
+
+        // 5. Duplicate caller-provided apiKey value -> 409 Conflict (detected via hash)
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/prism/v1/apikeys")
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({
+                    "keyName": format!("dup_{}", Ulid::new()),
+                    "apiKey": key1_val,
+                    "apiKeyType": "query"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 6. List with ?privilege=ingestor includes the typed ingestor system-role key
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/api/prism/v1/apikeys?privilege=ingestor")
+                .cookie(cookie.clone())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let listed: Vec<serde_json::Value> = actix_test::read_body_json(resp).await;
+        assert!(listed.iter().any(|e| e["keyId"] == key_id));
+
+        // 7. PATCH with empty payload -> 400 Bad Request
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::patch()
+                .uri(&format!("/api/prism/v1/apikeys/{key_id}"))
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 8. PATCH keyName only -> 200 with updated name & masked key
+        let renamed = format!("key1_renamed_{}", Ulid::new());
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::patch()
+                .uri(&format!("/api/prism/v1/apikeys/{key_id}"))
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({ "keyName": renamed }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let patched_name: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(patched_name["keyName"], renamed);
+        assert_eq!(patched_name["apiKey"], expected_mask1);
+
+        // 9. PATCH apiKey with invalid UUID -> 400 Bad Request
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::patch()
+                .uri(&format!("/api/prism/v1/apikeys/{key_id}"))
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({ "apiKey": "not-a-uuid-v4" }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 10. PATCH apiKey with new UUID v4 -> rotates hash, invalidates old key, GET remains masked
+        let key2_val = uuid::Uuid::new_v4().to_string();
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::patch()
+                .uri(&format!("/api/prism/v1/apikeys/{key_id}"))
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({ "apiKey": key2_val }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rotated: serde_json::Value = actix_test::read_body_json(resp).await;
+        assert_eq!(rotated["apiKey"], key2_val);
+
+        // GET /apikeys/{id} returns new masked hint (not plaintext!)
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/api/prism/v1/apikeys/{key_id}"))
+                .cookie(cookie.clone())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let after_rotate: serde_json::Value = actix_test::read_body_json(resp).await;
+        let expected_mask2 = format!("****{}", &key2_val[key2_val.len() - 4..]);
+        assert_eq!(after_rotate["apiKey"], expected_mask2);
+
+        // Stored metadata never stores plaintext apiKey
+        let raw_meta = crate::parseable::PARSEABLE
+            .metastore
+            .get_parseable_metadata(&None)
+            .await
+            .unwrap()
+            .unwrap();
+        let raw_str = String::from_utf8_lossy(&raw_meta);
+        assert!(!raw_str.contains(&key1_val));
+        assert!(!raw_str.contains(&key2_val));
+
+        // /validate rejects old key and accepts rotated key
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/prism/v1/apikeys/validate")
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({ "apiKey": key1_val }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            actix_test::read_body_json::<serde_json::Value, _>(resp).await["valid"],
+            false
+        );
+
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/prism/v1/apikeys/validate")
+                .cookie(cookie.clone())
+                .set_json(serde_json::json!({ "apiKey": key2_val }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            actix_test::read_body_json::<serde_json::Value, _>(resp).await["valid"],
+            true
+        );
     }
 }

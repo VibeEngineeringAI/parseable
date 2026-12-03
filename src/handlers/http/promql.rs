@@ -1662,25 +1662,22 @@ fn group_rows(
                 "sum metrics require cumulative aggregation temporality",
             ));
         }
-        if data_point_flags
+        let is_stale = data_point_flags
             .as_ref()
             .and_then(|col| col.value_at(row))
-            .unwrap_or(0.0) as u32
-            & 1
-            != 0
-        {
-            return Err(ApiError::execution(
-                "OTLP no-recorded-value/staleness markers are not supported",
-            ));
-        }
+            .is_some_and(|flags| flags.is_finite() && flags >= 0.0 && ((flags as u64) & 1) != 0);
         let timestamp_ms = time_unix_nano
             .as_ref()
             .ok_or_else(|| ApiError::execution("missing metric timestamp"))?
             .value_at(row)?;
-        let value = data_point_value
-            .as_ref()
-            .and_then(|col| col.value_at(row))
-            .ok_or_else(|| ApiError::execution("metric is missing its numeric value"))?;
+        let value = if is_stale {
+            f64::from_bits(promql::STALE_NAN_BITS)
+        } else {
+            data_point_value
+                .as_ref()
+                .and_then(|col| col.value_at(row))
+                .ok_or_else(|| ApiError::execution("metric is missing its numeric value"))?
+        };
         grouped.entry(labels).or_default().push(Sample {
             timestamp_ms,
             value,
@@ -2401,5 +2398,136 @@ mod tests {
         let repeated_slices: Vec<RecordBatch> = (0..8).map(|_| medium_batch.clone()).collect();
         let err = admit_batches(repeated_slices, 10_000, TEST_LIMIT).unwrap_err();
         assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
+    }
+
+    #[test]
+    fn otlp_no_recorded_value_flags_become_stale_nan_in_instant_and_range_queries() {
+        use arrow_array::{Float64Array, Int64Array, StringArray};
+
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "metric_name",
+                Arc::new(StringArray::from(vec![
+                    "cpu_usage",
+                    "cpu_usage",
+                    "cpu_usage",
+                    "http_requests_total",
+                    "http_requests_total",
+                ])) as ArrayRef,
+            ),
+            (
+                "metric_type",
+                Arc::new(StringArray::from(vec![
+                    "gauge", "gauge", "gauge", "sum", "sum",
+                ])) as ArrayRef,
+            ),
+            (
+                "aggregation_temporality",
+                Arc::new(Int64Array::from(vec![None, None, None, Some(2), Some(2)])) as ArrayRef,
+            ),
+            (
+                "data_point_flags",
+                Arc::new(Int64Array::from(vec![0, 1, 0, 0, 1])) as ArrayRef,
+            ),
+            (
+                "time_unix_nano",
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_000_000_000_i64,   // t = 1s (1000 ms)
+                    61_000_000_000_i64,  // t = 61s (61000 ms) - stale marker with NULL value
+                    121_000_000_000_i64, // t = 121s (121000 ms) - fresh sample
+                    1_000_000_000_i64,   // t = 1s
+                    61_000_000_000_i64,  // t = 61s - stale marker with dummy numeric value
+                ])) as ArrayRef,
+            ),
+            (
+                "data_point_value",
+                Arc::new(Float64Array::from(vec![
+                    Some(42.0),
+                    None, // OTLP NO_RECORDED_VALUE points commonly omit numeric value
+                    Some(55.0),
+                    Some(10.0),
+                    Some(0.0),
+                ])) as ArrayRef,
+            ),
+            (
+                "service_name",
+                Arc::new(StringArray::from(vec!["api", "api", "api", "api", "api"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        // Gauge instant & range evaluation across live -> stale -> live
+        let gauge_plan = QueryPlan::parse("cpu_usage").unwrap();
+        let mut grouped = BTreeMap::new();
+        group_rows(&gauge_plan, &mut grouped, &batch).unwrap();
+        let series = finish_series(grouped).unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].samples.len(), 3);
+        assert_eq!(series[0].samples[1].value.to_bits(), promql::STALE_NAN_BITS);
+
+        // Instant query at t=10s sees 42.0
+        let before_stale = promql::evaluate(&gauge_plan, &series, 10_000).unwrap();
+        match before_stale {
+            promql::QueryValue::Vector(points) => {
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].sample.value, 42.0);
+            }
+            other => panic!("expected Vector, got {other:?}"),
+        }
+
+        // Instant query at t=70s (after stale marker at 61s) omits the stale series
+        let at_stale = promql::evaluate(&gauge_plan, &series, 70_000).unwrap();
+        assert_eq!(at_stale, promql::QueryValue::Vector(vec![]));
+
+        // Instant query at t=130s (after fresh sample at 121s) returns 55.0
+        let after_recovery = promql::evaluate(&gauge_plan, &series, 130_000).unwrap();
+        match after_recovery {
+            promql::QueryValue::Vector(points) => {
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].sample.value, 55.0);
+            }
+            other => panic!("expected Vector, got {other:?}"),
+        }
+
+        // Range query from t=10s to t=130s step 60s has points at 10s (42.0) and 130s (55.0), skipping 70s
+        let range = promql::evaluate_range(&gauge_plan, &series, 10_000, 130_000, 60_000).unwrap();
+        match range {
+            promql::QueryValue::Matrix(mat) => {
+                assert_eq!(mat.len(), 1);
+                let pts: Vec<(i64, f64)> = mat[0]
+                    .samples
+                    .iter()
+                    .map(|s| (s.timestamp_ms, s.value))
+                    .collect();
+                assert_eq!(pts, vec![(10_000, 42.0), (130_000, 55.0)]);
+            }
+            other => panic!("expected Matrix, got {other:?}"),
+        }
+
+        // Range function ignores stale NaN markers
+        let count_plan = QueryPlan::parse("count_over_time(cpu_usage[5m])").unwrap();
+        let count_val = promql::evaluate(&count_plan, &series, 130_000).unwrap();
+        match count_val {
+            promql::QueryValue::Vector(points) => {
+                assert_eq!(points.len(), 1);
+                assert_eq!(points[0].sample.value, 2.0);
+            }
+            other => panic!("expected Vector, got {other:?}"),
+        }
+
+        // Cumulative sum with NO_RECORDED_VALUE flag also produces STALE_NAN_BITS cleanly
+        let sum_plan = QueryPlan::parse("http_requests_total").unwrap();
+        let mut sum_grouped = BTreeMap::new();
+        group_rows(&sum_plan, &mut sum_grouped, &batch).unwrap();
+        let sum_series = finish_series(sum_grouped).unwrap();
+        assert_eq!(sum_series.len(), 1);
+        assert_eq!(
+            sum_series[0].samples[1].value.to_bits(),
+            promql::STALE_NAN_BITS
+        );
+        assert_eq!(
+            promql::evaluate(&sum_plan, &sum_series, 70_000).unwrap(),
+            promql::QueryValue::Vector(vec![])
+        );
     }
 }

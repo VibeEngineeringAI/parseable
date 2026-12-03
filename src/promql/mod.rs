@@ -26,7 +26,7 @@ const MAX_QUERY_BYTES: usize = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 256;
 // Prometheus's stale NaN is distinct from an ordinary NaN sample.
-const STALE_NAN_BITS: u64 = 0x7ff0000000000002;
+pub const STALE_NAN_BITS: u64 = 0x7ff0000000000002;
 
 pub type Labels = BTreeMap<String, String>;
 

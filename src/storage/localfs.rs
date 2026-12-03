@@ -954,15 +954,20 @@ impl ObjectStorage for LocalFS {
         };
 
         let result = fs::remove_dir_all(&path).await;
-        if result.is_ok() {
-            increment_object_store_calls_by_date(
-                "DELETE",
-                &Utc::now().date_naive().to_string(),
-                tenant_str,
-            );
+        match result {
+            Ok(()) => {
+                increment_object_store_calls_by_date(
+                    "DELETE",
+                    &Utc::now().date_naive().to_string(),
+                    tenant_str,
+                );
+                Ok(())
+            }
+            // Idempotent retry: a resumed background deletion may run after the
+            // directory was already removed before the tombstone was cleared.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
         }
-
-        Ok(result?)
     }
 
     async fn try_delete_node_meta(
@@ -1006,7 +1011,7 @@ impl ObjectStorage for LocalFS {
         let entries: Vec<DirEntry> = directories.try_collect().await?;
         let entries = entries
             .into_iter()
-            .map(|entry| dir_with_stream(entry, ignore_dir));
+            .map(|entry| dir_with_stream(entry, &self.root, ignore_dir));
 
         let logstream_dirs: Vec<Option<String>> =
             FuturesUnordered::from_iter(entries).try_collect().await?;
@@ -1383,6 +1388,7 @@ async fn dir_with_old_stream(
 
 async fn dir_with_stream(
     entry: DirEntry,
+    root: &Path,
     ignore_dirs: &[&str],
 ) -> Result<Option<String>, ObjectStorageError> {
     let dir_name = entry
@@ -1397,8 +1403,22 @@ async fn dir_with_stream(
         return Ok(None);
     }
 
-    if entry.file_type().await?.is_dir() {
+    let file_type = match entry.file_type().await {
+        Ok(ft) => ft,
+        // A stream directory removed concurrently by background deletion vanishes mid-scan.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+
+    if file_type.is_dir() {
         let path = entry.path();
+        let tombstone_marker = root
+            .join(crate::storage::TOMBSTONE_ROOT_DIRECTORY)
+            .join(&dir_name)
+            .join(crate::storage::TOMBSTONE_MARKER_FILE_NAME);
+        if tombstone_marker.exists() {
+            return Ok(None);
+        }
 
         // even in ingest mode, we should only look for the global stream metadata file
         let stream_json_path = path
@@ -1407,6 +1427,9 @@ async fn dir_with_stream(
 
         if stream_json_path.exists() {
             Ok(Some(dir_name))
+        } else if !path.exists() {
+            // Directory vanished mid-deletion after read_dir.
+            Ok(None)
         } else {
             let err: Box<dyn std::error::Error + Send + Sync + 'static> =
                 format!("found {}", entry.path().display()).into();
@@ -4985,5 +5008,59 @@ mod upload_multipart_tests {
                 .await,
             Err(ObjectStorageError::NoSuchKey(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn delete_stream_is_idempotent_and_list_streams_skips_tombstoned_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFS::new(dir.path().to_path_buf());
+
+        // Create two streams: `live` and `deleting`
+        storage
+            .put_object(
+                RelativePath::new("live/.stream/.stream.json"),
+                Bytes::from_static(b"{}"),
+                &None,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_object(
+                RelativePath::new("deleting/.stream/.stream.json"),
+                Bytes::from_static(b"{}"),
+                &None,
+            )
+            .await
+            .unwrap();
+        // Put a leftover data file under `deleting`, write tombstone, and eagerly delete stream.json
+        storage
+            .put_object(
+                RelativePath::new("deleting/date=2026-01-01/part.parquet"),
+                Bytes::from_static(b"data"),
+                &None,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_object(
+                &crate::storage::object_storage::tombstone_path("deleting", &None),
+                Bytes::from_static(b"null"),
+                &None,
+            )
+            .await
+            .unwrap();
+        storage
+            .delete_object(RelativePath::new("deleting/.stream/.stream.json"), &None)
+            .await
+            .unwrap();
+
+        // list_streams must ignore the tombstoned directory without erroring
+        let listed = storage.list_streams().await.unwrap();
+        assert!(listed.contains("live"));
+        assert!(!listed.contains("deleting"));
+
+        // delete_stream succeeds on first call AND is idempotent on retry when already removed
+        storage.delete_stream("deleting", &None).await.unwrap();
+        storage.delete_stream("deleting", &None).await.unwrap();
     }
 }

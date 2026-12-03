@@ -288,6 +288,16 @@ pub trait Metastore: std::fmt::Debug + Send + Sync {
         obj: &dyn MetastoreObject,
         tenant_id: &Option<String>,
     ) -> Result<(), MetastoreError>;
+
+    /// user preferences
+    async fn get_all_user_preferences(
+        &self,
+    ) -> Result<HashMap<String, HashMap<String, Bytes>>, MetastoreError>;
+    async fn put_user_preferences(
+        &self,
+        obj: &dyn MetastoreObject,
+        tenant_id: &Option<String>,
+    ) -> Result<(), MetastoreError>;
     /// Remove obsolete copies after the destination has been durably written.
     async fn reconcile_filter(
         &self,
@@ -443,6 +453,24 @@ pub trait Metastore: std::fmt::Debug + Send + Sync {
         stream_name: &str,
         tenant_id: &Option<String>,
     ) -> Result<bool, MetastoreError>;
+    /// Durably mark a stream as deleting (writes the tombstone / deleting marker),
+    /// invalidate cached metadata, and eagerly hide the stream from listings where supported.
+    async fn begin_stream_deletion(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<(), MetastoreError>;
+    /// Clear the durable deletion marker after background physical and local cleanup completes.
+    async fn clear_stream_deletion_tombstone(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<(), MetastoreError>;
+    /// List streams with an active durable deletion marker for startup / periodic reconciliation.
+    async fn list_deleting_streams(
+        &self,
+        tenant_id: &Option<String>,
+    ) -> Result<Vec<String>, MetastoreError>;
     /// Remove stream metadata and its data, preserving the backend's deletion order.
     async fn delete_stream(
         &self,

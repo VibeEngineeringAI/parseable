@@ -19,6 +19,7 @@
 pub mod dashboard_patch;
 pub mod dashboards;
 pub mod filters;
+pub mod preferences;
 
 use serde::{Deserialize, Serialize};
 

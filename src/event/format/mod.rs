@@ -708,6 +708,73 @@ pub fn detect_schema_conflicts(
     conflicts
 }
 
+/// Whether `val` is compatible with `target_type`, including structural
+/// Arrow types (`List`/`Struct`/`Map`) validated at decode time.
+fn value_compatible_with_target(
+    val: &Value,
+    target_type: &DataType,
+    schema_version: SchemaVersion,
+) -> bool {
+    if val.is_null() {
+        return true;
+    }
+    if val.is_array() && target_type.is_list() {
+        return true;
+    }
+    if val.is_object() && matches!(target_type, DataType::Struct(_) | DataType::Map(_, _)) {
+        return true;
+    }
+    value_compatible_with_type(val, target_type, schema_version)
+}
+
+/// Picks a deterministic, collision-free target key starting from `candidate`.
+///
+/// A candidate is rejected if:
+/// - it is already occupied in the current record (`occupied`), or
+/// - `existing_schema` (or `inferred_types`, when provided) already defines it
+///   with a type incompatible with `val`.
+///
+/// An existing sibling column with a compatible type is intentionally reused
+/// when not already present in the current record, avoiding unbounded column
+/// proliferation across batches.
+fn disambiguate_renamed_key(
+    candidate: &str,
+    val: &Value,
+    occupied: &HashSet<String>,
+    existing_schema: &HashMap<String, Arc<Field>>,
+    inferred_types: Option<&HashMap<&str, &DataType>>,
+    schema_version: SchemaVersion,
+) -> String {
+    let is_available = |name: &str| {
+        if occupied.contains(name) {
+            return false;
+        }
+        let target_type = existing_schema
+            .get(name)
+            .map(|f| f.data_type())
+            .or_else(|| inferred_types.and_then(|m| m.get(name).copied()));
+        if let Some(target_type) = target_type
+            && !value_compatible_with_target(val, target_type, schema_version)
+        {
+            return false;
+        }
+        true
+    };
+
+    if is_available(candidate) {
+        return candidate.to_owned();
+    }
+
+    let mut suffix_idx: usize = 2;
+    loop {
+        let next = format!("{candidate}_{suffix_idx}");
+        if is_available(&next) {
+            return next;
+        }
+        suffix_idx += 1;
+    }
+}
+
 /// Renames fields in JSON values according to the provided field mapping.
 /// Used to resolve schema conflicts by renaming fields with conflicting types.
 /// Renames conflicting JSON fields to typed sibling columns, but only for
@@ -720,6 +787,11 @@ pub fn detect_schema_conflicts(
 /// `level`, while `{ "level": "info" }` becomes `{ "level_utf8": "info" }`.
 /// This avoids routing compatible values into the sibling column and then
 /// failing validation, e.g. `level_utf8` expecting `Utf8` but receiving `30`.
+///
+/// If the renamed key already exists in the record (or exists in
+/// `existing_schema` with an incompatible type), it is deterministically
+/// disambiguated (`<candidate>_2`, `<candidate>_3`, ...) so existing sibling
+/// fields are never silently overwritten.
 pub fn rename_conflicting_fields_in_json(
     values: Vec<Value>,
     field_mapping: &HashMap<String, String>,
@@ -734,22 +806,39 @@ pub fn rename_conflicting_fields_in_json(
         .into_iter()
         .map(|value| {
             if let Value::Object(map) = value {
-                let new_map: serde_json::Map<String, Value> = map
-                    .into_iter()
-                    .map(|(key, val)| {
-                        if let Some(new_key) = field_mapping.get(&key) {
-                            if existing_schema.get(&key).is_some_and(|field| {
-                                value_compatible_with_type(&val, field.data_type(), schema_version)
-                            }) {
-                                (key, val)
-                            } else {
-                                (new_key.clone(), val)
-                            }
+                let mut new_map = serde_json::Map::with_capacity(map.len());
+                let mut occupied = HashSet::with_capacity(map.len());
+                let mut pending_renames: Vec<(String, Value)> = Vec::new();
+
+                for (key, val) in map {
+                    if let Some(new_key) = field_mapping.get(&key) {
+                        if existing_schema.get(&key).is_some_and(|field| {
+                            value_compatible_with_type(&val, field.data_type(), schema_version)
+                        }) {
+                            occupied.insert(key.clone());
+                            new_map.insert(key, val);
                         } else {
-                            (key, val)
+                            pending_renames.push((new_key.clone(), val));
                         }
-                    })
-                    .collect();
+                    } else {
+                        occupied.insert(key.clone());
+                        new_map.insert(key, val);
+                    }
+                }
+
+                for (candidate, val) in pending_renames {
+                    let final_key = disambiguate_renamed_key(
+                        &candidate,
+                        &val,
+                        &occupied,
+                        existing_schema,
+                        None,
+                        schema_version,
+                    );
+                    occupied.insert(final_key.clone());
+                    new_map.insert(final_key, val);
+                }
+
                 Value::Object(new_map)
             } else {
                 value
@@ -829,42 +918,65 @@ pub fn rename_per_record_type_mismatches(
             if !needs_rename {
                 return Value::Object(map);
             }
-            let new_map: serde_json::Map<String, Value> = map
-                .into_iter()
-                .map(|(key, val)| {
-                    if val.is_null() {
-                        return (key, val);
-                    }
-                    // Prefer storage's declared type; fall back to the inferred
-                    // type so within-batch mismatches on new fields are caught.
-                    let target_type = existing_schema
-                        .get(&key)
-                        .map(|f| f.data_type())
-                        .or_else(|| inferred_types.get(key.as_str()).copied());
-                    let Some(target_type) = target_type else {
-                        return (key, val);
-                    };
-                    // When the resolved target is a structural arrow type
-                    // (list/struct/map), arrow validates conformance at decode
-                    // time and value_compatible_with_type can't reliably judge
-                    // arrays/objects — skip to avoid spurious renames of valid
-                    // nested values. Scalars still flow through the check, so
-                    // an array landing on e.g. a Utf8 column is still routed
-                    // to a typed sibling rather than crashing decode.
-                    if (val.is_array() || val.is_object())
-                        && (target_type.is_list()
-                            || matches!(target_type, DataType::Struct(_) | DataType::Map(_, _)))
-                    {
-                        return (key, val);
-                    }
-                    if value_compatible_with_type(&val, target_type, schema_version) {
-                        return (key, val);
-                    }
-                    let suffix = get_datatype_suffix(&datatype_for_value(&val));
-                    let new_key = format!("{key}_{suffix}");
-                    (new_key, val)
-                })
-                .collect();
+            let mut new_map = serde_json::Map::with_capacity(map.len());
+            let mut occupied = HashSet::with_capacity(map.len());
+            let mut pending_renames: Vec<(String, Value)> = Vec::new();
+
+            for (key, val) in map {
+                if val.is_null() {
+                    occupied.insert(key.clone());
+                    new_map.insert(key, val);
+                    continue;
+                }
+                // Prefer storage's declared type; fall back to the inferred
+                // type so within-batch mismatches on new fields are caught.
+                let target_type = existing_schema
+                    .get(&key)
+                    .map(|f| f.data_type())
+                    .or_else(|| inferred_types.get(key.as_str()).copied());
+                let Some(target_type) = target_type else {
+                    occupied.insert(key.clone());
+                    new_map.insert(key, val);
+                    continue;
+                };
+                // When the resolved target is a structural arrow type
+                // (list/struct/map), arrow validates conformance at decode
+                // time and value_compatible_with_type can't reliably judge
+                // arrays/objects — skip to avoid spurious renames of valid
+                // nested values. Scalars still flow through the check, so
+                // an array landing on e.g. a Utf8 column is still routed
+                // to a typed sibling rather than crashing decode.
+                if (val.is_array() || val.is_object())
+                    && (target_type.is_list()
+                        || matches!(target_type, DataType::Struct(_) | DataType::Map(_, _)))
+                {
+                    occupied.insert(key.clone());
+                    new_map.insert(key, val);
+                    continue;
+                }
+                if value_compatible_with_type(&val, target_type, schema_version) {
+                    occupied.insert(key.clone());
+                    new_map.insert(key, val);
+                    continue;
+                }
+                let suffix = get_datatype_suffix(&datatype_for_value(&val));
+                let candidate = format!("{key}_{suffix}");
+                pending_renames.push((candidate, val));
+            }
+
+            for (candidate, val) in pending_renames {
+                let final_key = disambiguate_renamed_key(
+                    &candidate,
+                    &val,
+                    &occupied,
+                    existing_schema,
+                    Some(&inferred_types),
+                    schema_version,
+                );
+                occupied.insert(final_key.clone());
+                new_map.insert(final_key, val);
+            }
+
             Value::Object(new_map)
         })
         .collect()
@@ -1850,5 +1962,127 @@ mod tests {
         );
 
         assert!(Arc::ptr_eq(&updated, &inferred));
+    }
+
+    #[test]
+    fn rename_conflicting_fields_disambiguates_existing_sibling_without_overwrite() {
+        let mut existing_schema: HashMap<String, Arc<Field>> = HashMap::new();
+        existing_schema.insert(
+            "foo".to_string(),
+            Arc::new(Field::new("foo", DataType::Int64, true)),
+        );
+
+        let mut field_mapping = HashMap::new();
+        field_mapping.insert("foo".to_string(), "foo_utf8".to_string());
+
+        // Record contains both conflicting `foo` and pre-existing sibling `foo_utf8`
+        let values = vec![
+            json!({"foo": "from_foo", "foo_utf8": "existing_sibling"}),
+            // Chained collision: foo_utf8 and foo_utf8_2 both exist
+            json!({"foo": "third", "foo_utf8": "first", "foo_utf8_2": "second"}),
+        ];
+
+        let renamed = rename_conflicting_fields_in_json(
+            values,
+            &field_mapping,
+            &existing_schema,
+            SchemaVersion::V1,
+        );
+
+        let r0 = renamed[0].as_object().unwrap();
+        assert_eq!(r0.len(), 2);
+        assert_eq!(r0.get("foo_utf8"), Some(&json!("existing_sibling")));
+        assert_eq!(r0.get("foo_utf8_2"), Some(&json!("from_foo")));
+        assert!(!r0.contains_key("foo"));
+
+        let r1 = renamed[1].as_object().unwrap();
+        assert_eq!(r1.len(), 3);
+        assert_eq!(r1.get("foo_utf8"), Some(&json!("first")));
+        assert_eq!(r1.get("foo_utf8_2"), Some(&json!("second")));
+        assert_eq!(r1.get("foo_utf8_3"), Some(&json!("third")));
+        assert!(!r1.contains_key("foo"));
+    }
+
+    #[test]
+    fn rename_conflicting_fields_avoids_incompatible_schema_sibling_but_reuses_compatible() {
+        let mut field_mapping = HashMap::new();
+        field_mapping.insert("foo".to_string(), "foo_utf8".to_string());
+
+        // Incompatible existing schema column `foo_utf8: Boolean` -> must disambiguate
+        let mut incompatible_schema: HashMap<String, Arc<Field>> = HashMap::new();
+        incompatible_schema.insert(
+            "foo".to_string(),
+            Arc::new(Field::new("foo", DataType::Int64, true)),
+        );
+        incompatible_schema.insert(
+            "foo_utf8".to_string(),
+            Arc::new(Field::new("foo_utf8", DataType::Boolean, true)),
+        );
+        let renamed = rename_conflicting_fields_in_json(
+            vec![json!({"foo": "hello"})],
+            &field_mapping,
+            &incompatible_schema,
+            SchemaVersion::V1,
+        );
+        let obj = renamed[0].as_object().unwrap();
+        assert_eq!(obj.get("foo_utf8_2"), Some(&json!("hello")));
+        assert!(!obj.contains_key("foo_utf8"));
+
+        // Compatible existing schema column `foo_utf8: Utf8` -> reused when absent from record
+        let mut compatible_schema: HashMap<String, Arc<Field>> = HashMap::new();
+        compatible_schema.insert(
+            "foo".to_string(),
+            Arc::new(Field::new("foo", DataType::Int64, true)),
+        );
+        compatible_schema.insert(
+            "foo_utf8".to_string(),
+            Arc::new(Field::new("foo_utf8", DataType::Utf8, true)),
+        );
+        let renamed = rename_conflicting_fields_in_json(
+            vec![json!({"foo": "hello"})],
+            &field_mapping,
+            &compatible_schema,
+            SchemaVersion::V1,
+        );
+        let obj = renamed[0].as_object().unwrap();
+        assert_eq!(obj.get("foo_utf8"), Some(&json!("hello")));
+        assert!(!obj.contains_key("foo_utf8_2"));
+    }
+
+    #[test]
+    fn rename_per_record_disambiguates_existing_sibling_and_incompatible_schema() {
+        let mut storage: HashMap<String, Arc<Field>> = HashMap::new();
+        storage.insert(
+            "foo".to_string(),
+            Arc::new(Field::new("foo", DataType::Utf8, true)),
+        );
+        let inferred = Schema::new(vec![
+            Field::new("foo", DataType::Utf8, true),
+            Field::new("foo_bool", DataType::Utf8, true),
+        ]);
+
+        let renamed = rename_per_record_type_mismatches(
+            vec![
+                json!({"foo": "ok", "foo_bool": "existing"}),
+                // Record has conflicting bool `foo` AND sibling `foo_bool`
+                json!({"foo": true, "foo_bool": "keep_me"}),
+                // Record has conflicting bool `foo` without `foo_bool`, but inferred `foo_bool` is Utf8
+                json!({"foo": false}),
+            ],
+            &inferred,
+            &storage,
+            SchemaVersion::V1,
+        );
+
+        let r1 = renamed[1].as_object().unwrap();
+        assert_eq!(r1.len(), 2);
+        assert_eq!(r1.get("foo_bool"), Some(&json!("keep_me")));
+        assert_eq!(r1.get("foo_bool_2"), Some(&json!(true)));
+        assert!(!r1.contains_key("foo"));
+
+        let r2 = renamed[2].as_object().unwrap();
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2.get("foo_bool_2"), Some(&json!(false)));
+        assert!(!r2.contains_key("foo"));
     }
 }

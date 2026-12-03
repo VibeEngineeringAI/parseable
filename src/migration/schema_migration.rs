@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 
+use anyhow::{Context, anyhow};
 use arrow_schema::{DataType, Field, Schema};
 use serde_json::Value;
 
@@ -44,23 +45,78 @@ pub(super) fn v2_v4(schemas: HashMap<String, Value>) -> anyhow::Result<Schema> {
     Ok(Schema::new(fields))
 }
 
+/// Migrates a v1 schema payload to a v4+ Arrow `Schema`.
+///
+/// Crash-idempotent: if `bytes` is empty, returns `Schema::empty()`; if `bytes`
+/// already contains a migrated Arrow `Schema` (e.g. from an earlier run that
+/// persisted the schema and crashed before bumping `stream.json` to `v7`),
+/// returns that schema directly without erroring or panicking.
+pub(super) fn migrate_v1_schema_bytes(bytes: &[u8]) -> anyhow::Result<Schema> {
+    if bytes.is_empty() {
+        return Ok(Schema::empty());
+    }
+    if let Ok(existing) = serde_json::from_slice::<Schema>(bytes) {
+        return Ok(existing);
+    }
+    let legacy = serde_json::from_slice::<Value>(bytes).ok();
+    v1_v4(legacy)
+}
+
+/// Migrates a v2 schema payload to a v4+ Arrow `Schema`.
+///
+/// Crash-idempotent: if `bytes` is empty, returns `Schema::empty()`; if `bytes`
+/// already contains a migrated Arrow `Schema` (from a prior interrupted
+/// migration), returns that schema directly instead of treating top-level
+/// `"fields"` as a legacy `v2` schema-map entry and panicking.
+pub(super) fn migrate_v2_schema_bytes(bytes: &[u8]) -> anyhow::Result<Schema> {
+    if bytes.is_empty() {
+        return Ok(Schema::empty());
+    }
+    if let Ok(existing) = serde_json::from_slice::<Schema>(bytes) {
+        return Ok(existing);
+    }
+    let parsed: Value = serde_json::from_slice(bytes).context("invalid v2 schema json")?;
+    if parsed
+        .as_object()
+        .and_then(|obj| obj.get("fields"))
+        .is_some_and(Value::is_array)
+    {
+        return value_to_schema(parsed);
+    }
+    let schemas: HashMap<String, Value> =
+        serde_json::from_value(parsed).context("v2 schema must be a JSON object map")?;
+    v2_v4(schemas)
+}
+
 fn value_to_schema(schema: Value) -> Result<Schema, anyhow::Error> {
     let fields = schema
         .as_object()
-        .expect("schema is an object")
+        .ok_or_else(|| anyhow!("legacy schema is not a JSON object"))?
         .get("fields")
-        .expect("fields exists")
+        .ok_or_else(|| anyhow!("legacy schema is missing 'fields'"))?
         .as_array()
-        .expect("fields is an array");
+        .ok_or_else(|| anyhow!("legacy schema 'fields' is not an array"))?;
 
-    let mut new_fields = Vec::new();
+    let mut new_fields = Vec::with_capacity(fields.len());
 
     for field in fields {
-        let field = field.as_object().unwrap();
-        let field_name: String =
-            serde_json::from_value(field.get("name").unwrap().clone()).unwrap();
-        let field_dt: DataType =
-            serde_json::from_value(field.get("data_type").unwrap().clone()).unwrap();
+        let field = field
+            .as_object()
+            .ok_or_else(|| anyhow!("legacy schema field entry is not a JSON object"))?;
+        let field_name: String = serde_json::from_value(
+            field
+                .get("name")
+                .ok_or_else(|| anyhow!("legacy schema field is missing 'name'"))?
+                .clone(),
+        )
+        .context("invalid legacy schema field 'name'")?;
+        let field_dt: DataType = serde_json::from_value(
+            field
+                .get("data_type")
+                .ok_or_else(|| anyhow!("legacy schema field is missing 'data_type'"))?
+                .clone(),
+        )
+        .context("invalid legacy schema field 'data_type'")?;
         new_fields.push(Field::new(field_name, field_dt, true));
     }
     new_fields.sort_by(|a, b| a.name().cmp(b.name()));

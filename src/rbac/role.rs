@@ -47,6 +47,8 @@ pub enum Action {
     DeleteUser,
     PutUserRoles,
     GetUserRoles,
+    GetUserPreferences,
+    PutUserPreferences,
     PutRole,
     GetRole,
     DeleteRole,
@@ -121,6 +123,8 @@ impl RoleBuilder {
                 | Action::PatchUser
                 | Action::PutUserRoles
                 | Action::GetUserRoles
+                | Action::GetUserPreferences
+                | Action::PutUserPreferences
                 | Action::DeleteUser
                 | Action::GetAbout
                 | Action::PutRole
@@ -193,6 +197,8 @@ fn action_applies_to_resource(
                 | Action::QueryLLM
                 | Action::ListLLM
                 | Action::GetUserRoles
+                | Action::GetUserPreferences
+                | Action::PutUserPreferences
                 | Action::PatchUser
         ),
         Some(ParseableResourceType::All) | None => true,
