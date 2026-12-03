@@ -459,7 +459,7 @@ mod tests {
             &storage,
             &stream,
             meta,
-            vec!["date=2026-01-01".to_owned()],
+            vec!["2026-01-01".to_owned()],
             &tenant_opt,
         )
         .await
