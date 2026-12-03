@@ -970,13 +970,18 @@ impl MetadataCache {
     }
 
     /// The stream's metadata changed on this node: drop its format, stream
-    /// JSONs, cached dates, and manifests. The tenant listing is dropped too
-    /// when it might not contain the stream (stream creation) or is still loading.
+    /// JSONs, cached dates, and Tier-1 manifests. The tenant listing is dropped
+    /// too when it might not contain the stream (stream creation) or is still
+    /// loading.
+    ///
+    /// Note: `DECODED_MANIFEST_CACHE` (Tier-2) is NOT wiped here because every
+    /// Tier-2 lookup validates its entry against the authoritative backend
+    /// (ETag, LocalFS `(dev, ino, size, mtime, ctime, sha256)`, or Postgres
+    /// `version`). Scoped invalidations (`invalidate_manifest`,
+    /// `invalidate_stream_partition`, `invalidate_stream_removed`) drop only
+    /// affected paths so historical decoded manifests stay warm across flushes.
     pub fn invalidate_stream(&self, stream: &str, tenant: &Option<String>) {
         let key = StreamKey::new(stream, tenant);
-        if LazyLock::get(&METADATA_CACHE).is_some_and(|global| std::ptr::eq(self, global)) {
-            super::decoded_manifest_cache::DECODED_MANIFEST_CACHE.invalidate_stream(&key);
-        }
         let (old_format, old_jsons, old_dates, old_manifests, old_listing) = {
             let mut inner = lock(&self.inner);
             let old_format = inner.formats.remove(&key);
@@ -1002,8 +1007,85 @@ impl MetadataCache {
         drop((old_format, old_jsons, old_dates, old_manifests, old_listing));
     }
 
+    /// `.stream.json` was updated on this node: drop its cached format, stream
+    /// JSONs, dates, and (if unlisted) tenant listing, without wiping untouched
+    /// historical manifest caches.
+    pub fn invalidate_stream_metadata(&self, stream: &str, tenant: &Option<String>) {
+        let key = StreamKey::new(stream, tenant);
+        let (old_format, old_jsons, old_dates, old_listing) = {
+            let mut inner = lock(&self.inner);
+            let old_format = inner.formats.remove(&key);
+            let old_jsons = inner.all_stream_jsons.remove(&key);
+            let old_dates = inner.stream_dates.remove(&key);
+            let listed = inner
+                .listings
+                .get(&key.tenant)
+                .and_then(|slot| slot.cell.get())
+                .is_some_and(|(_, names)| names.contains(stream));
+            let old_listing = if !listed {
+                inner.listings.remove(&key.tenant)
+            } else {
+                None
+            };
+            (old_format, old_jsons, old_dates, old_listing)
+        };
+        drop((old_format, old_jsons, old_dates, old_listing));
+    }
+
+    /// A single manifest file was written or deleted on this node: drop only
+    /// that manifest from Tier-1 and Tier-2 caches (plus `stream_dates` in case
+    /// a new date partition appeared), keeping all historical manifests warm.
+    pub fn invalidate_manifest(&self, stream: &str, tenant: &Option<String>, path: &str) {
+        let key = StreamKey::new(stream, tenant);
+        if LazyLock::get(&METADATA_CACHE).is_some_and(|global| std::ptr::eq(self, global)) {
+            super::decoded_manifest_cache::DECODED_MANIFEST_CACHE
+                .invalidate_manifest_path(&key, path);
+        }
+        let trimmed = path.trim_start_matches('/');
+        let (old_dates, old_manifests) = {
+            let mut inner = lock(&self.inner);
+            let old_dates = inner.stream_dates.remove(&key);
+            let matching_keys: Vec<_> = inner
+                .manifests
+                .index
+                .get(&key)
+                .into_iter()
+                .flat_map(|set| set.iter())
+                .filter(|mkey| {
+                    mkey.1 == path
+                        || mkey.1 == trimmed
+                        || mkey
+                            .1
+                            .strip_suffix(trimmed)
+                            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+                })
+                .cloned()
+                .collect();
+            let old_manifests: Vec<_> = matching_keys
+                .into_iter()
+                .filter_map(|mkey| inner.manifests.remove(&mkey))
+                .collect();
+            (old_dates, old_manifests)
+        };
+        drop((old_dates, old_manifests));
+    }
+
+    /// A date partition was deleted (e.g. retention): drop stream metadata,
+    /// Tier-1 manifests, and any Tier-2 decoded manifests under `date`.
+    pub fn invalidate_stream_partition(&self, stream: &str, date: &str, tenant: &Option<String>) {
+        let key = StreamKey::new(stream, tenant);
+        if LazyLock::get(&METADATA_CACHE).is_some_and(|global| std::ptr::eq(self, global)) {
+            super::decoded_manifest_cache::DECODED_MANIFEST_CACHE.invalidate_partition(&key, date);
+        }
+        self.invalidate_stream(stream, tenant);
+    }
+
     /// The stream was deleted (or marked for deletion) on this node.
     pub fn invalidate_stream_removed(&self, stream: &str, tenant: &Option<String>) {
+        let key = StreamKey::new(stream, tenant);
+        if LazyLock::get(&METADATA_CACHE).is_some_and(|global| std::ptr::eq(self, global)) {
+            super::decoded_manifest_cache::DECODED_MANIFEST_CACHE.invalidate_stream(&key);
+        }
         self.invalidate_stream(stream, tenant);
         let old_listing = lock(&self.inner).listings.remove(&tenant_key(tenant));
         drop(old_listing);

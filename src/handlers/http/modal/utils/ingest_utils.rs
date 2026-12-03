@@ -58,7 +58,7 @@ use crate::{
         increment_traces_collected_by_date,
     },
     otel::{
-        json_fast::OtelJsonBody,
+        json_fast::{OtelJsonBody, OtelJsonError},
         logs::flatten_logs_into,
         metrics::flatten_metrics_into,
         otel_utils::deserialize_otel_json,
@@ -396,11 +396,23 @@ fn handle_otel_ingestion(
     match content_type {
         Some(content_type) => match classify_otel_content_type(&content_type) {
             Some(OtelContentType::Json) => {
-                let decoded = OtelJsonBody::parse(&body, target.log_source).inspect_err(|_| {
-                    error!(
-                        "Ingestion failed for stream {stream_name}: malformed JSON in request body"
-                    );
-                })?;
+                let decoded =
+                    OtelJsonBody::parse(&body, target.log_source).map_err(|err| match err {
+                        OtelJsonError::BudgetExceeded { limit } => {
+                            error!(
+                                "Ingestion failed for stream {stream_name}: decoded OTLP JSON exceeds memory budget of {limit} bytes"
+                            );
+                            PostError::PayloadTooLarge(format!(
+                                "Decoded OTLP JSON payload exceeds maximum allowed size of {limit} bytes"
+                            ))
+                        }
+                        OtelJsonError::Json(e) => {
+                            error!(
+                                "Ingestion failed for stream {stream_name}: malformed JSON in request body"
+                            );
+                            PostError::SerdeError(e)
+                        }
+                    })?;
                 ingest_otel_json_body(decoded, body.len(), &target).inspect_err(|e| {
                     error!("Ingestion failed for stream {stream_name}: {e}");
                 })
@@ -798,6 +810,24 @@ fn ingest_otel_json_body(
             verify_otel_fields_count(target.stream_name, target.tenant_id)?;
             ingest_otel_resources_with_stream(
                 OtelResources::Logs(&logs.resource_logs),
+                body_len,
+                target,
+                None,
+            )
+        }
+        OtelJsonBody::Traces(traces) => {
+            verify_otel_fields_count(target.stream_name, target.tenant_id)?;
+            ingest_otel_resources_with_stream(
+                OtelResources::Traces(&traces.resource_spans),
+                body_len,
+                target,
+                None,
+            )
+        }
+        OtelJsonBody::Metrics(metrics) => {
+            verify_otel_fields_count(target.stream_name, target.tenant_id)?;
+            ingest_otel_resources_with_stream(
+                OtelResources::Metrics(&metrics.resource_metrics),
                 body_len,
                 target,
                 None,

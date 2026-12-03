@@ -1991,13 +1991,8 @@ pub async fn get_available_querier(
     const MAX_CONCURRENT_LIVENESS_CHECKS: usize = 10;
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_LIVENESS_CHECKS));
 
-    // Update the querier map with new metadata and get an available querier
-    let mut map = QUERIER_MAP.write().await;
-
-    let existing_domains: Vec<String> = map.keys().cloned().collect();
-    let mut live_domains = std::collections::HashSet::new();
-
-    // Use stream with concurrency limit instead of join_all
+    // Run HTTP liveness probes BEFORE acquiring QUERIER_MAP.write() so forwarded
+    // queries are never serialized behind slow (up to 30s) network probes.
     let liveness_results: Vec<(String, bool, NodeMetadata)> = stream::iter(querier_metadata)
         .map(|metadata| {
             let domain = metadata.domain_name.clone();
@@ -2013,6 +2008,11 @@ pub async fn get_available_querier(
         .buffer_unordered(MAX_CONCURRENT_LIVENESS_CHECKS)
         .collect()
         .await;
+
+    // Acquire write lock only for the brief in-memory map update and selection.
+    let mut map = QUERIER_MAP.write().await;
+
+    let mut live_domains = std::collections::HashSet::with_capacity(liveness_results.len());
 
     // Update the map based on liveness results
     for (domain, is_live, metadata) in liveness_results {
@@ -2037,11 +2037,7 @@ pub async fn get_available_querier(
     }
 
     // Remove entries that are not live anymore
-    existing_domains.iter().for_each(|domain| {
-        if !live_domains.contains(domain) {
-            map.remove(domain);
-        }
-    });
+    map.retain(|domain, _| live_domains.contains(domain));
 
     // Find the next available querier using round-robin strategy
     if let Some(selected_domain) = select_next_querier(&mut map).await

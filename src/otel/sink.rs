@@ -539,6 +539,7 @@ impl LogRow {
 pub(crate) struct LogChunker<F> {
     pub(crate) chunks: Chunker<F, LogRow>,
     scope: LogScope,
+    tracker: ChunkMemoryTracker,
 }
 
 enum LogScope {
@@ -556,7 +557,47 @@ where
         Self {
             chunks: Chunker::new(limits, stage),
             scope: LogScope::Rows,
+            tracker: ChunkMemoryTracker::default(),
         }
+    }
+
+    fn push_tracked(&mut self, row: LogRow, effective_bytes: usize) -> Result<(), E> {
+        let delta = effective_bytes.saturating_sub(self.chunks.bytes);
+        let res = self.chunks.push(row, delta);
+        if self.chunks.rows.is_empty() {
+            self.tracker.reset();
+        }
+        res
+    }
+
+    fn push_scalar_log(&mut self, log: ScalarLog) -> Result<(), E> {
+        // 9 always-present fixed log fields:
+        // time_unix_nano, observed_time_unix_nano, severity_number, severity_text,
+        // p_log_category, log_record_dropped_attributes_count, flags, span_id, trace_id
+        const BASE_LOG_MASK: u64 = (1u64 << 9) - 1;
+        let mut mask = BASE_LOG_MASK;
+        let env_ptr = Arc::as_ptr(&log.envelope) as usize;
+        if env_ptr != self.tracker.last_envelope_ptr {
+            self.tracker.last_envelope_ptr = env_ptr;
+            for k in log.envelope.fields.keys() {
+                self.tracker.see_key(k);
+            }
+        }
+        for (k, _) in &log.fields {
+            match k {
+                Cow::Borrowed("body") => mask |= 1 << 9,
+                Cow::Borrowed(_) => {}
+                Cow::Owned(attr_key) => self.tracker.see_key(attr_key),
+            }
+        }
+        let row_b = log.row_bytes();
+        let data_b = log.arrow_data_bytes() + log.envelope.arrow_data_bytes;
+        self.tracker.rows += 1;
+        self.tracker.fixed_mask |= mask;
+        self.tracker.row_bytes = self.tracker.row_bytes.saturating_add(row_b);
+        self.tracker.arrow_data_bytes = self.tracker.arrow_data_bytes.saturating_add(data_b);
+        let effective = self.tracker.effective_bytes();
+        self.push_tracked(LogRow::Scalar(log), effective)
     }
 }
 
@@ -569,7 +610,8 @@ where
 
     fn row(&mut self, row: Map<String, Value>) -> Result<(), E> {
         let bytes = row_bytes(&row);
-        self.chunks.push(LogRow::Json(Value::Object(row)), bytes)
+        let effective = self.tracker.record_json_row(&row, bytes);
+        self.push_tracked(LogRow::Json(Value::Object(row)), effective)
     }
 
     fn log_scope(&mut self, scalar: bool) {
@@ -596,8 +638,7 @@ where
         if let LogScope::Shared(env) = &self.scope
             && let Some(log) = ScalarLog::try_new(record, env, budget)?
         {
-            let bytes = log.row_bytes();
-            self.chunks.push(LogRow::Scalar(log), bytes)
+            self.push_scalar_log(log)
         } else {
             self.row(log_record_row(record, scope, resource, budget)?)
         }
@@ -2430,7 +2471,7 @@ mod tests {
 
     #[test]
     fn a_late_log_fallback_replays_the_whole_chunk() {
-        use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
+        use opentelemetry_proto::tonic::common::v1::KeyValueList;
         for (body, attrs) in [
             (
                 Some(OtelValue::StringValue(" {\"message\":{\"k\":42}}".into())),
@@ -2446,7 +2487,12 @@ mod tests {
             ),
             (
                 None,
-                vec![attr("list", OtelValue::ArrayValue(ArrayValue::default()))],
+                vec![attr(
+                    "nested",
+                    OtelValue::KvlistValue(KeyValueList {
+                        values: vec![attr("k", OtelValue::StringValue("v".into()))],
+                    }),
+                )],
             ),
             (
                 None,
@@ -3847,6 +3893,188 @@ mod tests {
             legacy_trace_chunks.len()
         );
         assert!(t_chunks[0].1 >= byte_limit);
+
+        let sparse_logs = vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: (0..1000u64)
+                    .map(|i| LogRecord {
+                        time_unix_nano: 1_700_000_000_000_000_000 + i,
+                        observed_time_unix_nano: 1_700_000_000_000_000_000 + i,
+                        severity_number: 9,
+                        attributes: vec![attr(
+                            &format!("k{i}"),
+                            OtelValue::StringValue("x".into()),
+                        )],
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let mut legacy_log_chunks = vec![];
+        let mut old_l = Chunker::new(limits, |rows, bytes| {
+            legacy_log_chunks.push((rows.len(), bytes));
+            Ok::<_, JsonFlattenError>(())
+        });
+        flatten_logs_into(
+            &sparse_logs,
+            &mut FlattenBudget::new(FlattenLimits::DEFAULT),
+            &mut old_l,
+        )
+        .unwrap();
+        old_l.finish().unwrap();
+
+        let l_chunks = log_chunks(&sparse_logs, limits);
+        assert!(
+            l_chunks[0].0.len() < legacy_log_chunks[0].0
+                && l_chunks.len() > legacy_log_chunks.len(),
+            "sparse null-padding must split log chunks earlier (first chunk {} vs {}, chunks {} vs {})",
+            l_chunks[0].0.len(),
+            legacy_log_chunks[0].0,
+            l_chunks.len(),
+            legacy_log_chunks.len()
+        );
+        assert!(l_chunks[0].1 >= byte_limit);
+    }
+
+    #[test]
+    fn array_value_attributes_stay_on_columnar_fast_path() {
+        use opentelemetry_proto::tonic::common::v1::ArrayValue;
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+            number_data_point::Value as NumberDataPointValue,
+        };
+        use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+
+        let array_attr = || {
+            attr(
+                "tags",
+                OtelValue::ArrayValue(ArrayValue {
+                    values: vec![
+                        AnyValue {
+                            value: Some(OtelValue::StringValue("alpha".into())),
+                        },
+                        AnyValue {
+                            value: Some(OtelValue::IntValue(42)),
+                        },
+                    ],
+                }),
+            )
+        };
+
+        // Logs: ArrayValue attribute and ArrayValue body stay Scalar
+        let logs_req = vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![array_attr()],
+                ..Default::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    time_unix_nano: 1_700_000_000_000_000_000,
+                    observed_time_unix_nano: 1_700_000_000_000_000_000,
+                    severity_number: 9,
+                    body: Some(AnyValue {
+                        value: Some(OtelValue::ArrayValue(ArrayValue {
+                            values: vec![AnyValue {
+                                value: Some(OtelValue::StringValue("msg".into())),
+                            }],
+                        })),
+                    }),
+                    attributes: vec![attr(
+                        "rec_tags",
+                        OtelValue::ArrayValue(ArrayValue {
+                            values: vec![AnyValue {
+                                value: Some(OtelValue::BoolValue(true)),
+                            }],
+                        }),
+                    )],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let mut expected_logs = vec![];
+        flatten_logs_into(
+            &logs_req,
+            &mut FlattenBudget::new(FlattenLimits::DEFAULT),
+            &mut expected_logs,
+        )
+        .unwrap();
+        let (log_rows, _) = log_chunks(&logs_req, CHUNK_LIMITS).pop().unwrap();
+        assert!(log_rows.iter().all(|r| matches!(r, LogRow::Scalar(_))));
+        let replay_logs: Vec<_> = log_rows.into_iter().map(LogRow::into_json).collect();
+        assert_eq!(
+            serde_json::to_vec(&replay_logs).unwrap(),
+            serde_json::to_vec(&expected_logs).unwrap()
+        );
+
+        // Traces: ArrayValue attribute stays ScalarSpan
+        let trace_req = vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: (0..16).collect(),
+                    span_id: vec![1; 8],
+                    name: "op".into(),
+                    start_time_unix_nano: 1_700_000_000_000_000_000,
+                    end_time_unix_nano: 1_700_000_000_000_001_000,
+                    attributes: vec![array_attr()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let mut expected_traces = vec![];
+        crate::otel::traces::flatten_traces_into(&trace_req, &mut expected_traces).unwrap();
+        let (mut t_chunks, _) = trace_chunks(&trace_req, CHUNK_LIMITS);
+        let (trace_rows, _) = t_chunks.pop().unwrap();
+        assert!(trace_rows.iter().all(|r| matches!(r, TraceRow::Span(_))));
+        let replay_traces: Vec<_> = trace_rows.into_iter().map(TraceRow::into_json).collect();
+        assert_eq!(
+            serde_json::to_vec(&replay_traces).unwrap(),
+            serde_json::to_vec(&expected_traces).unwrap()
+        );
+
+        // Metrics: ArrayValue attribute stays ColumnarMetricPoint
+        let metric_req = vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![Metric {
+                    name: "req.count".into(),
+                    data: Some(metric::Data::Gauge(Gauge {
+                        data_points: vec![NumberDataPoint {
+                            start_time_unix_nano: 1_700_000_000_000_000_000,
+                            time_unix_nano: 1_700_000_010_000_000_000,
+                            attributes: vec![array_attr()],
+                            value: Some(NumberDataPointValue::AsDouble(3.5)),
+                            ..Default::default()
+                        }],
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let mut expected_metrics = vec![];
+        crate::otel::metrics::flatten_metrics_into(&metric_req, false, &mut expected_metrics)
+            .unwrap();
+        let (mut m_chunks, _) = metric_chunks(&metric_req, false, CHUNK_LIMITS);
+        let (metric_rows, _) = m_chunks.pop().unwrap();
+        assert!(
+            metric_rows
+                .iter()
+                .all(|r| matches!(r, MetricChunkRow::Columnar(_)))
+        );
+        let replay_metrics: Vec<_> = metric_rows
+            .into_iter()
+            .map(MetricChunkRow::into_json)
+            .collect();
+        assert_eq!(
+            serde_json::to_vec(&replay_metrics).unwrap(),
+            serde_json::to_vec(&expected_metrics).unwrap()
+        );
     }
 
     #[test]

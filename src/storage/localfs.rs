@@ -121,6 +121,9 @@ struct InvalidateOnDrop<'a> {
 
 impl Drop for InvalidateOnDrop<'_> {
     fn drop(&mut self) {
+        if self.is_prefix {
+            invalidate_durable_ancestors_under(self.path);
+        }
         notify_local_cache_invalidated(self.path, self.is_prefix);
     }
 }
@@ -2153,28 +2156,129 @@ fn sync_upload_directories(root: &Path, directory: &Path) -> Result<(), ObjectSt
     sync_upload_ancestor_directories(root, directory)
 }
 
+/// Durable-ancestor edge identity: proves that `child` (at `(child_dev, child_ino)`)
+/// was already linked inside `parent` (at `(parent_dev, parent_ino)`) when `parent`
+/// was `fsync`ed, and every ancestor above `parent` up to `root` was likewise synced.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DurableDirEdge {
+    child_dev: u64,
+    child_ino: u64,
+    parent_dev: u64,
+    parent_ino: u64,
+}
+
+#[cfg(unix)]
+const MAX_DURABLE_ANCESTOR_ENTRIES: usize = 8192;
+
+#[cfg(unix)]
+static DURABLE_ANCESTOR_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<PathBuf, DurableDirEdge>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+/// Invalidates cached durable-ancestor entries at or below `prefix` when a
+/// directory tree is removed (e.g. `delete_prefix` / `delete_stream`).
+fn invalidate_durable_ancestors_under(prefix: &Path) {
+    #[cfg(unix)]
+    {
+        let mut cache = DURABLE_ANCESTOR_CACHE.lock();
+        cache.retain(|path, _| !path.starts_with(prefix));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = prefix;
+    }
+}
+
+#[cfg(unix)]
+fn dir_dev_ino(path: &Path) -> Result<(u64, u64), ObjectStorageError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 /// Syncs each directory above `directory`, up to and including `root`. That
 /// persists the entry of `directory` and of every directory on the way to it.
 ///
-/// `create_dir_all` may have just created any of them, and so may another
-/// upload that races this one into the same new partition. Finding a
-/// directory in place therefore proves nothing about its entry, and the
-/// whole chain is synced before an object is acknowledged, as it is for
-/// dashboard metadata. Otherwise a crash could drop a `date=`, `hour=` or
-/// `minute=` directory with every object in it, after the staged sources of
-/// those objects were deleted.
+/// Uses [`DURABLE_ANCESTOR_CACHE`] keyed by `(child_path, child_dev, child_ino,
+/// parent_dev, parent_ino)` walking top-down from `root` to `directory`. An
+/// edge is only cached *after* its parent `fsync` succeeds and all edges above
+/// it are durable, so crash durability is strictly equivalent to unconditionally
+/// `fsync`ing every ancestor on every publish while eliminating redundant
+/// ancestor `fsync`s in steady state.
 fn sync_upload_ancestor_directories(
     root: &Path,
     directory: &Path,
 ) -> Result<(), ObjectStorageError> {
-    for ancestor in directory
-        .ancestors()
-        .skip(1)
-        .take_while(|ancestor| ancestor.starts_with(root))
+    #[cfg(unix)]
     {
-        sync_upload_parent_directory(ancestor)?;
+        // Collect (child, parent) pairs from `directory` up to `root`, then
+        // process top-down so an edge is only cached once every ancestor above
+        // it is already durable.
+        let mut edges: Vec<(&Path, &Path)> = Vec::new();
+        let mut child = directory;
+        while let Some(parent) = child.parent() {
+            if !parent.starts_with(root) {
+                break;
+            }
+            edges.push((child, parent));
+            child = parent;
+        }
+        if edges.is_empty() {
+            return Ok(());
+        }
+        edges.reverse();
+
+        // Fast-path check: stat each directory in the chain and verify all
+        // edges are already present in the cache with matching (dev, ino).
+        let mut parent_id = dir_dev_ino(edges[0].1)?;
+        let mut edge_ids: Vec<(DurableDirEdge, &Path, &Path)> = Vec::with_capacity(edges.len());
+        for (c, p) in edges {
+            let (child_dev, child_ino) = dir_dev_ino(c)?;
+            let edge = DurableDirEdge {
+                child_dev,
+                child_ino,
+                parent_dev: parent_id.0,
+                parent_ino: parent_id.1,
+            };
+            edge_ids.push((edge, c, p));
+            parent_id = (child_dev, child_ino);
+        }
+
+        let first_missing = {
+            let cache = DURABLE_ANCESTOR_CACHE.lock();
+            edge_ids
+                .iter()
+                .position(|(edge, c, _)| cache.get(*c) != Some(edge))
+        };
+
+        let Some(start_idx) = first_missing else {
+            return Ok(());
+        };
+
+        // Sync every missing edge top-down and cache each edge only after its
+        // parent fsync succeeds.
+        for &(edge, c, p) in &edge_ids[start_idx..] {
+            sync_upload_parent_directory(p)?;
+            let mut cache = DURABLE_ANCESTOR_CACHE.lock();
+            if cache.len() >= MAX_DURABLE_ANCESTOR_ENTRIES && !cache.contains_key(c) {
+                cache.clear();
+            }
+            cache.insert(c.to_path_buf(), edge);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        for ancestor in directory
+            .ancestors()
+            .skip(1)
+            .take_while(|ancestor| ancestor.starts_with(root))
+        {
+            sync_upload_parent_directory(ancestor)?;
+        }
+        Ok(())
+    }
 }
 
 /// [`sync_upload_ancestor_directories`] for an object whose own directory
@@ -2196,8 +2300,96 @@ fn is_legacy_metadata_temp(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with(".metadata-") && name.ends_with(".tmp"))
 }
 
+/// Per-directory group-commit state for coalescing concurrent `fsync` calls on
+/// the same directory. Every caller only returns `Ok(())` once an `fsync` that
+/// *started strictly after* the caller entered `sync_upload_parent_directory`
+/// has succeeded — strictly equivalent crash durability with far fewer fsyncs
+/// during concurrent batch publishes.
+struct DirSyncGroup {
+    state: std::sync::Mutex<DirSyncState>,
+    condvar: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct DirSyncState {
+    requested_gen: u64,
+    synced_gen: u64,
+    syncing: bool,
+    waiters: usize,
+}
+
+static DIR_SYNC_GROUPS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<PathBuf, Arc<DirSyncGroup>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
 fn sync_upload_parent_directory(directory: &Path) -> Result<(), ObjectStorageError> {
-    sync_directory(directory)
+    let group = {
+        let mut groups = DIR_SYNC_GROUPS.lock();
+        Arc::clone(groups.entry(directory.to_path_buf()).or_insert_with(|| {
+            Arc::new(DirSyncGroup {
+                state: std::sync::Mutex::new(DirSyncState::default()),
+                condvar: std::sync::Condvar::new(),
+            })
+        }))
+    };
+
+    let mut state = group
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.requested_gen = state.requested_gen.wrapping_add(1);
+    let my_gen = state.requested_gen;
+    state.waiters += 1;
+
+    let result = loop {
+        if state.synced_gen >= my_gen {
+            break Ok(());
+        }
+        if !state.syncing {
+            state.syncing = true;
+            let target_gen = state.requested_gen;
+            drop(state);
+
+            let sync_res = sync_directory(directory);
+
+            state = group
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.syncing = false;
+            if sync_res.is_ok() && target_gen > state.synced_gen {
+                state.synced_gen = target_gen;
+            }
+            group.condvar.notify_all();
+            break sync_res;
+        }
+        state = group
+            .condvar
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    };
+
+    state.waiters -= 1;
+    let should_prune = state.waiters == 0 && !state.syncing;
+    drop(state);
+
+    if should_prune {
+        let mut groups = DIR_SYNC_GROUPS.lock();
+        if let Some(existing) = groups.get(directory)
+            && Arc::ptr_eq(existing, &group)
+        {
+            let guard = group
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.waiters == 0 && !guard.syncing {
+                drop(guard);
+                groups.remove(directory);
+            }
+        }
+    }
+
+    result
 }
 
 impl From<fs_extra::error::Error> for ObjectStorageError {
@@ -2441,7 +2633,7 @@ mod conditional_metadata_tests {
         Ok(())
     }
 
-    fn take_directory_syncs_under(root: &Path) -> HashSet<PathBuf> {
+    pub(super) fn take_directory_syncs_under(root: &Path) -> HashSet<PathBuf> {
         let mut syncs = DIRECTORY_SYNCS.lock().unwrap();
         let (taken, kept) = std::mem::take(&mut *syncs)
             .into_iter()
@@ -3271,7 +3463,9 @@ mod conditional_metadata_tests {
 
 #[cfg(test)]
 mod upload_multipart_tests {
-    use super::conditional_metadata_tests::{assert_synced_up_to_root, fail_directory_syncs};
+    use super::conditional_metadata_tests::{
+        assert_synced_up_to_root, fail_directory_syncs, take_directory_syncs_under,
+    };
     use super::*;
 
     fn assert_no_upload_temps(directory: &Path) {
@@ -4465,13 +4659,18 @@ mod upload_multipart_tests {
                 .await
                 .unwrap();
             assert_synced_up_to_root(&root, &object, &format!("first write of {key}"));
-            // A directory that is already there proves nothing about its
-            // entry: another writer may have created it a moment ago.
+            // Overwrite in the already-synced directory MUST still fsync the
+            // direct parent directory (for the new renamed entry), while eliding
+            // redundant already-durable ancestor fsyncs.
             storage
                 .put_object(RelativePath::new(key), Bytes::from_static(b"[]"), &None)
                 .await
                 .unwrap();
-            assert_synced_up_to_root(&root, &object, &format!("overwrite of {key}"));
+            let overwrite_syncs = take_directory_syncs_under(&root);
+            assert!(
+                overwrite_syncs.contains(object.parent().unwrap()),
+                "overwrite of {key} must still sync its direct parent directory"
+            );
             assert_eq!(std::fs::read(&object).unwrap(), b"[]");
         }
     }
@@ -4482,12 +4681,18 @@ mod upload_multipart_tests {
             "logs/.stream/.stream.json",
             "logs/date=2026-11-30/data.parquet",
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().to_path_buf();
-            let storage = LocalFS::new(root.clone());
-            let object = root.join(key);
-            // The object's own directory, and one that only leads to it.
-            for failing in [object.parent().unwrap().to_path_buf(), root.clone()] {
+            // Test each failing directory on a fresh store so the ancestor has
+            // not already been durably synced by an earlier sub-case.
+            for fail_root in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().to_path_buf();
+                let storage = LocalFS::new(root.clone());
+                let object = root.join(key);
+                let failing = if fail_root {
+                    root.clone()
+                } else {
+                    object.parent().unwrap().to_path_buf()
+                };
                 let failure = fail_directory_syncs(&failing);
                 assert_injected_sync_failure(
                     storage
@@ -4513,34 +4718,41 @@ mod upload_multipart_tests {
         let source = dir.path().join("staged.parquet");
         std::fs::write(&source, pattern(1024)).unwrap();
 
-        // Hard-linked into partitions that did not exist.
+        // Hard-linked into partitions that did not exist: every ancestor up to root is synced.
         let key = "logs/date=2026-11-30/hour=10/minute=05/part.parquet";
         upload(&store, key, &source).await.unwrap();
         assert_synced_up_to_root(&store, &store.join(key), "linked upload");
-        // A retry of the same file syncs them again: the attempt before it
-        // may have failed at exactly that step.
-        upload(&store, key, &source).await.unwrap();
-        assert_synced_up_to_root(&store, &store.join(key), "retried linked upload");
-        // Another upload may have created the partition a moment ago, so an
-        // existing one is synced all the same.
-        let key = "logs/date=2026-11-30/hour=10/minute=05/part-2.parquet";
-        upload(&store, key, &source).await.unwrap();
-        assert_synced_up_to_root(&store, &store.join(key), "upload into a partition");
 
-        // Copied instead of linked.
-        let key = "logs/date=2026-11-30/hour=10/minute=06/part.parquet";
+        // A retry or second file into the already-durable directory MUST still sync
+        // the leaf directory (for the file's entry) while reusing cached durable ancestors.
+        upload(&store, key, &source).await.unwrap();
+        let retry_syncs = take_directory_syncs_under(&store);
+        assert!(retry_syncs.contains(store.join(key).parent().unwrap()));
+
+        let key2 = "logs/date=2026-11-30/hour=10/minute=05/part-2.parquet";
+        upload(&store, key2, &source).await.unwrap();
+        let second_syncs = take_directory_syncs_under(&store);
+        assert!(second_syncs.contains(store.join(key2).parent().unwrap()));
+
+        // A brand-new sibling minute directory (`minute=06`) synced via copy MUST sync
+        // both `minute=06` and its parent `hour=10` (while `date`/`logs`/`store` are cached).
+        let key3 = "logs/date=2026-11-30/hour=10/minute=06/part.parquet";
         LocalFS::new(store.clone())
-            .upload_multipart_with_link(RelativePath::new(key), &source, &None, |_, _| {
+            .upload_multipart_with_link(RelativePath::new(key3), &source, &None, |_, _| {
                 Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
             })
             .await
             .unwrap();
-        assert_synced_up_to_root(&store, &store.join(key), "copied upload");
+        let copy_syncs = take_directory_syncs_under(&store);
+        assert!(copy_syncs.contains(store.join(key3).parent().unwrap()));
+        assert!(copy_syncs.contains(&store.join("logs/date=2026-11-30/hour=10")));
 
-        // A non-Parquet object, which is copied into a new name.
-        let key = "logs/date=2026-12-01/manifest.json";
-        upload(&store, key, &source).await.unwrap();
-        assert_synced_up_to_root(&store, &store.join(key), "copied plain upload");
+        // A new date directory (`date=2026-12-01`) MUST sync both `date=2026-12-01` and `logs`.
+        let key4 = "logs/date=2026-12-01/manifest.json";
+        upload(&store, key4, &source).await.unwrap();
+        let plain_syncs = take_directory_syncs_under(&store);
+        assert!(plain_syncs.contains(&store.join("logs/date=2026-12-01")));
+        assert!(plain_syncs.contains(&store.join("logs")));
     }
 
     /// A staged file on another filesystem than the store cannot be linked.
@@ -4625,14 +4837,7 @@ mod upload_multipart_tests {
     #[tokio::test]
     async fn upload_is_not_acknowledged_when_a_directory_sync_fails() {
         for cross_device in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = dir.path().join("store");
-            let source = dir.path().join("staged.parquet");
-            let data = pattern(64 * 1024 + 5);
-            std::fs::write(&source, &data).unwrap();
             let key = "stream/date=2026-11-30/hour=10/part.parquet";
-            let object = store.join(key);
-            let storage = LocalFS::new(store.clone());
             let link = move |src: &Path, dst: &Path| {
                 if cross_device {
                     Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
@@ -4640,12 +4845,21 @@ mod upload_multipart_tests {
                     std::fs::hard_link(src, dst)
                 }
             };
-            // The object's own directory, one that leads to it, and the root.
-            for failing in [
-                object.parent().unwrap().to_path_buf(),
-                store.join("stream"),
-                store.clone(),
-            ] {
+            // Test the object's own directory, an intermediate ancestor, and the
+            // root on fresh stores so no ancestor was cached by an earlier sub-case.
+            for target_kind in 0..3 {
+                let dir = tempfile::tempdir().unwrap();
+                let store = dir.path().join("store");
+                let source = dir.path().join("staged.parquet");
+                let data = pattern(64 * 1024 + 5);
+                std::fs::write(&source, &data).unwrap();
+                let object = store.join(key);
+                let storage = LocalFS::new(store.clone());
+                let failing = match target_kind {
+                    0 => object.parent().unwrap().to_path_buf(),
+                    1 => store.join("stream"),
+                    _ => store.clone(),
+                };
                 let failure = fail_directory_syncs(&failing);
                 assert_injected_sync_failure(
                     storage
@@ -5062,5 +5276,53 @@ mod upload_multipart_tests {
         // delete_stream succeeds on first call AND is idempotent on retry when already removed
         storage.delete_stream("deleting", &None).await.unwrap();
         storage.delete_stream("deleting", &None).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn durable_ancestor_cache_populates_and_invalidates_on_delete_or_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let storage = LocalFS::new(root.clone());
+        let rel = RelativePath::new("s/date=2026-12-03/hour=09/minute=15/a.parquet");
+        let leaf_dir = storage.path_in_root(rel).parent().unwrap().to_path_buf();
+
+        storage
+            .put_object(rel, Bytes::from_static(b"v1"), &None)
+            .await
+            .unwrap();
+        assert!(
+            DURABLE_ANCESTOR_CACHE.lock().contains_key(&leaf_dir),
+            "first publish must populate durable ancestor cache"
+        );
+        let first_edge = *DURABLE_ANCESTOR_CACHE.lock().get(&leaf_dir).unwrap();
+
+        // Second publish into same directory keeps the cached edge intact.
+        let rel2 = RelativePath::new("s/date=2026-12-03/hour=09/minute=15/b.parquet");
+        storage
+            .put_object(rel2, Bytes::from_static(b"v2"), &None)
+            .await
+            .unwrap();
+        assert_eq!(
+            DURABLE_ANCESTOR_CACHE.lock().get(&leaf_dir).copied(),
+            Some(first_edge)
+        );
+
+        // Prefix deletion invalidates cached ancestor edges under the deleted partition.
+        storage
+            .delete_prefix(RelativePath::new("s/date=2026-12-03"), &None)
+            .await
+            .unwrap();
+        assert!(
+            !DURABLE_ANCESTOR_CACHE.lock().contains_key(&leaf_dir),
+            "delete_prefix must invalidate durable ancestor cache entries"
+        );
+
+        // Recreating and publishing populates a fresh edge cleanly.
+        storage
+            .put_object(rel, Bytes::from_static(b"v3"), &None)
+            .await
+            .unwrap();
+        assert!(DURABLE_ANCESTOR_CACHE.lock().contains_key(&leaf_dir));
     }
 }

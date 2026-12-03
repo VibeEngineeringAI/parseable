@@ -7,7 +7,9 @@
 //! All timestamps at this boundary are Unix milliseconds. Callers must load
 //! `required_history_ms()` before the first evaluation instant.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use promql_parser::{
     label::{MatchOp, Matcher},
@@ -61,6 +63,29 @@ impl Selector {
             .is_none_or(|metric| labels.get("__name__").is_some_and(|name| name == metric))
             && self.matchers.iter().all(|matcher| {
                 matcher.is_match(labels.get(&matcher.name).map_or("", String::as_str))
+            })
+    }
+
+    /// Matches against a borrowed metric name and canonically key-sorted
+    /// `(key, value)` label pairs (excluding `"__name__"`), avoiding `Labels`
+    /// allocation during row grouping.
+    pub fn matches_borrowed(
+        &self,
+        metric_name: &str,
+        sorted_labels: &[(&str, Cow<'_, str>)],
+    ) -> bool {
+        self.metric
+            .as_ref()
+            .is_none_or(|metric| metric == metric_name)
+            && self.matchers.iter().all(|matcher| {
+                let value = if matcher.name == "__name__" {
+                    metric_name
+                } else {
+                    sorted_labels
+                        .binary_search_by_key(&matcher.name.as_str(), |(k, _)| *k)
+                        .map_or("", |idx| sorted_labels[idx].1.as_ref())
+                };
+                matcher.is_match(value)
             })
     }
 }
@@ -492,13 +517,7 @@ pub fn evaluate(
     timestamp_ms: i64,
 ) -> Result<QueryValue, PromqlError> {
     validate_series(series)?;
-    let mut context = Context {
-        series,
-        plan,
-        timestamp_ms,
-        label_work: input_label_work(series),
-        work: 0,
-    };
+    let mut context = Context::new(plan, series, timestamp_ms)?;
     let value = context.eval(&plan.expr)?;
     context.finish(value)
 }
@@ -533,32 +552,41 @@ pub fn evaluate_range(
         ));
     }
     validate_series(series)?;
-    let mut context = Context {
-        series,
-        plan,
-        timestamp_ms: start_ms,
-        label_work: input_label_work(series),
-        work: 0,
-    };
-    let mut matrix: BTreeMap<Labels, Vec<Sample>> = BTreeMap::new();
+    let mut context = Context::new(plan, series, start_ms)?;
+    let empty_labels = Arc::new(Labels::new());
+    let mut matrix: BTreeMap<Arc<Labels>, Vec<Sample>> = BTreeMap::new();
     let mut output_samples = 0;
     for index in 0..steps {
         context.timestamp_ms = start_ms + index * step_ms;
         let value = context.eval(&plan.expr)?;
-        let points = match context.finish(value)? {
-            QueryValue::Scalar(sample) => vec![InstantSample {
-                labels: Labels::new(),
-                sample,
-            }],
-            QueryValue::Vector(points) => points,
-            QueryValue::Matrix(_) => return Err(evaluation("matrix in range query")),
-        };
-        output_samples += points.len();
-        if output_samples > MAX_OUTPUT_SAMPLES {
-            return Err(limit("more than 250000 output samples"));
-        }
-        for point in points {
-            matrix.entry(point.labels).or_default().push(point.sample);
+        match value {
+            EvalValue::Scalar(v) => {
+                output_samples += 1;
+                if output_samples > MAX_OUTPUT_SAMPLES {
+                    return Err(limit("more than 250000 output samples"));
+                }
+                matrix
+                    .entry(Arc::clone(&empty_labels))
+                    .or_default()
+                    .push(Sample {
+                        timestamp_ms: context.timestamp_ms,
+                        value: v,
+                    });
+            }
+            EvalValue::Vector(points) => {
+                unique_eval_points(&points)?;
+                output_samples += points.len();
+                if output_samples > MAX_OUTPUT_SAMPLES {
+                    return Err(limit("more than 250000 output samples"));
+                }
+                for point in points {
+                    matrix.entry(point.labels).or_default().push(Sample {
+                        timestamp_ms: context.timestamp_ms,
+                        value: point.sample.value,
+                    });
+                }
+            }
+            EvalValue::Matrix(_) => return Err(evaluation("matrix in range query")),
         }
         if matrix.len() > MAX_SERIES {
             return Err(limit("more than 10000 output series"));
@@ -567,23 +595,72 @@ pub fn evaluate_range(
     Ok(QueryValue::Matrix(
         matrix
             .into_iter()
-            .map(|(labels, samples)| Series { labels, samples })
+            .map(|(labels, samples)| Series {
+                labels: Arc::unwrap_or_clone(labels),
+                samples,
+            })
             .collect(),
     ))
 }
 
+struct EvalSample {
+    labels: Arc<Labels>,
+    sample: Sample,
+    /// When `Some(i)`, `labels` equals `Context::series[i].labels`, allowing O(1)
+    /// access to the cached `__name__`-stripped `Arc<Labels>` without cloning.
+    series_idx: Option<usize>,
+}
+
+struct EvalSeries {
+    series_idx: usize,
+    samples: Vec<Sample>,
+}
+
 enum EvalValue {
     Scalar(f64),
-    Vector(Vec<InstantSample>),
-    Matrix(Vec<Series>),
+    Vector(Vec<EvalSample>),
+    Matrix(Vec<EvalSeries>),
 }
 
 struct Context<'a> {
     series: &'a [Series],
-    plan: &'a QueryPlan,
     timestamp_ms: i64,
-    label_work: usize,
     work: usize,
+    /// Maps AST `*const VectorSelector as usize` -> index in `matched_series`.
+    selector_ptrs: Vec<(usize, usize)>,
+    /// Pre-indexed matching series indices for each selector in `plan.selectors`.
+    matched_series: Vec<Vec<usize>>,
+    /// Lazily populated `Arc<Labels>` per input series (cloned at most once per query).
+    series_labels: Vec<Option<Arc<Labels>>>,
+    /// Lazily populated `Arc<Labels>` with `"__name__"` removed per input series.
+    stripped_labels: Vec<Option<Arc<Labels>>>,
+}
+
+fn collect_selector_ptrs(expr: &Expr, out: &mut Vec<(usize, usize)>) {
+    match expr {
+        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => {}
+        Expr::VectorSelector(vs) => {
+            let idx = out.len();
+            out.push((vs as *const VectorSelector as usize, idx));
+        }
+        Expr::MatrixSelector(ms) => {
+            let idx = out.len();
+            out.push((&ms.vs as *const VectorSelector as usize, idx));
+        }
+        Expr::Paren(expr) => collect_selector_ptrs(&expr.expr, out),
+        Expr::Unary(expr) => collect_selector_ptrs(&expr.expr, out),
+        Expr::Aggregate(expr) => collect_selector_ptrs(&expr.expr, out),
+        Expr::Binary(expr) => {
+            collect_selector_ptrs(&expr.lhs, out);
+            collect_selector_ptrs(&expr.rhs, out);
+        }
+        Expr::Call(call) => {
+            for arg in &call.args.args {
+                collect_selector_ptrs(arg, out);
+            }
+        }
+        Expr::Subquery(sq) => collect_selector_ptrs(&sq.expr, out),
+    }
 }
 
 fn input_label_work(series: &[Series]) -> usize {
@@ -596,7 +673,77 @@ fn input_label_work(series: &[Series]) -> usize {
     })
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
+    fn new(
+        plan: &'a QueryPlan,
+        series: &'a [Series],
+        timestamp_ms: i64,
+    ) -> Result<Self, PromqlError> {
+        let label_work = input_label_work(series);
+        let mut selector_ptrs = Vec::with_capacity(plan.selectors.len());
+        collect_selector_ptrs(&plan.expr, &mut selector_ptrs);
+        debug_assert_eq!(selector_ptrs.len(), plan.selectors.len());
+
+        let mut ctx = Self {
+            series,
+            timestamp_ms,
+            work: 0,
+            selector_ptrs,
+            matched_series: Vec::with_capacity(plan.selectors.len()),
+            series_labels: vec![None; series.len()],
+            stripped_labels: vec![None; series.len()],
+        };
+
+        // Pre-index selector matches once for the entire query (and charge label
+        // scanning work once before regex matching rather than on every range step).
+        for selector in &plan.selectors {
+            ctx.charge(label_work.saturating_mul(selector.matchers.len().max(1)))?;
+            let matched: Vec<usize> = series
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| selector.matches(&s.labels))
+                .map(|(i, _)| i)
+                .collect();
+            ctx.matched_series.push(matched);
+        }
+
+        Ok(ctx)
+    }
+
+    fn series_labels(&mut self, idx: usize) -> Arc<Labels> {
+        if let Some(arc) = &self.series_labels[idx] {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(self.series[idx].labels.clone());
+        self.series_labels[idx] = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn stripped_labels(&mut self, idx: usize) -> Arc<Labels> {
+        if let Some(arc) = &self.stripped_labels[idx] {
+            return Arc::clone(arc);
+        }
+        let arc = if self.series[idx].labels.contains_key("__name__") {
+            let mut stripped = self.series[idx].labels.clone();
+            stripped.remove("__name__");
+            Arc::new(stripped)
+        } else {
+            self.series_labels(idx)
+        };
+        self.stripped_labels[idx] = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn remove_name(&mut self, point: &mut EvalSample) {
+        if let Some(idx) = point.series_idx.take() {
+            point.labels = self.stripped_labels(idx);
+        } else if point.labels.contains_key("__name__") {
+            let mut labels = (*point.labels).clone();
+            labels.remove("__name__");
+            point.labels = Arc::new(labels);
+        }
+    }
+
     fn charge(&mut self, amount: usize) -> Result<(), PromqlError> {
         self.work = self.work.saturating_add(amount);
         if self.work > MAX_WORK {
@@ -613,34 +760,38 @@ impl Context<'_> {
                 timestamp_ms: self.timestamp_ms,
                 value,
             })),
-            EvalValue::Vector(mut points) => {
-                unique_points(&points)?;
-                for point in &mut points {
-                    point.sample.timestamp_ms = self.timestamp_ms;
-                }
-                Ok(QueryValue::Vector(points))
+            EvalValue::Vector(points) => {
+                unique_eval_points(&points)?;
+                Ok(QueryValue::Vector(
+                    points
+                        .into_iter()
+                        .map(|mut point| {
+                            point.sample.timestamp_ms = self.timestamp_ms;
+                            InstantSample {
+                                labels: Arc::unwrap_or_clone(point.labels),
+                                sample: point.sample,
+                            }
+                        })
+                        .collect(),
+                ))
             }
-            EvalValue::Matrix(series) => Ok(QueryValue::Matrix(series)),
+            EvalValue::Matrix(matrix) => Ok(QueryValue::Matrix(
+                matrix
+                    .into_iter()
+                    .map(|s| Series {
+                        labels: self.series[s.series_idx].labels.clone(),
+                        samples: s.samples,
+                    })
+                    .collect(),
+            )),
         }
     }
 
-    fn selector(&self, vs: &VectorSelector) -> &Selector {
-        // Plans were validated, and each selector was collected during planning.
-        self.plan
-            .selectors
+    fn selector_index(&self, vs: &VectorSelector) -> usize {
+        let ptr = vs as *const VectorSelector as usize;
+        self.selector_ptrs
             .iter()
-            .find(|selector| {
-                selector.metric == vs.name
-                    && selector
-                        .matchers
-                        .iter()
-                        .map(|m| (&m.name, &m.value, m.op.to_string()))
-                        .eq(vs
-                            .matchers
-                            .matchers
-                            .iter()
-                            .map(|m| (&m.name, &m.value, m.op.to_string())))
-            })
+            .find_map(|&(p, idx)| (p == ptr).then_some(idx))
             .expect("validated selector")
     }
 
@@ -649,29 +800,21 @@ impl Context<'_> {
         vs: &VectorSelector,
         range: Option<i64>,
     ) -> Result<EvalValue, PromqlError> {
-        self.charge(self.plan.selectors.len())?;
-        let selector = self.selector(vs).clone();
-        // Count string scanning and cloning, not just series cardinality. A
-        // large label must not be copied or regex-scanned at every step while
-        // consuming only a single work unit. The extra pass covers cloning.
-        self.charge(
-            self.label_work
-                .saturating_mul(vs.matchers.matchers.len() + 1),
-        )?;
+        let selector_idx = self.selector_index(vs);
+        let matched_len = self.matched_series[selector_idx].len();
+        self.charge(matched_len.max(1))?;
         let start = self
             .timestamp_ms
             .checked_sub(range.unwrap_or(DEFAULT_LOOKBACK_MS))
             .ok_or_else(|| limit("lookback timestamp overflows"))?;
-        let mut points = Vec::new();
-        let mut matrix = Vec::new();
-        for series in self.series {
-            if !selector.matches(&series.labels) {
-                continue;
-            }
-            let end_index = series
-                .samples
-                .partition_point(|sample| sample.timestamp_ms <= self.timestamp_ms);
-            if range.is_some() {
+        if range.is_some() {
+            let mut matrix = Vec::with_capacity(matched_len);
+            for pos in 0..matched_len {
+                let series_idx = self.matched_series[selector_idx][pos];
+                let series = &self.series[series_idx];
+                let end_index = series
+                    .samples
+                    .partition_point(|sample| sample.timestamp_ms <= self.timestamp_ms);
                 let start_index = series.samples[..end_index]
                     .partition_point(|sample| sample.timestamp_ms <= start);
                 self.charge(end_index - start_index)?;
@@ -681,28 +824,37 @@ impl Context<'_> {
                     .cloned()
                     .collect();
                 if !samples.is_empty() {
-                    matrix.push(Series {
-                        labels: series.labels.clone(),
+                    matrix.push(EvalSeries {
+                        series_idx,
                         samples,
                     });
                 }
-            } else if let Some(sample) = end_index
-                .checked_sub(1)
-                .and_then(|index| series.samples.get(index))
-                && sample.timestamp_ms > start
-                && sample.value.to_bits() != STALE_NAN_BITS
-            {
-                points.push(InstantSample {
-                    labels: series.labels.clone(),
-                    sample: sample.clone(),
-                });
             }
-        }
-        Ok(if range.is_some() {
-            EvalValue::Matrix(matrix)
+            Ok(EvalValue::Matrix(matrix))
         } else {
-            EvalValue::Vector(points)
-        })
+            let mut points = Vec::with_capacity(matched_len);
+            for pos in 0..matched_len {
+                let series_idx = self.matched_series[selector_idx][pos];
+                let series = &self.series[series_idx];
+                let end_index = series
+                    .samples
+                    .partition_point(|sample| sample.timestamp_ms <= self.timestamp_ms);
+                if let Some(sample) = end_index
+                    .checked_sub(1)
+                    .and_then(|index| series.samples.get(index))
+                    && sample.timestamp_ms > start
+                    && sample.value.to_bits() != STALE_NAN_BITS
+                {
+                    let labels = self.series_labels(series_idx);
+                    points.push(EvalSample {
+                        labels,
+                        sample: sample.clone(),
+                        series_idx: Some(series_idx),
+                    });
+                }
+            }
+            Ok(EvalValue::Vector(points))
+        }
     }
 
     fn eval(&mut self, expr: &Expr) -> Result<EvalValue, PromqlError> {
@@ -718,9 +870,9 @@ impl Context<'_> {
                     for point in &mut points {
                         point.sample.value = -point.sample.value;
                         point.sample.timestamp_ms = self.timestamp_ms;
-                        point.labels.remove("__name__");
+                        self.remove_name(point);
                     }
-                    unique_points(&points)?;
+                    unique_eval_points(&points)?;
                     Ok(EvalValue::Vector(points))
                 }
                 EvalValue::Matrix(_) => Err(evaluation(
@@ -740,12 +892,13 @@ impl Context<'_> {
                 Ok(EvalValue::Vector(
                     groups
                         .into_iter()
-                        .map(|(labels, values)| InstantSample {
-                            labels,
+                        .map(|(labels, values)| EvalSample {
+                            labels: Arc::new(labels),
                             sample: Sample {
                                 timestamp_ms: self.timestamp_ms,
                                 value: aggregate(&expr.op.to_string(), &values),
                             },
+                            series_idx: None,
                         })
                         .collect(),
                 ))
@@ -773,12 +926,13 @@ impl Context<'_> {
         let value = self.eval(arg)?;
         match value {
             EvalValue::Scalar(value) if name == "vector" => {
-                Ok(EvalValue::Vector(vec![InstantSample {
-                    labels: Labels::new(),
+                Ok(EvalValue::Vector(vec![EvalSample {
+                    labels: Arc::new(Labels::new()),
                     sample: Sample {
                         timestamp_ms: self.timestamp_ms,
                         value,
                     },
+                    series_idx: None,
                 }]))
             }
             EvalValue::Vector(points) if name == "scalar" => {
@@ -803,35 +957,40 @@ impl Context<'_> {
                         "log10" => point.sample.value.log10(),
                         _ => return Err(evaluation("function requires range vector")),
                     };
-                    point.labels.remove("__name__");
+                    self.remove_name(point);
                     point.sample.timestamp_ms = self.timestamp_ms;
                 }
-                unique_points(&points)?;
+                unique_eval_points(&points)?;
                 Ok(EvalValue::Vector(points))
             }
             EvalValue::Matrix(matrix) => {
                 let range_ms = matrix_range(arg)
                     .ok_or_else(|| evaluation("function requires a range selector"))?;
-                let mut points = Vec::new();
+                let mut points = Vec::with_capacity(matrix.len());
                 for series in matrix {
                     self.charge(series.samples.len())?;
                     if let Some(value) =
                         range_function(name, &series.samples, self.timestamp_ms, range_ms)
                     {
-                        let mut labels = series.labels;
-                        if name != "last_over_time" {
-                            labels.remove("__name__");
-                        }
-                        points.push(InstantSample {
+                        let (labels, series_idx) = if name == "last_over_time" {
+                            (
+                                self.series_labels(series.series_idx),
+                                Some(series.series_idx),
+                            )
+                        } else {
+                            (self.stripped_labels(series.series_idx), None)
+                        };
+                        points.push(EvalSample {
                             labels,
                             sample: Sample {
                                 timestamp_ms: self.timestamp_ms,
                                 value,
                             },
+                            series_idx,
                         });
                     }
                 }
-                unique_points(&points)?;
+                unique_eval_points(&points)?;
                 Ok(EvalValue::Vector(points))
             }
             _ => Err(evaluation("incorrect function argument type")),
@@ -858,7 +1017,7 @@ impl Context<'_> {
                     expr.lhs.value_type(),
                     promql_parser::parser::value::ValueType::Scalar
                 );
-                let mut result = Vec::new();
+                let mut result = Vec::with_capacity(points.len());
                 for mut point in points {
                     let (lhs, rhs) = if scalar_left {
                         (scalar, point.sample.value)
@@ -868,13 +1027,13 @@ impl Context<'_> {
                     if let Some(value) = binary_value(&op, lhs, rhs, return_bool) {
                         if !comparison || return_bool {
                             point.sample.value = value;
-                            point.labels.remove("__name__");
+                            self.remove_name(&mut point);
                         }
                         point.sample.timestamp_ms = self.timestamp_ms;
                         result.push(point);
                     }
                 }
-                unique_points(&result)?;
+                unique_eval_points(&result)?;
                 Ok(EvalValue::Vector(result))
             }
             (EvalValue::Vector(lhs), EvalValue::Vector(rhs)) => {
@@ -905,18 +1064,20 @@ impl Context<'_> {
                             ));
                         }
                         point.sample.value = value;
-                        point.labels = grouping_labels(&point.labels, matching, true);
+                        let mut new_labels = grouping_labels(&point.labels, matching, true);
                         if !comparison
                             || return_bool
                             || matching.is_some_and(LabelModifier::is_include)
                         {
-                            point.labels.remove("__name__");
+                            new_labels.remove("__name__");
                         }
+                        point.labels = Arc::new(new_labels);
+                        point.series_idx = None;
                         point.sample.timestamp_ms = self.timestamp_ms;
                         result.push(point);
                     }
                 }
-                unique_points(&result)?;
+                unique_eval_points(&result)?;
                 Ok(EvalValue::Vector(result))
             }
             _ => Err(evaluation(
@@ -926,10 +1087,10 @@ impl Context<'_> {
     }
 }
 
-fn unique_points(points: &[InstantSample]) -> Result<(), PromqlError> {
+fn unique_eval_points(points: &[EvalSample]) -> Result<(), PromqlError> {
     let mut seen = BTreeSet::new();
     for point in points {
-        if !seen.insert(&point.labels) {
+        if !seen.insert(point.labels.as_ref()) {
             return Err(evaluation(
                 "vector contains duplicate label sets after metric name removal",
             ));

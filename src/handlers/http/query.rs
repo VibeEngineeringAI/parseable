@@ -492,19 +492,21 @@ fn create_batch_processor(
 ) -> impl FnMut(Result<RecordBatch, QueryError>) -> Result<Bytes, actix_web::Error> {
     move |batch_result| match batch_result {
         Ok(batch) => {
+            let fields = Vec::new();
             let response = QueryResponse {
                 records: vec![batch],
-                fields: Vec::new(),
-                fill_null: send_null,
+                // `fields` is empty on streaming batches, so null-filling has
+                // nothing to emit; avoid forcing nested schemas onto the slow
+                // serde_json::Value DOM path.
+                fill_null: send_null && !fields.is_empty(),
+                fields,
                 with_fields: false,
             }
-            .to_json_bytes()
+            .to_json_bytes_with_suffix(b"\n")
             .map_err(|e| {
                 error!("Failed to parse record batch into JSON: {}", e);
                 actix_web::error::ErrorInternalServerError(e)
             })?;
-            let mut response = response;
-            response.push(b'\n');
             Ok(Bytes::from(response))
         }
         Err(e) => Err(actix_web::error::ErrorInternalServerError(e)),

@@ -192,6 +192,50 @@ impl DecodedManifestCache {
         drop(removed);
     }
 
+    /// Drop a single manifest path for `stream` (matching either exact relative
+    /// path or a LocalFS absolute path ending with `/{path}`), keeping all other
+    /// historical decoded manifests for the stream resident.
+    pub(super) fn invalidate_manifest_path(&self, stream: &StreamKey, path: &str) {
+        let trimmed = path.trim_start_matches('/');
+        let mut state = self.state.lock();
+        let keys: Vec<_> = state
+            .slots
+            .keys()
+            .filter(|key| {
+                &key.stream == stream
+                    && (key.path == path
+                        || key.path == trimmed
+                        || key
+                            .path
+                            .strip_suffix(trimmed)
+                            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/')))
+            })
+            .cloned()
+            .collect();
+        let removed: Vec<_> = keys.iter().filter_map(|key| state.remove(key)).collect();
+        drop(state);
+        drop(removed);
+    }
+
+    /// Drop cached manifests for `stream` belonging to a deleted date partition.
+    pub(super) fn invalidate_partition(&self, stream: &StreamKey, date: &str) {
+        let needle = format!("/{date}/");
+        let prefix = format!("{date}/");
+        let mut state = self.state.lock();
+        let keys: Vec<_> = state
+            .slots
+            .keys()
+            .filter(|key| {
+                &key.stream == stream
+                    && (key.path.contains(&needle) || key.path.starts_with(&prefix))
+            })
+            .cloned()
+            .collect();
+        let removed: Vec<_> = keys.iter().filter_map(|key| state.remove(key)).collect();
+        drop(state);
+        drop(removed);
+    }
+
     /// Drop resident values and detach in-flight loads from future lookups.
     pub fn evict_under_pressure(&self) -> Evicted {
         let state = std::mem::take(&mut *self.state.lock());
@@ -305,7 +349,10 @@ impl Lookup<'_> {
     }
 }
 
-use crate::storage::{ObjectStorage, ObjectStorageError, object_storage::ConditionalMetadataError};
+use crate::storage::{
+    ObjectStorage, ObjectStorageError,
+    object_storage::{ConditionalGetMetadata, ConditionalMetadataError},
+};
 use relative_path::RelativePath;
 
 pub(crate) async fn read_object_manifest(
@@ -329,6 +376,32 @@ pub(crate) async fn read_object_manifest(
         }
         if storage.store_url().scheme() != "file" {
             let lookup = cache.lookup(&scope, stream, tenant, path.as_str());
+            // When a strong ETag is already cached, issue a conditional
+            // If-None-Match GET first so unchanged manifests (including those
+            // revalidated inside the staging window) return 304 Not Modified
+            // with zero body transfer and zero zstd/JSON decode.
+            if let Some(validator @ ManifestValidator::CloudEtag(etag)) = lookup.validator()
+                && let Some(cached) = lookup.validated(validator)
+            {
+                match storage.get_metadata_if_none_match(path, etag, tenant).await {
+                    Ok(ConditionalGetMetadata::NotModified) => {
+                        record_manifest_get(tenant, None);
+                        return Ok(Some(cached));
+                    }
+                    Ok(ConditionalGetMetadata::Modified(object)) => {
+                        record_manifest_get(tenant, Some(object.bytes.len() as u64));
+                        return Ok(Some(lookup.decode_cloud(object).await?));
+                    }
+                    Ok(ConditionalGetMetadata::NotFound) => {
+                        lookup.forget();
+                        record_manifest_get(tenant, None);
+                        return Ok(None);
+                    }
+                    Err(ConditionalMetadataError::Unsupported(_)) => {}
+                    Err(ConditionalMetadataError::Storage(e)) => return Err(e.into()),
+                    Err(ConditionalMetadataError::Conflict) => {}
+                }
+            }
             // Bind the body and its strong ETag to the same GET response.
             match storage.get_metadata_versioned(path, tenant).await {
                 Ok(Some(object)) => {
@@ -423,7 +496,8 @@ async fn read_local_manifest(
     use std::{fs, io::Read};
     let result = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         let mut fd = fs::File::open(file)?;
-        let mut bytes = Vec::new();
+        let initial_len = fd.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_len.saturating_add(1));
         fd.read_to_end(&mut bytes)?;
         let validator = local_validator(&fd.metadata()?, &bytes);
         Ok((validator, Bytes::from(bytes)))
@@ -758,5 +832,53 @@ mod tests {
         assert_eq!(read().await.unwrap().unwrap().version, "d");
         std::fs::remove_file(&path).unwrap();
         assert!(read().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn scoped_invalidation_preserves_other_historical_manifests() {
+        let cache = DecodedManifestCache::new(DEFAULT_BYTES);
+        let scope = scope();
+        let stream_key = StreamKey::new("logs", &None);
+        let p_old = "/data/logs/date=2026-12-01/hour=00/minute=00/manifest.json";
+        let p_cur = "/data/logs/date=2026-12-03/hour=09/minute=15/manifest.json";
+        let v_old = ManifestValidator::CloudEtag("\"etag-old\"".into());
+        let v_cur = ManifestValidator::CloudEtag("\"etag-cur\"".into());
+
+        let m_old = cache
+            .lookup(&scope, "logs", &None, p_old)
+            .decode(Some(v_old.clone()), compressed("old"))
+            .await
+            .unwrap();
+        let _m_cur = cache
+            .lookup(&scope, "logs", &None, p_cur)
+            .decode(Some(v_cur.clone()), compressed("cur"))
+            .await
+            .unwrap();
+
+        // Single-manifest invalidation drops only the target path, keeping historical entries warm.
+        cache.invalidate_manifest_path(
+            &stream_key,
+            "logs/date=2026-12-03/hour=09/minute=15/manifest.json",
+        );
+        assert!(
+            cache
+                .lookup(&scope, "logs", &None, p_cur)
+                .validator()
+                .is_none()
+        );
+        let hit_old = cache
+            .lookup(&scope, "logs", &None, p_old)
+            .validated(&v_old)
+            .unwrap();
+        assert!(Arc::ptr_eq(&m_old, &hit_old));
+
+        // Partition invalidation drops only manifests under that date.
+        cache.invalidate_partition(&stream_key, "date=2026-12-01");
+        assert!(
+            cache
+                .lookup(&scope, "logs", &None, p_old)
+                .validator()
+                .is_none()
+        );
     }
 }

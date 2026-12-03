@@ -485,3 +485,62 @@ fn work_budget_counts_label_bytes_before_regex_matching_and_cloning() {
         ));
     }
 }
+
+#[test]
+fn query_range_24h_100_series_with_regex_matcher_does_not_hit_work_limit() {
+    // Regression test for DS-38: a normal 24h range query (1,440 steps at 60s)
+    // over 100 series with realistic labels and regex matchers previously
+    // re-ran selector matching and re-charged label_work on every step (>200M > MAX_WORK).
+    let start_ms = 1_700_000_000_000i64;
+    let step_ms = 60_000i64;
+    let steps = 1_440i64;
+    let end_ms = start_ms + (steps - 1) * step_ms;
+
+    let mut input = Vec::with_capacity(100);
+    for s in 0..100usize {
+        let mut labels = Labels::new();
+        labels.insert("__name__".into(), "http_requests_total".into());
+        labels.insert("job".into(), format!("api-service-{}", s % 5));
+        labels.insert(
+            "instance".into(),
+            format!("10.0.{}.{}:8080", s / 10, s % 10),
+        );
+        labels.insert("env".into(), "production".into());
+        labels.insert("region".into(), "us-east-1".into());
+        labels.insert("cluster".into(), "prod-k8s-main-01".into());
+        labels.insert("pod".into(), format!("api-server-pod-{s:03}"));
+        labels.insert("container".into(), "gateway".into());
+        labels.insert("method".into(), "GET".into());
+        labels.insert("status".into(), "200".into());
+
+        // 1 sample every 5 minutes across 24h (289 samples/series = 28,900 total samples)
+        let samples = (0..=288i64)
+            .map(|i| Sample {
+                timestamp_ms: start_ms + i * 300_000,
+                value: (i * 10 + s as i64) as f64,
+            })
+            .collect();
+        input.push(Series { labels, samples });
+    }
+
+    let plan =
+        QueryPlan::parse(r#"http_requests_total{job=~"api-service-.*",env="production"}"#).unwrap();
+    let result = evaluate_range(&plan, &input, start_ms, end_ms, step_ms).unwrap();
+    let QueryValue::Matrix(out) = result else {
+        panic!("expected matrix");
+    };
+    assert_eq!(out.len(), 100);
+    assert_eq!(out[0].samples.len(), steps as usize);
+
+    // Also verify rate() over the same 24h 100-series dataset (strips __name__ via Arc cache).
+    let rate_plan = QueryPlan::parse(
+        r#"rate(http_requests_total{job=~"api-service-.*",env="production"}[10m])"#,
+    )
+    .unwrap();
+    let rate_res = evaluate_range(&rate_plan, &input, start_ms, end_ms, step_ms).unwrap();
+    let QueryValue::Matrix(rate_out) = rate_res else {
+        panic!("expected rate matrix");
+    };
+    assert_eq!(rate_out.len(), 100);
+    assert!(!rate_out[0].labels.contains_key("__name__"));
+}
