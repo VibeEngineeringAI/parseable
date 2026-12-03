@@ -716,10 +716,24 @@ impl FlattenLimits {
     };
 
     pub fn from_options(options: &Options) -> Self {
+        // The CLI (`validate_flatten_limit`) rejects 0, so 0 only reaches here from
+        // `Options::default()` in tests/embedders; treat 0 as "not set" and use defaults.
+        let or_default = |configured: usize, default: usize| {
+            if configured == 0 { default } else { configured }
+        };
         Self {
-            max_rows_per_event: options.max_flatten_rows_per_event,
-            max_rows_per_request: options.max_flatten_rows_per_request,
-            max_bytes_per_request: options.max_flatten_bytes_per_request,
+            max_rows_per_event: or_default(
+                options.max_flatten_rows_per_event,
+                DEFAULT_MAX_FLATTEN_ROWS_PER_EVENT,
+            ),
+            max_rows_per_request: or_default(
+                options.max_flatten_rows_per_request,
+                DEFAULT_MAX_FLATTEN_ROWS_PER_REQUEST,
+            ),
+            max_bytes_per_request: or_default(
+                options.max_flatten_bytes_per_request,
+                DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST,
+            ),
         }
     }
 
