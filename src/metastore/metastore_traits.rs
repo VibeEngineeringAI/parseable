@@ -288,6 +288,16 @@ pub trait Metastore: std::fmt::Debug + Send + Sync {
         obj: &dyn MetastoreObject,
         tenant_id: &Option<String>,
     ) -> Result<(), MetastoreError>;
+
+    /// user preferences
+    async fn get_all_user_preferences(
+        &self,
+    ) -> Result<HashMap<String, HashMap<String, Bytes>>, MetastoreError>;
+    async fn put_user_preferences(
+        &self,
+        obj: &dyn MetastoreObject,
+        tenant_id: &Option<String>,
+    ) -> Result<(), MetastoreError>;
     /// Remove obsolete copies after the destination has been durably written.
     async fn reconcile_filter(
         &self,

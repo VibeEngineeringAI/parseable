@@ -18,10 +18,11 @@
 
 use std::collections::HashMap;
 
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use datafusion::{common::Column, prelude::Expr};
 use itertools::Itertools;
 use relative_path::RelativePathBuf;
+use tracing::warn;
 
 use crate::query::stream_schema_provider::extract_primary_filter;
 use crate::{
@@ -115,20 +116,20 @@ pub async fn fetch_parquet_file_paths(
     let mut manifest_files = Vec::new();
 
     for manifest_item in merged_snapshot.manifests(&time_filters) {
-        manifest_files.push(
-            PARSEABLE
-                .metastore
-                .get_manifest(
-                    stream,
-                    manifest_item.time_lower_bound,
-                    manifest_item.time_upper_bound,
-                    Some(manifest_item.manifest_path),
-                    tenant_id,
-                )
-                .await
-                .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?
-                .expect("Data is invalid for Manifest"),
-        )
+        if let Some(manifest) = PARSEABLE
+            .metastore
+            .get_manifest(
+                stream,
+                manifest_item.time_lower_bound,
+                manifest_item.time_upper_bound,
+                Some(manifest_item.manifest_path),
+                tenant_id,
+            )
+            .await
+            .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?
+        {
+            manifest_files.push(manifest);
+        }
     }
 
     let mut parquet_files: HashMap<RelativePathBuf, Vec<File>> = HashMap::new();
@@ -143,39 +144,139 @@ pub async fn fetch_parquet_file_paths(
         selected_files.retain(|file| !file.can_be_pruned(&filter))
     }
 
-    selected_files
-        .into_iter()
-        .filter_map(|file| {
-            let date = file.file_path.split("/").collect_vec();
+    for file in selected_files {
+        let Some((file_date, partition_path)) = parse_partition_timestamp_and_path(&file.file_path)
+        else {
+            warn!(
+                file_path = %file.file_path,
+                "Skipping parquet file with unrecognized partition path format"
+            );
+            continue;
+        };
 
-            let year = &date[1][5..9];
-            let month = &date[1][10..12];
-            let day = &date[1][13..15];
-            let hour = &date[2][5..7];
-            let min = &date[3][7..9];
-            let file_date = Utc
-                .with_ymd_and_hms(
-                    year.parse::<i32>().unwrap(),
-                    month.parse::<u32>().unwrap(),
-                    day.parse::<u32>().unwrap(),
-                    hour.parse::<u32>().unwrap(),
-                    min.parse::<u32>().unwrap(),
-                    0,
-                )
-                .unwrap();
-
-            if file_date < time_range.start {
-                None
-            } else {
-                let date = date.as_slice()[1..4].iter().map(|s| s.to_string());
-
-                let date = RelativePathBuf::from_iter(date);
-
-                parquet_files.entry(date).or_default().push(file);
-                Some("")
-            }
-        })
-        .for_each(|_| {});
+        if file_date >= time_range.start {
+            parquet_files.entry(partition_path).or_default().push(file);
+        }
+    }
 
     Ok(parquet_files)
+}
+
+/// Extracts the UTC partition timestamp and canonical `date=.../hour=.../minute=...`
+/// relative partition path from a Parquet file path by matching `date=`, `hour=`,
+/// and `minute=` path segments rather than assuming fixed path indices.
+///
+/// Works for default-tenant paths, multi-tenant paths (`{tenant}/{stream}/date=...`),
+/// S3 key prefixes, LocalFS absolute roots, and trailing custom partitions.
+/// Returns `None` without panicking on unexpected or malformed paths.
+pub(crate) fn parse_partition_timestamp_and_path(
+    file_path: &str,
+) -> Option<(DateTime<Utc>, RelativePathBuf)> {
+    let mut date_seg: Option<(&str, NaiveDate)> = None;
+    let mut hour_seg: Option<(&str, u32)> = None;
+    let mut minute_seg: Option<(&str, u32)> = None;
+
+    // Scan from the end so partition segments win even if an outer prefix directory
+    // happens to contain a similar key=value segment.
+    for seg in file_path.split(['/', '\\']).rev() {
+        if minute_seg.is_none()
+            && let Some(val) = seg.strip_prefix("minute=")
+            && let Ok(minute) = val.parse::<u32>()
+            && minute < 60
+        {
+            minute_seg = Some((seg, minute));
+            continue;
+        }
+        if hour_seg.is_none()
+            && let Some(val) = seg.strip_prefix("hour=")
+            && let Ok(hour) = val.parse::<u32>()
+            && hour < 24
+        {
+            hour_seg = Some((seg, hour));
+            continue;
+        }
+        if date_seg.is_none()
+            && let Some(val) = seg.strip_prefix("date=")
+            && let Ok(date) = NaiveDate::parse_from_str(val, "%Y-%m-%d")
+        {
+            date_seg = Some((seg, date));
+            continue;
+        }
+        if date_seg.is_some() && hour_seg.is_some() && minute_seg.is_some() {
+            break;
+        }
+    }
+
+    let (date_raw, naive_date) = date_seg?;
+    let (hour_raw, hour) = hour_seg?;
+    let (minute_raw, minute) = minute_seg?;
+
+    let naive_dt = naive_date.and_hms_opt(hour, minute, 0)?;
+    let timestamp = Utc.from_utc_datetime(&naive_dt);
+
+    let mut partition_path = RelativePathBuf::new();
+    partition_path.push(date_raw);
+    partition_path.push(hour_raw);
+    partition_path.push(minute_raw);
+
+    Some((timestamp, partition_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use relative_path::RelativePathBuf;
+
+    use super::parse_partition_timestamp_and_path;
+
+    #[test]
+    fn parses_default_tenant_multi_tenant_s3_prefix_and_localfs_paths() {
+        let expected_ts = Utc.with_ymd_and_hms(2025, 3, 10, 14, 5, 0).unwrap();
+        let expected_rel = RelativePathBuf::from("date=2025-03-10/hour=14/minute=05");
+
+        let cases = [
+            // Default tenant
+            "my_stream/date=2025-03-10/hour=14/minute=05/part-0.parquet",
+            // Multi-tenant
+            "tenant-a/my_stream/date=2025-03-10/hour=14/minute=05/part-0.parquet",
+            // S3 prefix + multi-tenant
+            "prod/us-east-1/tenant-a/my_stream/date=2025-03-10/hour=14/minute=05/part-0.parquet",
+            // LocalFS absolute root
+            "/var/lib/parseable/data/my_stream/date=2025-03-10/hour=14/minute=05/part-0.parquet",
+            // Trailing custom partition segment
+            "tenant-a/my_stream/date=2025-03-10/hour=14/minute=05/env=prod/part-0.parquet",
+            // Duplicate/leading slashes
+            "///my_stream//date=2025-03-10/hour=14/minute=05/part-0.parquet",
+            // Outer prefix containing a bogus date= segment before the actual partition
+            "date=not-a-date/my_stream/date=2025-03-10/hour=14/minute=05/part-0.parquet",
+        ];
+
+        for path in cases {
+            let (ts, rel) = parse_partition_timestamp_and_path(path)
+                .unwrap_or_else(|| panic!("expected path to parse: {path}"));
+            assert_eq!(ts, expected_ts, "path={path}");
+            assert_eq!(rel, expected_rel, "path={path}");
+        }
+    }
+
+    #[test]
+    fn rejects_unexpected_and_malformed_paths_without_panicking() {
+        let invalid_cases = [
+            "",
+            "just-a-file.parquet",
+            "stream/date=2025-03-10/part.parquet",
+            "stream/date=2025-02-30/hour=14/minute=05/part.parquet",
+            "stream/date=2025-03-10/hour=25/minute=05/part.parquet",
+            "stream/date=2025-03-10/hour=14/minute=60/part.parquet",
+            "stream/date=2025/hour=ab/minute=cd/part.parquet",
+            "stream/date=🔥/hour=1/minute=2/part.parquet",
+        ];
+
+        for path in invalid_cases {
+            assert!(
+                parse_partition_timestamp_and_path(path).is_none(),
+                "expected None for malformed path: {path}"
+            );
+        }
+    }
 }

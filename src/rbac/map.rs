@@ -597,7 +597,10 @@ fn self_user_permission_authorizes(
     context_user: Option<&str>,
     username: &str,
 ) -> bool {
-    required_action == Action::GetUserRoles && context_user == Some(username)
+    matches!(
+        required_action,
+        Action::GetUserRoles | Action::GetUserPreferences | Action::PutUserPreferences
+    ) && context_user == Some(username)
 }
 
 fn is_global_resource_action(action: Action) -> bool {

@@ -46,8 +46,8 @@ use crate::handlers::http::modal::utils::ingest_utils::{
     validate_stream_ref_for_ingestion,
 };
 use crate::handlers::{
-    DATASET_TAGS_KEY, DatasetTag, EXTRACT_LOG_KEY, LOG_SOURCE_KEY, STREAM_NAME_HEADER_KEY,
-    TELEMETRY_TYPE_KEY, TelemetryType, parse_ingest_dataset_tags,
+    DATASET_TAGS_KEY, DatasetTag, EXTRACT_LOG_KEY, KINESIS_REQUEST_ID_KEY, LOG_SOURCE_KEY,
+    STREAM_NAME_HEADER_KEY, TELEMETRY_TYPE_KEY, TelemetryType, parse_ingest_dataset_tags,
     validate_agent_observability_constraints,
 };
 use crate::metadata::SchemaVersion;
@@ -179,13 +179,151 @@ impl From<web::Bytes> for JsonBytes {
     }
 }
 
+/// AWS Kinesis Data Firehose HTTP endpoint response body.
+/// Firehose requires `requestId` (matching `X-Amz-Firehose-Request-Id`) and
+/// `timestamp` (Unix epoch milliseconds) on every response, plus `errorMessage`
+/// on failures.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FirehoseResponse {
+    request_id: String,
+    timestamp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+}
+
+/// Wraps a `JsonPayloadError` so Firehose direct-PUT requests still receive
+/// Firehose's required JSON error envelope when payload extraction fails.
+#[derive(Debug)]
+struct FirehosePayloadError {
+    request_id: String,
+    source: JsonPayloadError,
+}
+
+impl std::fmt::Display for FirehosePayloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl actix_web::ResponseError for FirehosePayloadError {
+    fn status_code(&self) -> StatusCode {
+        self.source.status_code()
+    }
+
+    fn error_response(&self) -> actix_web::HttpResponse<actix_web::body::BoxBody> {
+        firehose_error_response(
+            self.source.status_code(),
+            self.request_id.clone(),
+            self.source.to_string(),
+        )
+    }
+}
+
+pub(crate) fn firehose_request_id_header(req: &HttpRequest) -> Option<String> {
+    req.headers()
+        .get(KINESIS_REQUEST_ID_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn firehose_body_request_id(body: &IngestBody) -> String {
+    match body {
+        IngestBody::Json(Value::Object(map)) => map
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn firehose_ok_response(request_id: String) -> HttpResponse {
+    HttpResponse::Ok()
+        .insert_header(ContentType::json())
+        .json(FirehoseResponse {
+            request_id,
+            timestamp: Utc::now().timestamp_millis(),
+            error_message: None,
+        })
+}
+
+fn firehose_error_response(
+    status: StatusCode,
+    request_id: String,
+    error_message: String,
+) -> HttpResponse {
+    // AWS Firehose caps errorMessage at 8 KiB (UTF-8).
+    const MAX_ERROR_MESSAGE_BYTES: usize = 8192;
+    let error_message = if error_message.len() > MAX_ERROR_MESSAGE_BYTES {
+        let mut end = MAX_ERROR_MESSAGE_BYTES;
+        while !error_message.is_char_boundary(end) {
+            end -= 1;
+        }
+        error_message[..end].to_owned()
+    } else {
+        error_message
+    };
+    HttpResponse::build(status)
+        .insert_header(ContentType::json())
+        .json(FirehoseResponse {
+            request_id,
+            timestamp: Utc::now().timestamp_millis(),
+            error_message: Some(error_message),
+        })
+}
+
+fn json_payload_error_to_actix(
+    err: JsonPayloadError,
+    firehose_request_id: Option<String>,
+) -> actix_web::Error {
+    match firehose_request_id {
+        Some(request_id) => FirehosePayloadError {
+            request_id,
+            source: err,
+        }
+        .into(),
+        None => err.into(),
+    }
+}
+
+fn json_payload_error_response(
+    err: JsonPayloadError,
+    firehose_request_id: Option<&str>,
+) -> HttpResponse {
+    match firehose_request_id {
+        Some(request_id) => firehose_error_response(
+            actix_web::ResponseError::status_code(&err),
+            request_id.to_owned(),
+            err.to_string(),
+        ),
+        None => HttpResponse::from_error(err),
+    }
+}
+
+fn wrap_firehose_post_error(err: PostError, firehose_request_id: Option<String>) -> PostError {
+    match firehose_request_id {
+        Some(request_id) => PostError::Firehose {
+            request_id,
+            source: Box::new(err),
+        },
+        None => err,
+    }
+}
+
 impl actix_web::FromRequest for JsonBytes {
     type Error = actix_web::Error;
     type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
 
     fn from_request(req: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
+        let firehose_request_id = firehose_request_id_header(req);
         if !has_json_content_type(req) {
-            return Box::pin(async { Err(JsonPayloadError::ContentType.into()) });
+            return Box::pin(async move {
+                Err(json_payload_error_to_actix(
+                    JsonPayloadError::ContentType,
+                    firehose_request_id,
+                ))
+            });
         }
         let limit = req
             .app_data::<JsonBytesConfig>()
@@ -201,7 +339,10 @@ impl actix_web::FromRequest for JsonBytes {
             && len > limit
         {
             return Box::pin(async move {
-                Err(JsonPayloadError::OverflowKnownLength { length: len, limit }.into())
+                Err(json_payload_error_to_actix(
+                    JsonPayloadError::OverflowKnownLength { length: len, limit },
+                    firehose_request_id,
+                ))
             });
         }
         let is_encoded = req
@@ -225,13 +366,21 @@ impl actix_web::FromRequest for JsonBytes {
             let mut body = web::Bytes::new();
             let mut joined: Option<actix_web::web::BytesMut> = None;
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(JsonPayloadError::Payload)?;
+                let chunk = chunk.map_err(|e| {
+                    json_payload_error_to_actix(
+                        JsonPayloadError::Payload(e),
+                        firehose_request_id.clone(),
+                    )
+                })?;
                 if chunk.is_empty() {
                     continue;
                 }
                 let len = joined.as_ref().map_or(body.len(), |buf| buf.len());
                 if len.saturating_add(chunk.len()) > limit {
-                    return Err(JsonPayloadError::Overflow { limit }.into());
+                    return Err(json_payload_error_to_actix(
+                        JsonPayloadError::Overflow { limit },
+                        firehose_request_id,
+                    ));
                 }
                 if let Some(buf) = joined.as_mut() {
                     buf.extend_from_slice(&chunk);
@@ -555,9 +704,23 @@ async fn stage_flat_body_async(
 // handler ran; a request that extractor refused is still refused first, with
 // the response the extractor gave.
 pub async fn ingest(req: HttpRequest, body: JsonBytes) -> Result<HttpResponse, PostError> {
+    let firehose_header_id = firehose_request_id_header(&req);
+    ingest_inner(req, body, firehose_header_id.as_deref())
+        .await
+        .map_err(|err| wrap_firehose_post_error(err, firehose_header_id))
+}
+
+async fn ingest_inner(
+    req: HttpRequest,
+    body: JsonBytes,
+    firehose_header_id: Option<&str>,
+) -> Result<HttpResponse, PostError> {
     let body = body.0;
     if !has_json_content_type(&req) {
-        return Ok(HttpResponse::from_error(JsonPayloadError::ContentType));
+        return Ok(json_payload_error_response(
+            JsonPayloadError::ContentType,
+            firehose_header_id,
+        ));
     }
     let log_source = req
         .headers()
@@ -575,8 +738,16 @@ pub async fn ingest(req: HttpRequest, body: JsonBytes) -> Result<HttpResponse, P
         parse_body_off_worker(body, flat_stream, p_custom_fields).await?;
     let mut body = match parsed_body {
         Ok(body) => body,
-        Err(e) => return Ok(HttpResponse::from_error(JsonPayloadError::Deserialize(e))),
+        Err(e) => {
+            return Ok(json_payload_error_response(
+                JsonPayloadError::Deserialize(e),
+                firehose_header_id,
+            ));
+        }
     };
+    let firehose_response_id = firehose_header_id
+        .map(str::to_owned)
+        .or_else(|| (log_source == LogSource::Kinesis).then(|| firehose_body_request_id(&body)));
 
     let Some(stream_name) = optional_header_str(req.headers(), STREAM_NAME_HEADER_KEY)? else {
         return Err(PostError::Header(ParseHeaderError::MissingStreamName));
@@ -681,6 +852,10 @@ pub async fn ingest(req: HttpRequest, body: JsonBytes) -> Result<HttpResponse, P
             )
             .await?;
         }
+    }
+
+    if let Some(request_id) = firehose_response_id {
+        return Ok(firehose_ok_response(request_id));
     }
 
     Ok(HttpResponse::Ok().finish())
@@ -918,9 +1093,24 @@ pub async fn post_event(
     logstream: Path<String>,
     body: JsonBytes,
 ) -> Result<HttpResponse, PostError> {
+    let firehose_header_id = firehose_request_id_header(&req);
+    post_event_inner(req, logstream, body, firehose_header_id.as_deref())
+        .await
+        .map_err(|err| wrap_firehose_post_error(err, firehose_header_id))
+}
+
+async fn post_event_inner(
+    req: HttpRequest,
+    logstream: Path<String>,
+    body: JsonBytes,
+    firehose_header_id: Option<&str>,
+) -> Result<HttpResponse, PostError> {
     let body = body.0;
     if !has_json_content_type(&req) {
-        return Ok(HttpResponse::from_error(JsonPayloadError::ContentType));
+        return Ok(json_payload_error_response(
+            JsonPayloadError::ContentType,
+            firehose_header_id,
+        ));
     }
     let stream_name = logstream.into_inner();
     let log_source = req
@@ -938,8 +1128,16 @@ pub async fn post_event(
         parse_body_off_worker(body, flat_stream, p_custom_fields).await?;
     let mut body = match parsed_body {
         Ok(body) => body,
-        Err(e) => return Ok(HttpResponse::from_error(JsonPayloadError::Deserialize(e))),
+        Err(e) => {
+            return Ok(json_payload_error_response(
+                JsonPayloadError::Deserialize(e),
+                firehose_header_id,
+            ));
+        }
     };
+    let firehose_response_id = firehose_header_id
+        .map(str::to_owned)
+        .or_else(|| (log_source == LogSource::Kinesis).then(|| firehose_body_request_id(&body)));
 
     let tenant_id = get_tenant_id_from_request(&req)?;
     // One stream lookup answers both existence and internal-stream checks without
@@ -1041,6 +1239,10 @@ pub async fn post_event(
         }
     }
 
+    if let Some(request_id) = firehose_response_id {
+        return Ok(firehose_ok_response(request_id));
+    }
+
     Ok(HttpResponse::Ok().finish())
 }
 
@@ -1123,6 +1325,12 @@ pub enum PostError {
     MetastoreError(#[from] MetastoreError),
     #[error("Stream {0} is being deleted, please retry after some time")]
     StreamBeingDeleted(String),
+    #[error("{source}")]
+    Firehose {
+        request_id: String,
+        #[source]
+        source: Box<PostError>,
+    },
 }
 
 impl From<EventError> for PostError {
@@ -1179,11 +1387,18 @@ impl actix_web::ResponseError for PostError {
             StreamBeingDeleted(_) => StatusCode::CONFLICT,
 
             MetastoreError(e) => e.status_code(),
+
+            Firehose { source, .. } => source.status_code(),
         }
     }
 
     fn error_response(&self) -> actix_web::HttpResponse<actix_web::body::BoxBody> {
         match self {
+            PostError::Firehose { request_id, source } => firehose_error_response(
+                source.status_code(),
+                request_id.clone(),
+                source.to_string(),
+            ),
             PostError::MetastoreError(metastore_error) => {
                 actix_web::HttpResponse::build(metastore_error.status_code())
                     .insert_header(ContentType::json())
@@ -2893,7 +3108,7 @@ mod ingest_body_tests {
     /// A server with the options of a default deployment that staging depends
     /// on. The one other tests install leaves them all at zero: rows are then
     /// never taken as flat, and a stream with a field takes no second request.
-    fn deployed_parseable() -> crate::parseable::Parseable {
+    pub(super) fn deployed_parseable() -> crate::parseable::Parseable {
         use crate::storage::object_storage::ObjectStorageProvider;
         let root = tempfile::tempdir().expect("a temporary directory").keep();
         let provider = Arc::new(crate::storage::FSConfig { root });
@@ -3969,5 +4184,285 @@ mod ingest_body_tests {
         )
         .await;
         assert_eq!(corrupt_gz.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod firehose_response_tests {
+    use actix_web::http::StatusCode;
+    use actix_web::http::header::CONTENT_TYPE;
+    use actix_web::test::{TestRequest, call_service, init_service, read_body_json};
+    use actix_web::{App, web};
+    use base64::Engine as _;
+    use chrono::Utc;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{JsonBytesConfig, ingest, post_event};
+    use crate::handlers::{KINESIS_REQUEST_ID_KEY, LOG_SOURCE_KEY, STREAM_NAME_HEADER_KEY};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn new_stream_name(prefix: &str) -> String {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}{}n{n}", std::process::id())
+    }
+
+    fn firehose_payload(request_id: &str) -> Vec<u8> {
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(br#"{"event":"firehose_ok","count":1}"#);
+        serde_json::to_vec(&json!({
+            "requestId": request_id,
+            "timestamp": 1705026780451_u64,
+            "records": [{"data": encoded}]
+        }))
+        .unwrap()
+    }
+
+    fn in_deployed_process(test: &str) -> bool {
+        const CHILD: &str = "PARSEABLE_FIREHOSE_TESTS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _ = crate::parseable::CONTRACT_PARSEABLE_FACTORY
+                .set(super::ingest_body_tests::deployed_parseable);
+            assert_eq!(crate::parseable::PARSEABLE.options.event_flatten_level, 10);
+            return true;
+        }
+        let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{test}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[tokio::test]
+    async fn firehose_direct_put_success_returns_protocol_json_envelope() {
+        if !in_deployed_process("firehose_direct_put_success_returns_protocol_json_envelope") {
+            return;
+        }
+        let app = init_service(
+            App::new()
+                .app_data(JsonBytesConfig { limit: 1024 * 1024 })
+                .route("/api/v1/ingest", web::post().to(ingest))
+                .route("/api/v1/logstream/{logstream}", web::post().to(post_event)),
+        )
+        .await;
+
+        let stream = new_stream_name("fhok");
+        let req_id = "9b848d8a-2d89-474b-b073-04b8e5232210";
+        let before_ms = Utc::now().timestamp_millis();
+
+        // 1. /api/v1/ingest with X-Amz-Firehose-Request-Id + X-P-Log-Source: kinesis
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                .insert_header((LOG_SOURCE_KEY, "kinesis"))
+                .insert_header((KINESIS_REQUEST_ID_KEY, req_id))
+                .set_payload(firehose_payload(req_id))
+                .to_request(),
+        )
+        .await;
+        let after_ms = Utc::now().timestamp_millis();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.starts_with("application/json"),
+            "expected application/json, got {content_type:?}"
+        );
+        let body: Value = read_body_json(resp).await;
+        assert_eq!(body["requestId"], req_id);
+        let ts = body["timestamp"]
+            .as_i64()
+            .expect("timestamp must be an integer epoch ms");
+        assert!(
+            (before_ms..=after_ms).contains(&ts),
+            "timestamp {ts} not in [{before_ms}, {after_ms}]"
+        );
+        assert!(
+            body.get("errorMessage").is_none(),
+            "success response must not include errorMessage: {body}"
+        );
+
+        // 2. /api/v1/logstream/{stream} with X-Amz-Firehose-Request-Id
+        let req_id_2 = "22222222-3333-4444-5555-666666666666";
+        let resp2 = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{stream}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((LOG_SOURCE_KEY, "kinesis"))
+                .insert_header((KINESIS_REQUEST_ID_KEY, req_id_2))
+                .set_payload(firehose_payload(req_id_2))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2: Value = read_body_json(resp2).await;
+        assert_eq!(body2["requestId"], req_id_2);
+        assert!(body2["timestamp"].as_i64().is_some());
+        assert!(body2.get("errorMessage").is_none());
+
+        // 3. X-P-Log-Source: kinesis without X-Amz-Firehose-Request-Id falls back to payload requestId
+        let payload_id = "payload-only-request-id";
+        let resp3 = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                .insert_header((LOG_SOURCE_KEY, "kinesis"))
+                .set_payload(firehose_payload(payload_id))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let body3: Value = read_body_json(resp3).await;
+        assert_eq!(body3["requestId"], payload_id);
+        assert!(body3["timestamp"].as_i64().is_some());
+
+        // 4. Plain non-Firehose JSON ingest still returns an empty 200 OK
+        let plain_stream = new_stream_name("plainok");
+        let resp4 = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, plain_stream.as_str()))
+                .set_payload(br#"[{"msg":"hello"}]"#.to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp4.status(), StatusCode::OK);
+        let plain_bytes = actix_web::test::read_body(resp4).await;
+        assert!(plain_bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn firehose_direct_put_errors_return_protocol_json_error_envelope() {
+        crate::parseable::install_default_test_parseable();
+        let app = init_service(
+            App::new()
+                .app_data(JsonBytesConfig { limit: 64 })
+                .route("/api/v1/ingest", web::post().to(ingest))
+                .route("/api/v1/logstream/{logstream}", web::post().to(post_event)),
+        )
+        .await;
+
+        let req_id = "err-req-1234";
+
+        // 1. Malformed Kinesis body (valid JSON but missing Firehose fields) -> 400 JSON with errorMessage
+        let stream = new_stream_name("fherr");
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                .insert_header((LOG_SOURCE_KEY, "kinesis"))
+                .insert_header((KINESIS_REQUEST_ID_KEY, req_id))
+                .set_payload(b"{}".to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("application/json")
+        );
+        let body: Value = read_body_json(resp).await;
+        assert_eq!(body["requestId"], req_id);
+        assert!(body["timestamp"].as_i64().is_some());
+        assert!(body["errorMessage"].as_str().is_some_and(|m| !m.is_empty()));
+
+        // 2. Invalid JSON syntax -> 400 JSON with errorMessage
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                .insert_header((LOG_SOURCE_KEY, "kinesis"))
+                .insert_header((KINESIS_REQUEST_ID_KEY, req_id))
+                .set_payload(b"{not json".to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = read_body_json(resp).await;
+        assert_eq!(body["requestId"], req_id);
+        assert!(body["timestamp"].as_i64().is_some());
+        assert!(body["errorMessage"].as_str().is_some_and(|m| !m.is_empty()));
+
+        // 3. Wrong Content-Type rejected by JsonBytes extractor -> 400 JSON with errorMessage
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "text/plain"))
+                .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                .insert_header((KINESIS_REQUEST_ID_KEY, req_id))
+                .set_payload(b"{}".to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = read_body_json(resp).await;
+        assert_eq!(body["requestId"], req_id);
+        assert!(body["timestamp"].as_i64().is_some());
+        assert!(body["errorMessage"].as_str().is_some_and(|m| !m.is_empty()));
+
+        // 4. Payload overflow -> 413 JSON with errorMessage
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                .insert_header((KINESIS_REQUEST_ID_KEY, req_id))
+                .set_payload(vec![b' '; 128])
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: Value = read_body_json(resp).await;
+        assert_eq!(body["requestId"], req_id);
+        assert!(body["timestamp"].as_i64().is_some());
+        assert!(body["errorMessage"].as_str().is_some_and(|m| !m.is_empty()));
+
+        // 5. Missing stream on /api/v1/logstream/{stream} -> 404 JSON with errorMessage
+        let missing = new_stream_name("fhmissing");
+        let resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri(&format!("/api/v1/logstream/{missing}"))
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((LOG_SOURCE_KEY, "kinesis"))
+                .insert_header((KINESIS_REQUEST_ID_KEY, req_id))
+                .set_payload(b"{}".to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body: Value = read_body_json(resp).await;
+        assert_eq!(body["requestId"], req_id);
+        assert!(body["timestamp"].as_i64().is_some());
+        assert!(body["errorMessage"].as_str().is_some_and(|m| !m.is_empty()));
     }
 }

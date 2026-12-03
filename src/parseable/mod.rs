@@ -467,6 +467,56 @@ impl Parseable {
     }
 
     /// Checks for the stream in memory, or loads it from storage when in distributed mode
+    /// Whether `stream_name` has a pending deletion marker in either the
+    /// object-store tombstone directory or the active metastore backend.
+    pub async fn is_stream_tombstoned_or_deleting(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<bool, ObjectStorageError> {
+        let storage = self.storage.get_object_store();
+        if crate::storage::object_storage::is_tombstoned(&*storage, stream_name, tenant_id).await? {
+            return Ok(true);
+        }
+        self.metastore
+            .is_stream_deleting(stream_name, tenant_id)
+            .await
+            .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))
+    }
+
+    /// Rejects creating or updating a stream whose deletion is still in progress
+    /// (`409 Conflict`). If a resident stream still has a stale `is_deleting()`
+    /// flag after its durable tombstone has already cleared, evicts the stale
+    /// entry so the name can be recreated cleanly.
+    async fn reject_if_stream_deleting(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Result<(), StreamError> {
+        if let Ok(stream) = self.get_stream(stream_name, tenant_id)
+            && stream.is_deleting()
+        {
+            if self
+                .is_stream_tombstoned_or_deleting(stream_name, tenant_id)
+                .await?
+            {
+                return Err(StreamError::StreamBeingDeleted(stream_name.to_owned()));
+            }
+            // Stale resident flag whose tombstone is already gone: self-heal.
+            self.streams
+                .delete_if_still_deleting(stream_name, tenant_id);
+            return Ok(());
+        }
+
+        if self
+            .is_stream_tombstoned_or_deleting(stream_name, tenant_id)
+            .await?
+        {
+            return Err(StreamError::StreamBeingDeleted(stream_name.to_owned()));
+        }
+        Ok(())
+    }
+
     /// return true if stream exists in memory or loaded from storage
     /// return false if stream doesn't exist in memory and not loaded from storage
     pub async fn check_or_load_stream(
@@ -866,6 +916,13 @@ impl Parseable {
             return Ok((stream, true));
         }
 
+        if self
+            .is_stream_tombstoned_or_deleting(stream_name, tenant_id)
+            .await?
+        {
+            return Err(PostError::StreamBeingDeleted(stream_name.to_owned()));
+        }
+
         // For distributed deployments, if the stream not found in memory map,
         // check if it exists in the storage
         // create stream and schema from storage
@@ -1048,6 +1105,9 @@ impl Parseable {
         // they must be consistent. Auto-derive it when not provided; reject any
         // mismatch when both x-p-log-source and x-p-telemetry-type are set.
         telemetry_type = resolve_telemetry_type(&log_source, telemetry_type, telemetry_type_set)?;
+
+        self.reject_if_stream_deleting(stream_name, tenant_id)
+            .await?;
 
         let stream_in_memory_dont_update =
             self.streams.contains(stream_name, tenant_id) && !update_stream_flag;

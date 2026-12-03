@@ -53,6 +53,7 @@ const LOG_SOURCE_KINESIS: &str = "kinesis";
 
 // AWS Kinesis constants
 pub const KINESIS_COMMON_ATTRIBUTES_KEY: &str = "x-amz-firehose-common-attributes";
+pub const KINESIS_REQUEST_ID_KEY: &str = "x-amz-firehose-request-id";
 
 // constants for content type values
 pub const CONTENT_TYPE_JSON: &str = "application/json";

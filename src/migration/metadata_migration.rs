@@ -38,13 +38,15 @@ v1
 }
 */
 pub fn v1_v3(mut storage_metadata: JsonValue) -> JsonValue {
-    let metadata = storage_metadata.as_object_mut().unwrap();
-    *metadata.get_mut("version").unwrap() = JsonValue::String("v3".to_string());
+    let Some(metadata) = storage_metadata.as_object_mut() else {
+        return storage_metadata;
+    };
+    metadata.insert("version".to_string(), JsonValue::String("v3".to_string()));
     metadata.remove("user");
     metadata.remove("stream");
     metadata.insert("users".to_string(), JsonValue::Array(vec![]));
     metadata.insert("streams".to_string(), JsonValue::Array(vec![]));
-    metadata.insert("roles".to_string(), JsonValue::Array(vec![]));
+    metadata.insert("roles".to_string(), JsonValue::Object(Map::new()));
     metadata.insert("server_mode".to_string(), json!(PARSEABLE.options.mode));
     storage_metadata
 }
@@ -63,43 +65,45 @@ v2
 }
 */
 pub fn v2_v3(mut storage_metadata: JsonValue) -> JsonValue {
-    let metadata = storage_metadata.as_object_mut().unwrap();
-    *metadata.get_mut("version").unwrap() = JsonValue::String("v3".to_string());
+    let Some(metadata) = storage_metadata.as_object_mut() else {
+        return storage_metadata;
+    };
+    metadata.insert("version".to_string(), JsonValue::String("v3".to_string()));
+    if !matches!(metadata.get("users"), Some(JsonValue::Array(_))) {
+        metadata.insert("users".to_string(), JsonValue::Array(vec![]));
+    }
     let users = metadata
         .get_mut("users")
-        .expect("users field is present")
-        .as_array_mut()
-        .unwrap();
+        .and_then(JsonValue::as_array_mut)
+        .expect("users normalized to array");
 
     // role names - role value
     let mut privileges_map = Vec::new();
 
     for user in users {
-        // user is an object
-        let user = user.as_object_mut().unwrap();
-        // take out privileges
-        let JsonValue::Array(mut privileges) = user.remove("role").expect("role exists for v2")
-        else {
-            panic!("privileges is an arrray")
+        let Some(user) = user.as_object_mut() else {
+            continue;
         };
-
         let mut roles = Vec::new();
-
-        if !privileges.is_empty() {
-            for privilege in privileges.iter_mut() {
-                let privilege_value = privilege.get_mut("privilege");
-                if let Some(value) = privilege_value
-                    && matches!(value.as_str(), Some("ingester"))
-                {
-                    *value = JsonValue::String("ingestor".to_string());
+        if let Some(JsonValue::Array(mut privileges)) = user.remove("role") {
+            if !privileges.is_empty() {
+                for privilege in privileges.iter_mut() {
+                    let privilege_value = privilege.get_mut("privilege");
+                    if let Some(value) = privilege_value
+                        && matches!(value.as_str(), Some("ingester"))
+                    {
+                        *value = JsonValue::String("ingestor".to_string());
+                    }
                 }
+                let role_name =
+                    rand::distributions::Alphanumeric.sample_string(&mut rand::thread_rng(), 8);
+                privileges_map.push((role_name.clone(), JsonValue::Array(privileges)));
+                roles.push(JsonValue::from(role_name));
             }
-            let role_name =
-                rand::distributions::Alphanumeric.sample_string(&mut rand::thread_rng(), 8);
-            privileges_map.push((role_name.clone(), JsonValue::Array(privileges)));
-            roles.push(JsonValue::from(role_name));
+            user.insert("roles".to_string(), roles.into());
+        } else if !user.contains_key("roles") {
+            user.insert("roles".to_string(), JsonValue::Array(vec![]));
         }
-        user.insert("roles".to_string(), roles.into());
     }
 
     metadata.insert(
@@ -112,25 +116,32 @@ pub fn v2_v3(mut storage_metadata: JsonValue) -> JsonValue {
 
 // maybe rename
 pub fn v3_v4(mut storage_metadata: JsonValue) -> JsonValue {
-    let metadata = storage_metadata.as_object_mut().unwrap();
-    *metadata.get_mut("version").unwrap() = JsonValue::String("v4".to_string());
+    let Some(metadata) = storage_metadata.as_object_mut() else {
+        return storage_metadata;
+    };
+    metadata.insert("version".to_string(), JsonValue::String("v4".to_string()));
     let sm = metadata.get("server_mode");
 
-    if sm.is_none() || sm.unwrap().as_str().unwrap() == "All" {
+    if sm.is_none() || sm.and_then(JsonValue::as_str) == Some("All") {
         metadata.insert("server_mode".to_string(), json!(PARSEABLE.options.mode));
     }
 
-    let roles = metadata.get_mut("roles").unwrap().as_object_mut().unwrap();
-    for (_, privileges) in roles.iter_mut() {
-        let JsonValue::Array(privileges) = privileges else {
-            panic!("privileges is an array")
-        };
-        for privilege in privileges.iter_mut() {
-            let privilege_value = privilege.get_mut("privilege");
-            if let Some(value) = privilege_value
-                && matches!(value.as_str(), Some("ingester"))
-            {
-                *value = JsonValue::String("ingestor".to_string());
+    // Normalize missing or legacy array `roles` (e.g. from older v1->v3 bugs) to an empty map
+    // so downstream steps never panic on `.as_object_mut()`.
+    if !matches!(metadata.get("roles"), Some(JsonValue::Object(_))) {
+        metadata.insert("roles".to_string(), JsonValue::Object(Map::new()));
+    }
+    if let Some(JsonValue::Object(roles)) = metadata.get_mut("roles") {
+        for (_, privileges) in roles.iter_mut() {
+            if let JsonValue::Array(privileges) = privileges {
+                for privilege in privileges.iter_mut() {
+                    let privilege_value = privilege.get_mut("privilege");
+                    if let Some(value) = privilege_value
+                        && matches!(value.as_str(), Some("ingester"))
+                    {
+                        *value = JsonValue::String("ingestor".to_string());
+                    }
+                }
             }
         }
     }
@@ -175,12 +186,16 @@ pub fn v5_v6(mut storage_metadata: JsonValue) -> JsonValue {
     }
 
     // introduce user groups entry for all users
-    let users = metadata.get_mut("users").unwrap().as_array_mut().unwrap();
-    for user in users.iter_mut() {
-        if !user.as_object_mut().unwrap().contains_key("user_groups") {
-            user.as_object_mut()
-                .unwrap()
-                .insert("user_groups".to_string(), JsonValue::Array(vec![]));
+    if !matches!(metadata.get("users"), Some(JsonValue::Array(_))) {
+        metadata.insert("users".to_string(), JsonValue::Array(vec![]));
+    }
+    if let Some(JsonValue::Array(users)) = metadata.get_mut("users") {
+        for user in users.iter_mut() {
+            if let Some(user_obj) = user.as_object_mut()
+                && !user_obj.contains_key("user_groups")
+            {
+                user_obj.insert("user_groups".to_string(), JsonValue::Array(vec![]));
+            }
         }
     }
 
@@ -203,17 +218,21 @@ pub fn v5_v6(mut storage_metadata: JsonValue) -> JsonValue {
 
 // add `protected` key for users if not present
 pub fn v6_v7(mut storage_metadata: JsonValue) -> JsonValue {
-    let metadata = storage_metadata.as_object_mut().unwrap();
+    let Some(metadata) = storage_metadata.as_object_mut() else {
+        return storage_metadata;
+    };
     metadata.remove_entry("version");
     metadata.insert("version".to_string(), JsonValue::String("v7".to_string()));
 
     // add `protected` key for users if not present
-    let users = metadata.get_mut("users").unwrap().as_array_mut().unwrap();
-    for user in users.iter_mut() {
-        user.as_object_mut()
-            .unwrap()
-            .entry("protected")
-            .or_insert(JsonValue::Bool(false));
+    if let Some(JsonValue::Array(users)) = metadata.get_mut("users") {
+        for user in users.iter_mut() {
+            if let Some(user_obj) = user.as_object_mut() {
+                user_obj
+                    .entry("protected")
+                    .or_insert(JsonValue::Bool(false));
+            }
+        }
     }
 
     storage_metadata
@@ -221,16 +240,25 @@ pub fn v6_v7(mut storage_metadata: JsonValue) -> JsonValue {
 
 // migrate roles
 pub fn v7_v8(mut storage_metadata: JsonValue) -> JsonValue {
-    let metadata = storage_metadata.as_object_mut().unwrap();
+    let Some(metadata) = storage_metadata.as_object_mut() else {
+        return storage_metadata;
+    };
     metadata.remove_entry("version");
     metadata.insert("version".to_string(), JsonValue::String("v8".to_string()));
 
-    let roles = metadata.get_mut("roles").unwrap().as_object_mut().unwrap();
-    for (_, role) in roles.iter_mut() {
-        *role = serde_json::to_value(Role::create_user_role(
-            serde_json::from_value::<Vec<DefaultPrivilege>>(role.clone()).unwrap(),
-        ))
-        .unwrap();
+    if !matches!(metadata.get("roles"), Some(JsonValue::Object(_))) {
+        metadata.insert("roles".to_string(), JsonValue::Object(Map::new()));
+    }
+    if let Some(JsonValue::Object(roles)) = metadata.get_mut("roles") {
+        for (_, role) in roles.iter_mut() {
+            if role.is_array()
+                && let Ok(privileges) =
+                    serde_json::from_value::<Vec<DefaultPrivilege>>(role.clone())
+                && let Ok(migrated) = serde_json::to_value(Role::create_user_role(privileges))
+            {
+                *role = migrated;
+            }
+        }
     }
 
     storage_metadata
@@ -238,8 +266,9 @@ pub fn v7_v8(mut storage_metadata: JsonValue) -> JsonValue {
 
 /// Remove the querier endpoint and auth token from the storage metadata
 pub fn remove_querier_metadata(mut storage_metadata: JsonValue) -> JsonValue {
-    let metadata = storage_metadata.as_object_mut().unwrap();
-    metadata.remove("querier_endpoint");
-    metadata.remove("querier_auth_token");
+    if let Some(metadata) = storage_metadata.as_object_mut() {
+        metadata.remove("querier_endpoint");
+        metadata.remove("querier_auth_token");
+    }
     storage_metadata
 }

@@ -27,6 +27,9 @@ use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::rbac::Users;
 use crate::rbac::role::Action;
 use crate::stats::{Stats, event_labels_date, storage_size_labels_date};
+use crate::storage::object_storage::{
+    spawn_stream_deletion, stream_json_path, to_bytes, tombstone_path,
+};
 use crate::storage::retention::Retention;
 use crate::storage::{ObjectStoreFormat, StreamInfo, StreamType};
 use crate::tenants::TenantNotFound;
@@ -50,60 +53,105 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use tracing::{Instrument, warn};
+
+/// Serializes dataset creation/update and deletion cleanup on this process so
+/// a concurrent create/update cannot race a tombstone write or background cleanup.
+pub static CREATE_STREAM_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub async fn delete(
     req: HttpRequest,
     logstream: Path<String>,
 ) -> Result<impl Responder, StreamError> {
     let stream_name = logstream.into_inner();
-    // Error out if stream doesn't exist in memory, or in the case of query node, in storage as well
     let tenant_id = get_tenant_id_from_request(&req)?;
-    // A crashed PostgreSQL deletion is deliberately absent from stream loading,
-    // but an explicit DELETE must still be able to finish it after restart.
-    let pending_delete = PARSEABLE.options.postgres.enabled()
-        && PARSEABLE
-            .metastore
-            .is_stream_deleting(&stream_name, &tenant_id)
-            .await?;
-    if !pending_delete
-        && !PARSEABLE
-            .check_or_load_stream(&stream_name, &tenant_id)
-            .await
-    {
+
+    let _guard = CREATE_STREAM_LOCK.lock().await;
+    let objectstore = PARSEABLE.storage.get_object_store();
+
+    let exists = PARSEABLE
+        .check_or_load_stream(&stream_name, &tenant_id)
+        .await;
+    if !exists {
+        if PARSEABLE
+            .is_stream_tombstoned_or_deleting(&stream_name, &tenant_id)
+            .await?
+        {
+            spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
+            return Ok((
+                format!("log stream {stream_name} deletion already in progress"),
+                StatusCode::ACCEPTED,
+            ));
+        }
         return Err(StreamNotFound(stream_name).into());
     }
 
-    // Delete from storage
-    PARSEABLE
-        .metastore
-        .delete_stream(&stream_name, &tenant_id)
+    let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+    if stream.is_deleting() {
+        spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
+        return Ok((
+            format!("log stream {stream_name} deletion already in progress"),
+            StatusCode::ACCEPTED,
+        ));
+    }
+
+    // Flip the in-memory guard BEFORE awaiting the durable tombstone write so
+    // concurrent requests on this node cannot slip through the window.
+    stream.mark_deleting();
+    if let Err(e) = objectstore
+        .put_object(
+            &tombstone_path(&stream_name, &tenant_id),
+            to_bytes(&()),
+            &tenant_id,
+        )
         .await
-        .map_err(crate::metastore::MetastoreError::into_storage_error)?;
-    // Delete from staging
-    let stream_dir = PARSEABLE.get_or_create_stream(&stream_name, &tenant_id);
-    if let Err(err) = fs::remove_dir_all(&stream_dir.data_path) {
+    {
+        stream.clear_deleting();
+        return Err(e.into());
+    }
+
+    crate::metastore::metadata_cache::METADATA_CACHE
+        .invalidate_stream_removed(&stream_name, &tenant_id);
+
+    // Best-effort: hide the stream from listings immediately. Failure is non-fatal
+    // because is_deleting()/is_tombstoned() already block reads, writes, and listings.
+    if let Err(e) = objectstore
+        .delete_object(&stream_json_path(&stream_name, &tenant_id), &tenant_id)
+        .await
+    {
+        warn!(
+            "failed to eagerly delete stream.json for {stream_name}, will be removed with the rest of the prefix: {e}"
+        );
+    }
+
+    if let Err(err) = fs::remove_dir_all(&stream.data_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
         warn!(
             "failed to delete local data for stream {} with error {err}. Clean {} manually",
             stream_name,
-            stream_dir.data_path.to_string_lossy()
-        )
+            stream.data_path.to_string_lossy()
+        );
     }
 
     if let Some(hot_tier_manager) = GLOBAL_HOTTIER.get()
         && hot_tier_manager.check_stream_hot_tier_exists(&stream_name, &tenant_id)
-    {
-        hot_tier_manager
+        && let Err(e) = hot_tier_manager
             .delete_hot_tier(&stream_name, &tenant_id)
-            .await?;
+            .await
+    {
+        warn!("failed to delete hot tier for stream {stream_name}: {e}");
     }
 
-    // Delete from memory
-    PARSEABLE.streams.delete(&stream_name, &tenant_id);
-    stats::delete_stats(&stream_name, "json", &tenant_id)
-        .unwrap_or_else(|e| warn!("failed to delete stats for stream {}: {:?}", stream_name, e));
+    // Schedule bulk object-storage / metastore deletion last so background
+    // cleanup cannot race ahead of local/hot-tier cleanup above.
+    spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
 
-    Ok((format!("log stream {stream_name} deleted"), StatusCode::OK))
+    Ok((
+        format!("log stream {stream_name} deletion started"),
+        StatusCode::ACCEPTED,
+    ))
 }
 
 pub async fn list(req: HttpRequest) -> Result<impl Responder, StreamError> {
@@ -352,6 +400,7 @@ pub async fn put_stream(
 ) -> Result<impl Responder, StreamError> {
     let stream_name = logstream.into_inner();
     let tenant_id = get_tenant_id_from_request(&req)?;
+    let _guard = CREATE_STREAM_LOCK.lock().await;
 
     PARSEABLE
         .create_update_stream(req.headers(), &body, &stream_name, &tenant_id)
@@ -381,11 +430,12 @@ pub async fn get_retention_internal(
     if !PARSEABLE.check_or_load_stream(stream_name, tenant_id).await {
         return Err(StreamNotFound(stream_name.to_owned()).into());
     }
+    let stream = PARSEABLE.get_stream(stream_name, tenant_id)?;
+    if stream.is_deleting() {
+        return Err(StreamNotFound(stream_name.to_owned()).into());
+    }
 
-    Ok(PARSEABLE
-        .get_stream(stream_name, tenant_id)?
-        .get_retention()
-        .unwrap_or_default())
+    Ok(stream.get_retention().unwrap_or_default())
 }
 
 pub async fn put_retention(
@@ -681,6 +731,12 @@ pub async fn get_stream_hot_tier_internal(
     if !PARSEABLE.check_or_load_stream(stream_name, tenant_id).await {
         return Err(StreamNotFound(stream_name.to_owned()).into());
     }
+    if PARSEABLE
+        .get_stream(stream_name, tenant_id)
+        .is_ok_and(|stream| stream.is_deleting())
+    {
+        return Err(StreamNotFound(stream_name.to_owned()).into());
+    }
 
     let Some(hot_tier_manager) = GLOBAL_HOTTIER.get() else {
         return Err(StreamError::HotTierNotEnabled(stream_name.to_owned()));
@@ -716,11 +772,11 @@ pub async fn delete_stream_hot_tier(
         return Err(StreamNotFound(stream_name).into());
     }
 
-    if PARSEABLE
-        .get_stream(&stream_name, &tenant_id)?
-        .get_stream_type()
-        == StreamType::Internal
-    {
+    let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+    if stream.is_deleting() {
+        return Err(StreamNotFound(stream_name).into());
+    }
+    if stream.get_stream_type() == StreamType::Internal {
         return Err(StreamError::Custom {
             msg: "Hot tier can not be deleted for internal stream".to_string(),
             status: StatusCode::BAD_REQUEST,
@@ -807,6 +863,8 @@ pub mod error {
         CreateStream(#[from] CreateStreamError),
         #[error("{0}")]
         StreamNotFound(#[from] StreamNotFound),
+        #[error("Stream {0} is being deleted, please retry after some time")]
+        StreamBeingDeleted(String),
         #[error("Log stream is not initialized, send an event to this logstream and try again")]
         UninitializedLogstream,
         #[error("Storage Error {0}")]
@@ -874,6 +932,7 @@ pub mod error {
                     StatusCode::BAD_REQUEST
                 }
                 StreamError::StreamNotFound(_) => StatusCode::NOT_FOUND,
+                StreamError::StreamBeingDeleted(_) => StatusCode::CONFLICT,
                 StreamError::TenantNotFoundError(_) => StatusCode::NOT_FOUND,
                 StreamError::Custom { status, .. } => *status,
                 StreamError::UninitializedLogstream => StatusCode::METHOD_NOT_ALLOWED,
@@ -1225,5 +1284,161 @@ mod header_error_tests {
             StreamError::Header(ParseHeaderError::InvalidTenantId)
         ));
         assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod async_delete_tests {
+    use actix_web::http::StatusCode;
+    use actix_web::http::header::CONTENT_TYPE;
+    use actix_web::test::{TestRequest, call_service, init_service};
+    use actix_web::{App, web};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use crate::handlers::STREAM_NAME_HEADER_KEY;
+    use crate::handlers::http::{ingest, logstream};
+    use crate::parseable::PARSEABLE;
+    use crate::storage::object_storage::{is_tombstoned, to_bytes, tombstone_path};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_stream(prefix: &str) -> String {
+        format!(
+            "{prefix}{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_returns_202_blocks_resurrection_and_completes_in_background() {
+        crate::parseable::install_default_test_parseable();
+        let app = init_service(
+            App::new()
+                .app_data(ingest::JsonBytesConfig { limit: 1024 * 1024 })
+                .route("/api/v1/ingest", web::post().to(ingest::ingest))
+                .route(
+                    "/api/v1/logstream/{logstream}",
+                    web::put().to(logstream::put_stream),
+                )
+                .route(
+                    "/api/v1/logstream/{logstream}",
+                    web::delete().to(logstream::delete),
+                ),
+        )
+        .await;
+
+        let stream = unique_stream("asyncdel");
+
+        // 1. Deleting a non-existent stream returns 404
+        let resp = call_service(
+            &app,
+            TestRequest::delete()
+                .uri(&format!("/api/v1/logstream/{stream}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 2. Create the stream via PUT
+        let resp = call_service(
+            &app,
+            TestRequest::put()
+                .uri(&format!("/api/v1/logstream/{stream}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(PARSEABLE.streams.contains(&stream, &None));
+
+        // 3. DELETE returns 202 Accepted immediately
+        let resp = call_service(
+            &app,
+            TestRequest::delete()
+                .uri(&format!("/api/v1/logstream/{stream}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        // 4. Wait for background deletion to clear the tombstone and evict the stream
+        let storage = PARSEABLE.storage().get_object_store();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let tombstoned = is_tombstoned(&*storage, &stream, &None).await.unwrap();
+            let resident = PARSEABLE.streams.contains(&stream, &None);
+            if !tombstoned && !resident {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background deletion did not finish in time (tombstoned={tombstoned}, resident={resident})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 5. While a tombstone is present (simulating an in-progress deletion),
+        //    PUT and POST /ingest return 409 Conflict (no resurrection), and a
+        //    retried DELETE returns 202 Accepted.
+        let pending = unique_stream("pendingdel");
+        storage
+            .put_object(&tombstone_path(&pending, &None), to_bytes(&()), &None)
+            .await
+            .unwrap();
+
+        let put_resp = call_service(
+            &app,
+            TestRequest::put()
+                .uri(&format!("/api/v1/logstream/{pending}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(put_resp.status(), StatusCode::CONFLICT);
+
+        let ingest_resp = call_service(
+            &app,
+            TestRequest::post()
+                .uri("/api/v1/ingest")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, pending.as_str()))
+                .set_payload(br#"[{"msg":"should_not_resurrect"}]"#.to_vec())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ingest_resp.status(), StatusCode::CONFLICT);
+        assert!(!PARSEABLE.streams.contains(&pending, &None));
+
+        // Retrying DELETE on a tombstoned stream returns 202 Accepted and resumes cleanup
+        let retry_del = call_service(
+            &app,
+            TestRequest::delete()
+                .uri(&format!("/api/v1/logstream/{pending}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(retry_del.status(), StatusCode::ACCEPTED);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !is_tombstoned(&*storage, &pending, &None).await.unwrap() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "resumed deletion did not clear tombstone"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Once the tombstone has cleared, recreating the stream succeeds cleanly
+        let recreate = call_service(
+            &app,
+            TestRequest::put()
+                .uri(&format!("/api/v1/logstream/{pending}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(recreate.status(), StatusCode::OK);
     }
 }

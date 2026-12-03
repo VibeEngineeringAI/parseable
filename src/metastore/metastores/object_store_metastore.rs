@@ -187,12 +187,28 @@ mod boundary_compatibility_tests {
         assert!(!metastore.stream_exists("logs", &None).await.unwrap());
         // Historical prefix deletion leaves the separate marker untouched.
         assert!(metastore.is_stream_deleting("logs", &None).await.unwrap());
+        // Repeated/missing stream deletion is idempotent on LocalFS so resumed
+        // background deletions succeed after partial progress.
+        storage.delete_stream("missing", &None).await.unwrap();
+        metastore.delete_stream("missing", &None).await.unwrap();
+        // Non-NotFound storage errors still propagate identically through the trait.
+        storage
+            .put_object(
+                RelativePath::new("not_a_dir"),
+                Bytes::from_static(b"x"),
+                &None,
+            )
+            .await
+            .unwrap();
         let raw_error = storage
-            .delete_stream("missing", &None)
+            .delete_stream("not_a_dir", &None)
             .await
             .unwrap_err()
             .to_string();
-        let trait_error = metastore.delete_stream("missing", &None).await.unwrap_err();
+        let trait_error = metastore
+            .delete_stream("not_a_dir", &None)
+            .await
+            .unwrap_err();
         assert!(
             matches!(trait_error, MetastoreError::ObjectStorageError(error) if error.to_string() == raw_error)
         );

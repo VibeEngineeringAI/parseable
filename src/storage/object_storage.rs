@@ -44,7 +44,7 @@ use arrow_schema::Schema;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use dashmap::{DashSet, mapref::entry::Entry};
+use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use datafusion::{datasource::listing::ListingTableUrl, execution::runtime_env::RuntimeEnvBuilder};
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
@@ -1894,11 +1894,12 @@ async fn sync_staged_stream(
     Ok(StreamSync::Synced)
 }
 
-/// Whether `stream` is still the instance registered under its name.
+/// Whether `stream` is still the live, non-deleting instance registered under its name.
 fn is_registered(stream: &Arc<Stream>, tenant_id: &Option<String>) -> bool {
-    PARSEABLE
-        .get_stream(&stream.stream_name, tenant_id)
-        .is_ok_and(|registered| Arc::ptr_eq(&registered, stream))
+    !stream.is_deleting()
+        && PARSEABLE
+            .get_stream(&stream.stream_name, tenant_id)
+            .is_ok_and(|registered| Arc::ptr_eq(&registered, stream) && !registered.is_deleting())
 }
 
 /// The upload phase of a stream's sync pass: uploads its staged Parquet files
@@ -2466,6 +2467,258 @@ fn has_staged_upload_files(data_path: &Path) -> bool {
     false
 }
 
+/// Tracks in-flight background stream deletion tasks, keyed by `(tenant_id, stream_name)`,
+/// so repeated DELETE retries and periodic reconciliation ticks do not spawn duplicate
+/// bulk-delete jobs for the same stream.
+pub static ACTIVE_STREAM_DELETIONS: Lazy<DashMap<(Option<String>, String), Instant>> =
+    Lazy::new(DashMap::new);
+
+const STREAM_DELETION_STALE_AFTER: Duration = Duration::from_secs(30 * 60);
+
+struct DeletionClaimGuard {
+    key: (Option<String>, String),
+    started_at: Instant,
+}
+
+impl Drop for DeletionClaimGuard {
+    fn drop(&mut self) {
+        ACTIVE_STREAM_DELETIONS.remove_if(&self.key, |_, started| *started == self.started_at);
+    }
+}
+
+fn try_claim_stream_deletion(
+    key: (Option<String>, String),
+    now: Instant,
+) -> Option<DeletionClaimGuard> {
+    match ACTIVE_STREAM_DELETIONS.entry(key.clone()) {
+        Entry::Occupied(mut entry) => {
+            if now.saturating_duration_since(*entry.get()) >= STREAM_DELETION_STALE_AFTER {
+                *entry.get_mut() = now;
+                Some(DeletionClaimGuard {
+                    key,
+                    started_at: now,
+                })
+            } else {
+                None
+            }
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(now);
+            Some(DeletionClaimGuard {
+                key,
+                started_at: now,
+            })
+        }
+    }
+}
+
+fn is_deletion_owner_mode(mode: Mode) -> bool {
+    matches!(mode, Mode::All | Mode::Query | Mode::Prism)
+}
+
+async fn clear_tombstone_marker(
+    object_store: &(impl ObjectStorage + ?Sized),
+    stream_name: &str,
+    tenant_id: &Option<String>,
+) -> Result<(), ObjectStorageError> {
+    match object_store
+        .delete_object(&tombstone_path(stream_name, tenant_id), tenant_id)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(ObjectStorageError::NoSuchKey(_)) => Ok(()),
+        Err(ObjectStorageError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_local_staging_best_effort(data_path: &Path, stream_name: &str) {
+    if let Err(err) = std::fs::remove_dir_all(data_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(
+            "failed to delete local data for stream {} with error {err}. Clean {} manually",
+            stream_name,
+            data_path.to_string_lossy()
+        );
+    }
+}
+
+/// Schedules an asynchronous, deduplicated background task that completes physical
+/// deletion for a tombstoned stream:
+///   1. `PARSEABLE.metastore.delete_stream` (removes object-store prefix / Postgres rows + cache)
+///   2. Under `CREATE_STREAM_LOCK`: local staging cleanup, `delete_if_still_deleting`, stats reset
+///   3. Clears the durable tombstone marker LAST (so recreate stays blocked with 409 until cleanup finishes)
+///
+/// If any step fails, the tombstone stays in place and the next `sync_all_streams` tick or
+/// restart automatically retries it.
+pub fn spawn_stream_deletion(stream_name: String, tenant_id: Option<String>) {
+    let key = (tenant_id.clone(), stream_name.clone());
+    let Some(claim_guard) = try_claim_stream_deletion(key, Instant::now()) else {
+        return;
+    };
+
+    tokio::spawn(async move {
+        let _claim = claim_guard;
+        if let Err(err) = PARSEABLE
+            .metastore
+            .delete_stream(&stream_name, &tenant_id)
+            .await
+        {
+            error!(
+                "Background deletion failed for stream {stream_name} (tenant {:?}), will retry: {err}",
+                tenant_id
+            );
+            return;
+        }
+
+        // Hold CREATE_STREAM_LOCK across in-memory eviction and local cleanup so a
+        // recreate cannot race while old staging/stats cleanup is still running.
+        {
+            let _lock = crate::handlers::http::logstream::CREATE_STREAM_LOCK
+                .lock()
+                .await;
+            if let Ok(stream) = PARSEABLE.get_stream(&stream_name, &tenant_id)
+                && stream.is_deleting()
+            {
+                let data_path = stream.data_path.clone();
+                let sname = stream_name.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    remove_local_staging_best_effort(&data_path, &sname);
+                })
+                .await;
+            }
+            PARSEABLE
+                .streams
+                .delete_if_still_deleting(&stream_name, &tenant_id);
+            crate::stats::delete_stats(&stream_name, "json", &tenant_id).unwrap_or_else(|e| {
+                warn!("failed to delete stats for stream {stream_name}: {e:?}")
+            });
+        }
+
+        // Clear the tombstone LAST so any concurrent recreate saw 409 until cleanup finished.
+        let object_store = PARSEABLE.storage().get_object_store();
+        if let Err(err) = clear_tombstone_marker(&*object_store, &stream_name, &tenant_id).await {
+            error!(
+                "Failed to clear tombstone for deleted stream {stream_name} (tenant {:?}), will retry: {err}",
+                tenant_id
+            );
+            return;
+        }
+        crate::metastore::metadata_cache::METADATA_CACHE
+            .invalidate_stream_removed(&stream_name, &tenant_id);
+        info!("Completed background deletion for stream {stream_name}");
+    });
+}
+
+fn spawn_deleting_stream_reconciliation(
+    joinset: &mut JoinSet<Result<(), ObjectStorageError>>,
+    handle: &tokio::runtime::Handle,
+    object_store: Arc<dyn ObjectStorage>,
+    tenant_id: Option<String>,
+    stream_name: String,
+) {
+    let is_owner = is_deletion_owner_mode(PARSEABLE.options.mode);
+    joinset.spawn_on(
+        async move {
+            match is_tombstoned(&*object_store, &stream_name, &tenant_id).await {
+                Ok(false) => {
+                    // Deletion finished elsewhere and tombstone is cleared; evict our
+                    // flagged resident copy so the name can be cleanly reused.
+                    let _lock = crate::handlers::http::logstream::CREATE_STREAM_LOCK
+                        .lock()
+                        .await;
+                    if let Ok(stream) = PARSEABLE.get_stream(&stream_name, &tenant_id)
+                        && stream.is_deleting()
+                    {
+                        let data_path = stream.data_path.clone();
+                        let sname = stream_name.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_local_staging_best_effort(&data_path, &sname);
+                        })
+                        .await;
+                    }
+                    PARSEABLE
+                        .streams
+                        .delete_if_still_deleting(&stream_name, &tenant_id);
+                    crate::stats::delete_stats(&stream_name, "json", &tenant_id).unwrap_or_else(
+                        |e| warn!("failed to delete stats for stream {stream_name}: {e:?}"),
+                    );
+                }
+                Ok(true) if is_owner => {
+                    spawn_stream_deletion(stream_name, tenant_id);
+                }
+                Ok(true) => {}
+                Err(e) => {
+                    warn!(
+                        "failed to check tombstone for deleting stream {stream_name}, retrying next sync interval: {e}"
+                    );
+                }
+            }
+            Ok(())
+        },
+        handle,
+    );
+}
+
+fn spawn_tombstone_directory_reconciliation(
+    joinset: &mut JoinSet<Result<(), ObjectStorageError>>,
+    handle: &tokio::runtime::Handle,
+    object_store: Arc<dyn ObjectStorage>,
+    tenant_id: Option<String>,
+) {
+    let is_owner = is_deletion_owner_mode(PARSEABLE.options.mode);
+    joinset.spawn_on(
+        async move {
+            let tombstoned = match list_tombstoned_streams(&*object_store, &tenant_id).await {
+                Ok(list) => list,
+                Err(e) => {
+                    warn!(
+                        "failed to list tombstoned streams for tenant {:?}: {e}",
+                        tenant_id
+                    );
+                    return Ok(());
+                }
+            };
+            for stream_name in tombstoned {
+                match PARSEABLE.get_stream(&stream_name, &tenant_id) {
+                    Ok(stream) if !stream.is_deleting() => {
+                        // Re-check live so a stream that finished deleting and was
+                        // recreated after the directory snapshot is never flagged.
+                        match is_tombstoned(&*object_store, &stream_name, &tenant_id).await {
+                            Ok(true) => {
+                                stream.mark_deleting();
+                                let data_path = stream.data_path.clone();
+                                let sname = stream_name.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    remove_local_staging_best_effort(&data_path, &sname);
+                                })
+                                .await;
+                                if is_owner {
+                                    spawn_stream_deletion(stream_name, tenant_id.clone());
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                warn!(
+                                    "failed to re-check tombstone for {stream_name} during reconciliation: {e}"
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) if is_owner => {
+                        spawn_stream_deletion(stream_name, tenant_id.clone());
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        },
+        handle,
+    );
+}
+
 pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
     let object_store = PARSEABLE.storage().get_object_store();
     let tenants = if let Some(tenants) = PARSEABLE.list_tenants() {
@@ -2481,6 +2734,16 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
             let Ok(stream) = PARSEABLE.get_stream(&stream_name, &tenant_id) else {
                 continue;
             };
+            if stream.is_deleting() {
+                spawn_deleting_stream_reconciliation(
+                    joinset,
+                    handle,
+                    object_store.clone(),
+                    tenant_id.clone(),
+                    stream_name.clone(),
+                );
+                continue;
+            }
             if !has_staged_upload_files(&stream.data_path) {
                 continue;
             }
@@ -2509,6 +2772,13 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
                 handle,
             );
         }
+
+        spawn_tombstone_directory_reconciliation(
+            joinset,
+            handle,
+            object_store.clone(),
+            tenant_id.clone(),
+        );
     }
 }
 
@@ -4050,6 +4320,44 @@ mod tombstone_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_deletion_dedup_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{ACTIVE_STREAM_DELETIONS, STREAM_DELETION_STALE_AFTER, try_claim_stream_deletion};
+
+    #[test]
+    fn duplicate_claim_is_deduplicated_and_released_on_drop() {
+        let key = (Some("tenant-dedup".to_string()), "stream-a".to_string());
+        ACTIVE_STREAM_DELETIONS.remove(&key);
+
+        let now = Instant::now();
+        let guard = try_claim_stream_deletion(key.clone(), now).expect("first claim must succeed");
+        assert!(
+            try_claim_stream_deletion(key.clone(), now + Duration::from_secs(10)).is_none(),
+            "active claim must block duplicate deletion jobs"
+        );
+        // Distinct tenant with same stream name gets its own claim
+        let other_key = (Some("tenant-other".to_string()), "stream-a".to_string());
+        let other_guard = try_claim_stream_deletion(other_key.clone(), now)
+            .expect("different tenant must not collide");
+        drop(other_guard);
+
+        // Stale claim can be reclaimed
+        let stale_guard = try_claim_stream_deletion(
+            key.clone(),
+            now + STREAM_DELETION_STALE_AFTER + Duration::from_secs(1),
+        )
+        .expect("stale claim must be reclaimable");
+        // Dropping the superseded guard must not remove the newer claim
+        drop(guard);
+        assert!(ACTIVE_STREAM_DELETIONS.contains_key(&key));
+
+        drop(stale_guard);
+        assert!(!ACTIVE_STREAM_DELETIONS.contains_key(&key));
     }
 }
 
