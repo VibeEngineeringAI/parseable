@@ -985,7 +985,8 @@ mod tests {
 
     #[test]
     fn flatten_budget_enforced_for_v0_and_deep_nested_v1_batches() {
-        // Build a 12-level nested object (> default P_MAX_FLATTEN_LEVEL of 10) with
+        crate::parseable::install_test_parseable_with_flatten_level::<10>();
+        // Build a 12-level nested object (> P_MAX_FLATTEN_LEVEL of 10) with
         // long outer key prefixes and many leaf keys so structural flattening amplifies
         // a small payload past `max_bytes_per_request` even though generic flattening is skipped.
         let make_deep_amplifying = |depth: usize, leaves: usize, key_len: usize| -> Value {
