@@ -75,6 +75,35 @@ super::document_metastore::document_metastore!(
                 .await?)
         }
 
+        async fn begin_stream_deletion(
+            &self,
+            stream_name: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<(), MetastoreError> {
+            Ok(self
+                .storage
+                .begin_stream_deletion(stream_name, tenant_id)
+                .await?)
+        }
+
+        async fn clear_stream_deletion_tombstone(
+            &self,
+            stream_name: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<(), MetastoreError> {
+            Ok(self
+                .storage
+                .clear_stream_deletion_tombstone(stream_name, tenant_id)
+                .await?)
+        }
+
+        async fn list_deleting_streams(
+            &self,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, MetastoreError> {
+            Ok(self.storage.list_deleting_streams(tenant_id).await?)
+        }
+
         async fn delete_stream(
             &self,
             stream_name: &str,

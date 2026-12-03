@@ -27,9 +27,7 @@ use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
 use crate::rbac::Users;
 use crate::rbac::role::Action;
 use crate::stats::{Stats, event_labels_date, storage_size_labels_date};
-use crate::storage::object_storage::{
-    spawn_stream_deletion, stream_json_path, to_bytes, tombstone_path,
-};
+use crate::storage::object_storage::spawn_stream_deletion;
 use crate::storage::retention::Retention;
 use crate::storage::{ObjectStoreFormat, StreamInfo, StreamType};
 use crate::tenants::TenantNotFound;
@@ -68,7 +66,6 @@ pub async fn delete(
     let tenant_id = get_tenant_id_from_request(&req)?;
 
     let _guard = CREATE_STREAM_LOCK.lock().await;
-    let objectstore = PARSEABLE.storage.get_object_store();
 
     let exists = PARSEABLE
         .check_or_load_stream(&stream_name, &tenant_id)
@@ -99,30 +96,13 @@ pub async fn delete(
     // Flip the in-memory guard BEFORE awaiting the durable tombstone write so
     // concurrent requests on this node cannot slip through the window.
     stream.mark_deleting();
-    if let Err(e) = objectstore
-        .put_object(
-            &tombstone_path(&stream_name, &tenant_id),
-            to_bytes(&()),
-            &tenant_id,
-        )
+    if let Err(e) = PARSEABLE
+        .metastore
+        .begin_stream_deletion(&stream_name, &tenant_id)
         .await
     {
         stream.clear_deleting();
         return Err(e.into());
-    }
-
-    crate::metastore::metadata_cache::METADATA_CACHE
-        .invalidate_stream_removed(&stream_name, &tenant_id);
-
-    // Best-effort: hide the stream from listings immediately. Failure is non-fatal
-    // because is_deleting()/is_tombstoned() already block reads, writes, and listings.
-    if let Err(e) = objectstore
-        .delete_object(&stream_json_path(&stream_name, &tenant_id), &tenant_id)
-        .await
-    {
-        warn!(
-            "failed to eagerly delete stream.json for {stream_name}, will be removed with the rest of the prefix: {e}"
-        );
     }
 
     if let Err(err) = fs::remove_dir_all(&stream.data_path)

@@ -54,10 +54,7 @@ use crate::{
     },
     parseable::{PARSEABLE, StreamNotFound},
     stats,
-    storage::{
-        ObjectStoreFormat, StreamType,
-        object_storage::{spawn_stream_deletion, stream_json_path, to_bytes, tombstone_path},
-    },
+    storage::{ObjectStoreFormat, StreamType, object_storage::spawn_stream_deletion},
     utils::get_tenant_id_from_request,
 };
 const STATS_DATE_QUERY_PARAM: &str = "date";
@@ -70,7 +67,6 @@ pub async fn delete(
     let tenant_id = get_tenant_id_from_request(&req)?;
 
     let _guard = CREATE_STREAM_LOCK.lock().await;
-    let objectstore = PARSEABLE.storage.get_object_store();
 
     let exists = PARSEABLE.streams.contains(&stream_name, &tenant_id)
         || PARSEABLE
@@ -102,29 +98,13 @@ pub async fn delete(
 
     // Block local operations before awaiting the durable tombstone write.
     stream.mark_deleting();
-    if let Err(e) = objectstore
-        .put_object(
-            &tombstone_path(&stream_name, &tenant_id),
-            to_bytes(&()),
-            &tenant_id,
-        )
+    if let Err(e) = PARSEABLE
+        .metastore
+        .begin_stream_deletion(&stream_name, &tenant_id)
         .await
     {
         stream.clear_deleting();
         return Err(e.into());
-    }
-
-    crate::metastore::metadata_cache::METADATA_CACHE
-        .invalidate_stream_removed(&stream_name, &tenant_id);
-
-    // Best-effort eager removal of stream.json so listings hide the stream immediately.
-    if let Err(e) = objectstore
-        .delete_object(&stream_json_path(&stream_name, &tenant_id), &tenant_id)
-        .await
-    {
-        warn!(
-            "failed to eagerly delete stream.json for {stream_name}, will be removed with the rest of the prefix: {e}"
-        );
     }
 
     // Best-effort fan-out to live ingestors. If an ingestor misses this push,

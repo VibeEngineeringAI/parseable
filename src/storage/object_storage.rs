@@ -2516,22 +2516,6 @@ fn is_deletion_owner_mode(mode: Mode) -> bool {
     matches!(mode, Mode::All | Mode::Query | Mode::Prism)
 }
 
-async fn clear_tombstone_marker(
-    object_store: &(impl ObjectStorage + ?Sized),
-    stream_name: &str,
-    tenant_id: &Option<String>,
-) -> Result<(), ObjectStorageError> {
-    match object_store
-        .delete_object(&tombstone_path(stream_name, tenant_id), tenant_id)
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err(ObjectStorageError::NoSuchKey(_)) => Ok(()),
-        Err(ObjectStorageError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 fn remove_local_staging_best_effort(data_path: &Path, stream_name: &str) {
     if let Err(err) = std::fs::remove_dir_all(data_path)
         && err.kind() != std::io::ErrorKind::NotFound
@@ -2597,16 +2581,17 @@ pub fn spawn_stream_deletion(stream_name: String, tenant_id: Option<String>) {
         }
 
         // Clear the tombstone LAST so any concurrent recreate saw 409 until cleanup finished.
-        let object_store = PARSEABLE.storage().get_object_store();
-        if let Err(err) = clear_tombstone_marker(&*object_store, &stream_name, &tenant_id).await {
+        if let Err(err) = PARSEABLE
+            .metastore
+            .clear_stream_deletion_tombstone(&stream_name, &tenant_id)
+            .await
+        {
             error!(
                 "Failed to clear tombstone for deleted stream {stream_name} (tenant {:?}), will retry: {err}",
                 tenant_id
             );
             return;
         }
-        crate::metastore::metadata_cache::METADATA_CACHE
-            .invalidate_stream_removed(&stream_name, &tenant_id);
         info!("Completed background deletion for stream {stream_name}");
     });
 }
@@ -2614,14 +2599,16 @@ pub fn spawn_stream_deletion(stream_name: String, tenant_id: Option<String>) {
 fn spawn_deleting_stream_reconciliation(
     joinset: &mut JoinSet<Result<(), ObjectStorageError>>,
     handle: &tokio::runtime::Handle,
-    object_store: Arc<dyn ObjectStorage>,
     tenant_id: Option<String>,
     stream_name: String,
 ) {
     let is_owner = is_deletion_owner_mode(PARSEABLE.options.mode);
     joinset.spawn_on(
         async move {
-            match is_tombstoned(&*object_store, &stream_name, &tenant_id).await {
+            match PARSEABLE
+                .is_stream_tombstoned_or_deleting(&stream_name, &tenant_id)
+                .await
+            {
                 Ok(false) => {
                     // Deletion finished elsewhere and tombstone is cleared; evict our
                     // flagged resident copy so the name can be cleanly reused.
@@ -2664,13 +2651,12 @@ fn spawn_deleting_stream_reconciliation(
 fn spawn_tombstone_directory_reconciliation(
     joinset: &mut JoinSet<Result<(), ObjectStorageError>>,
     handle: &tokio::runtime::Handle,
-    object_store: Arc<dyn ObjectStorage>,
     tenant_id: Option<String>,
 ) {
     let is_owner = is_deletion_owner_mode(PARSEABLE.options.mode);
     joinset.spawn_on(
         async move {
-            let tombstoned = match list_tombstoned_streams(&*object_store, &tenant_id).await {
+            let tombstoned = match PARSEABLE.metastore.list_deleting_streams(&tenant_id).await {
                 Ok(list) => list,
                 Err(e) => {
                     warn!(
@@ -2685,7 +2671,10 @@ fn spawn_tombstone_directory_reconciliation(
                     Ok(stream) if !stream.is_deleting() => {
                         // Re-check live so a stream that finished deleting and was
                         // recreated after the directory snapshot is never flagged.
-                        match is_tombstoned(&*object_store, &stream_name, &tenant_id).await {
+                        match PARSEABLE
+                            .is_stream_tombstoned_or_deleting(&stream_name, &tenant_id)
+                            .await
+                        {
                             Ok(true) => {
                                 stream.mark_deleting();
                                 let data_path = stream.data_path.clone();
@@ -2738,7 +2727,6 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
                 spawn_deleting_stream_reconciliation(
                     joinset,
                     handle,
-                    object_store.clone(),
                     tenant_id.clone(),
                     stream_name.clone(),
                 );
@@ -2773,12 +2761,7 @@ pub fn sync_all_streams(joinset: &mut JoinSet<Result<(), ObjectStorageError>>) {
             );
         }
 
-        spawn_tombstone_directory_reconciliation(
-            joinset,
-            handle,
-            object_store.clone(),
-            tenant_id.clone(),
-        );
+        spawn_tombstone_directory_reconciliation(joinset, handle, tenant_id.clone());
     }
 }
 

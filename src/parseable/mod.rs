@@ -466,18 +466,12 @@ impl Parseable {
         )
     }
 
-    /// Checks for the stream in memory, or loads it from storage when in distributed mode
-    /// Whether `stream_name` has a pending deletion marker in either the
-    /// object-store tombstone directory or the active metastore backend.
+    /// Whether `stream_name` has a pending deletion marker in the active metastore backend.
     pub async fn is_stream_tombstoned_or_deleting(
         &self,
         stream_name: &str,
         tenant_id: &Option<String>,
     ) -> Result<bool, ObjectStorageError> {
-        let storage = self.storage.get_object_store();
-        if crate::storage::object_storage::is_tombstoned(&*storage, stream_name, tenant_id).await? {
-            return Ok(true);
-        }
         self.metastore
             .is_stream_deleting(stream_name, tenant_id)
             .await

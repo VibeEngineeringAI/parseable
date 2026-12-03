@@ -216,9 +216,7 @@ pub async fn run_migration(config: &Parseable) -> anyhow::Result<()> {
         // Discover tombstoned streams first: skip migrating them and resume
         // background deletion on deletion-owner nodes.
         let tombstoned: std::collections::HashSet<String> =
-            match crate::storage::object_storage::list_tombstoned_streams(&*storage, &tenant_id)
-                .await
-            {
+            match PARSEABLE.metastore.list_deleting_streams(&tenant_id).await {
                 Ok(list) => list.into_iter().collect(),
                 Err(err) => {
                     warn!(
