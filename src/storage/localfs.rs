@@ -4878,7 +4878,7 @@ mod upload_multipart_tests {
         // Create two streams: `live` and `deleting`
         storage
             .put_object(
-                &crate::storage::object_storage::stream_json_path("live", &None),
+                RelativePath::new("live/.stream/.stream.json"),
                 Bytes::from_static(b"{}"),
                 &None,
             )
@@ -4886,7 +4886,7 @@ mod upload_multipart_tests {
             .unwrap();
         storage
             .put_object(
-                &crate::storage::object_storage::stream_json_path("deleting", &None),
+                RelativePath::new("deleting/.stream/.stream.json"),
                 Bytes::from_static(b"{}"),
                 &None,
             )
@@ -4910,10 +4910,7 @@ mod upload_multipart_tests {
             .await
             .unwrap();
         storage
-            .delete_object(
-                &crate::storage::object_storage::stream_json_path("deleting", &None),
-                &None,
-            )
+            .delete_object(RelativePath::new("deleting/.stream/.stream.json"), &None)
             .await
             .unwrap();
 
