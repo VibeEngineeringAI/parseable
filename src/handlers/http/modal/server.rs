@@ -235,8 +235,13 @@ impl Server {
 
     pub fn get_prism_home() -> Scope {
         web::scope("/home")
-            .service(web::resource("").route(web::get().to(http::prism_home::home_api)))
-            .service(web::resource("/search").route(web::get().to(http::prism_home::home_search)))
+            .service(
+                web::resource("").route(web::get().to(http::prism_home::home_api).authenticate()),
+            )
+            .service(
+                web::resource("/search")
+                    .route(web::get().to(http::prism_home::home_search).authenticate()),
+            )
     }
 
     pub fn get_prism_logstream() -> Scope {
@@ -300,7 +305,7 @@ impl Server {
 
     pub fn get_demo_data_webscope() -> Scope {
         web::scope("/demodata")
-            .service(web::resource("").route(web::get().to(get_demo_data).authenticate()))
+            .service(web::resource("").route(web::get().to(get_demo_data).authorize(Action::All)))
     }
 
     pub fn get_otel_generator_webscope() -> Scope {
@@ -640,7 +645,10 @@ impl Server {
                                     .to(logstream::delete)
                                     .authorize_for_resource(Action::DeleteStream),
                             )
-                            .app_data(web::JsonConfig::default().limit(max_event_payload_size())),
+                            .app_data(web::JsonConfig::default().limit(max_event_payload_size()))
+                            .app_data(ingest::JsonBytesConfig {
+                                limit: max_event_payload_size(),
+                            }),
                     )
                     .service(
                         // GET "/logstream/{logstream}/info" ==> Get info for given log stream
@@ -729,7 +737,9 @@ impl Server {
                             .to(ingest::handle_otel_logs_ingestion)
                             .authorize_for_resource(Action::Ingest),
                     )
-                    .app_data(web::PayloadConfig::default().limit(max_event_payload_size())),
+                    .app_data(ingest::BoundedBytesConfig {
+                        limit: max_event_payload_size(),
+                    }),
             )
             .service(
                 web::resource("/metrics")
@@ -738,7 +748,9 @@ impl Server {
                             .to(ingest::handle_otel_metrics_ingestion)
                             .authorize_for_resource(Action::Ingest),
                     )
-                    .app_data(web::PayloadConfig::default().limit(max_event_payload_size())),
+                    .app_data(ingest::BoundedBytesConfig {
+                        limit: max_event_payload_size(),
+                    }),
             )
             .service(
                 web::resource("/traces")
@@ -747,7 +759,9 @@ impl Server {
                             .to(ingest::handle_otel_traces_ingestion)
                             .authorize_for_resource(Action::Ingest),
                     )
-                    .app_data(web::PayloadConfig::default().limit(max_event_payload_size())),
+                    .app_data(ingest::BoundedBytesConfig {
+                        limit: max_event_payload_size(),
+                    }),
             )
     }
 

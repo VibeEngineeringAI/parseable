@@ -599,7 +599,10 @@ fn self_user_permission_authorizes(
 ) -> bool {
     matches!(
         required_action,
-        Action::GetUserRoles | Action::GetUserPreferences | Action::PutUserPreferences
+        Action::GetUserRoles
+            | Action::PatchUser
+            | Action::GetUserPreferences
+            | Action::PutUserPreferences
     ) && context_user == Some(username)
 }
 
@@ -1031,5 +1034,71 @@ mod resource_scope_tests {
             Some("key-1"),
             Response::UnAuthorized,
         );
+    }
+
+    #[test]
+    fn stream_and_llm_scoped_roles_allow_self_user_patch_and_roles_but_deny_other_users() {
+        for privilege in [
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Stream("logs".to_owned())),
+            },
+            DefaultPrivilege::Writer {
+                resource: Some(ParseableResourceType::Stream("logs".to_owned())),
+            },
+            DefaultPrivilege::Reader {
+                resource: Some(ParseableResourceType::Llm("openai".to_owned())),
+            },
+            DefaultPrivilege::Writer {
+                resource: Some(ParseableResourceType::Llm("openai".to_owned())),
+            },
+        ] {
+            let perms = RoleBuilder::from(&privilege).build();
+            let authorizes = |action: Action, target_user: Option<&str>| {
+                perms.iter().any(|perm| {
+                    permission_authorizes(perm, action, None, target_user, "alice", DEFAULT_TENANT)
+                })
+            };
+
+            // Self-user access is permitted.
+            assert!(
+                authorizes(Action::GetUserRoles, Some("alice")),
+                "{privilege:?}"
+            );
+            assert!(
+                authorizes(Action::PatchUser, Some("alice")),
+                "{privilege:?}"
+            );
+
+            // Cross-user access is strictly denied.
+            assert!(
+                !authorizes(Action::GetUserRoles, Some("bob")),
+                "{privilege:?}"
+            );
+            assert!(!authorizes(Action::PatchUser, Some("bob")), "{privilege:?}");
+            assert!(!authorizes(Action::PatchUser, None), "{privilege:?}");
+        }
+
+        // Admin retains cross-user PatchUser and GetUserRoles.
+        let admin_perms = RoleBuilder::from(&DefaultPrivilege::Admin).build();
+        assert!(admin_perms.iter().any(|perm| {
+            permission_authorizes(
+                perm,
+                Action::PatchUser,
+                None,
+                Some("bob"),
+                "admin",
+                DEFAULT_TENANT,
+            )
+        }));
+        assert!(admin_perms.iter().any(|perm| {
+            permission_authorizes(
+                perm,
+                Action::GetUserRoles,
+                None,
+                Some("bob"),
+                "admin",
+                DEFAULT_TENANT,
+            )
+        }));
     }
 }
