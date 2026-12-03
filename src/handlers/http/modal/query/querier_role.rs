@@ -32,6 +32,7 @@ use crate::{
     },
     parseable::DEFAULT_TENANT,
     rbac::{
+        is_system_role,
         map::{mut_roles, mut_sessions, read_user_groups, roles, users},
         role::model::{Role, RoleType},
         roles_to_permission,
@@ -48,6 +49,10 @@ pub async fn put(
     Json(role): Json<Role>,
 ) -> Result<impl Responder, RoleError> {
     let guard = UPDATE_LOCK.lock().await;
+    let name = name.into_inner();
+    if is_system_role(&name) {
+        return Err(RoleError::SystemRolePrivilegesLocked(name));
+    }
     // internal role manipulation not allowed
     if role.role_type().eq(&RoleType::Internal) {
         return Err(RoleError::ProtectedRole);
@@ -55,7 +60,6 @@ pub async fn put(
     if role.deny_super_admin() {
         return Err(RoleError::SuperAdminPrivilege);
     }
-    let name = name.into_inner();
     let tenant_id = get_tenant_id_from_request(&req)?;
     let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
     // extract caller userid early, before any session mutations
@@ -132,6 +136,9 @@ pub async fn delete(
 ) -> Result<impl Responder, RoleError> {
     let guard = UPDATE_LOCK.lock().await;
     let name = name.into_inner();
+    if is_system_role(&name) {
+        return Err(RoleError::SystemRoleDeletion(name));
+    }
     let tenant_id = get_tenant_id_from_request(&req)?;
     let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
     // extract caller userid early, before any session mutations

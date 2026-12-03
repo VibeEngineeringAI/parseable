@@ -29,7 +29,7 @@ use tracing::warn;
 use crate::option::Mode;
 use crate::{
     catalog::{remove_manifest_from_snapshot, validate_retention_date},
-    handlers::http::logstream::error::StreamError,
+    handlers::http::logstream::{CREATE_STREAM_LOCK, error::StreamError},
     parseable::{PARSEABLE, StreamNotFound},
     stats,
     utils::get_tenant_id_from_request,
@@ -84,27 +84,48 @@ pub async fn delete(
 ) -> Result<impl Responder, StreamError> {
     let stream_name = stream_name.into_inner();
     let tenant_id = get_tenant_id_from_request(&req)?;
-    // Delete from staging
-    let stream_dir = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+    let _guard = CREATE_STREAM_LOCK.lock().await;
+
+    let stream_dir = match PARSEABLE.get_stream(&stream_name, &tenant_id) {
+        Ok(stream) => stream,
+        Err(_) => {
+            if PARSEABLE
+                .is_stream_tombstoned_or_deleting(&stream_name, &tenant_id)
+                .await?
+            {
+                return Ok((
+                    format!("log stream {stream_name} deletion already in progress"),
+                    StatusCode::ACCEPTED,
+                ));
+            }
+            return Err(StreamNotFound(stream_name).into());
+        }
+    };
+
+    // Flag as deleting rather than evicting immediately: keeps local ingestion
+    // blocked while the querier finishes physical deletion and clears the tombstone.
+    stream_dir.mark_deleting();
 
     // delete staging only for ingest server or standalone server
     // else skip
     if (PARSEABLE.options.mode == Mode::Ingest || PARSEABLE.options.mode == Mode::All)
         && let Err(err) = fs::remove_dir_all(&stream_dir.data_path)
+        && err.kind() != std::io::ErrorKind::NotFound
     {
         warn!(
             "failed to delete local data for stream {} with error {err}. Clean {} manually",
             stream_name,
             stream_dir.data_path.to_string_lossy()
-        )
+        );
     }
 
-    // Delete from memory
-    PARSEABLE.streams.delete(&stream_name, &tenant_id);
     stats::delete_stats(&stream_name, "json", &tenant_id)
         .unwrap_or_else(|e| warn!("failed to delete stats for stream {}: {:?}", stream_name, e));
 
-    Ok((format!("log stream {stream_name} deleted"), StatusCode::OK))
+    Ok((
+        format!("log stream {stream_name} deletion started"),
+        StatusCode::ACCEPTED,
+    ))
 }
 
 pub async fn put_stream(
@@ -114,6 +135,7 @@ pub async fn put_stream(
 ) -> Result<impl Responder, StreamError> {
     let stream_name = stream_name.into_inner();
     let tenant_id = get_tenant_id_from_request(&req)?;
+    let _guard = CREATE_STREAM_LOCK.lock().await;
     PARSEABLE
         .create_update_stream(req.headers(), &body, &stream_name, &tenant_id)
         .await?;

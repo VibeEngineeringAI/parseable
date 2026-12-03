@@ -10,11 +10,10 @@ permissions:
   contents: read
 
 env:
-  # Quest is built from a fixed source commit instead of pulling the floating
-  # quay.io/parseablehq/quest:main image. Later Quest commits expect 202 from
-  # stream deletion, which this server does not return yet.
-  # Remove the pin when issue #151 is done.
-  QUEST_SOURCE_REF: f4a026eecde1badde8776ff366a743f9bbca2e67
+  # Quest is built from a pinned source commit so scripts/ci/quest-api-key-hash.patch
+  # applies deterministically (this server stores API keys as hashes and returns them
+  # masked on GET). Updated to 163bce00fe (Quest #133) for async 202 stream deletion.
+  QUEST_SOURCE_REF: 163bce00fe42343b17661324d24a9536571d4892
   QUEST_IMAGE: quest-ci:pinned
   # Only main (push, schedule, dispatch) writes the shared BuildKit caches.
   # Exporting mode=max cache costs minutes per run; PRs restore main's cache.

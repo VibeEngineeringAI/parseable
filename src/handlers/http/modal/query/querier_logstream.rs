@@ -27,10 +27,9 @@ use actix_web::{
 };
 use bytes::Bytes;
 use chrono::Utc;
-use tokio::sync::Mutex;
 use tracing::{error, warn};
 
-pub static CREATE_STREAM_LOCK: Mutex<()> = Mutex::const_new(());
+pub use crate::handlers::http::logstream::CREATE_STREAM_LOCK;
 
 use crate::handlers::http::middleware::{CLUSTER_SECRET, CLUSTER_SECRET_HEADER};
 use crate::hottier::GLOBAL_HOTTIER;
@@ -55,7 +54,7 @@ use crate::{
     },
     parseable::{PARSEABLE, StreamNotFound},
     stats,
-    storage::{ObjectStoreFormat, StreamType},
+    storage::{ObjectStoreFormat, StreamType, object_storage::spawn_stream_deletion},
     utils::get_tenant_id_from_request,
 };
 const STATS_DATE_QUERY_PARAM: &str = "date";
@@ -66,75 +65,95 @@ pub async fn delete(
 ) -> Result<impl Responder, StreamError> {
     let stream_name = stream_name.into_inner();
     let tenant_id = get_tenant_id_from_request(&req)?;
-    // if the stream not found in memory map,
-    //check if it exists in the storage
-    //create stream and schema from storage
-    // A crashed PostgreSQL deletion is deliberately absent from stream loading,
-    // but an explicit DELETE must still be able to finish it after restart.
-    let pending_delete = PARSEABLE.options.postgres.enabled()
-        && PARSEABLE
-            .metastore
-            .is_stream_deleting(&stream_name, &tenant_id)
-            .await?;
-    if !pending_delete
-        && !PARSEABLE.streams.contains(&stream_name, &tenant_id)
-        && !PARSEABLE
+
+    let _guard = CREATE_STREAM_LOCK.lock().await;
+
+    let exists = PARSEABLE.streams.contains(&stream_name, &tenant_id)
+        || PARSEABLE
             .create_stream_and_schema_from_storage(&stream_name, &tenant_id)
             .await
-            .unwrap_or(false)
-    {
+            .unwrap_or(false);
+    if !exists {
+        if PARSEABLE
+            .is_stream_tombstoned_or_deleting(&stream_name, &tenant_id)
+            .await?
+        {
+            spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
+            return Ok((
+                format!("log stream {stream_name} deletion already in progress"),
+                StatusCode::ACCEPTED,
+            ));
+        }
         return Err(StreamNotFound(stream_name.clone()).into());
     }
 
-    // Delete from storage
-    PARSEABLE
+    let stream = PARSEABLE.get_stream(&stream_name, &tenant_id)?;
+    if stream.is_deleting() {
+        spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
+        return Ok((
+            format!("log stream {stream_name} deletion already in progress"),
+            StatusCode::ACCEPTED,
+        ));
+    }
+
+    // Block local operations before awaiting the durable tombstone write.
+    stream.mark_deleting();
+    if let Err(e) = PARSEABLE
         .metastore
-        .delete_stream(&stream_name, &tenant_id)
+        .begin_stream_deletion(&stream_name, &tenant_id)
         .await
-        .map_err(crate::metastore::MetastoreError::into_storage_error)?;
-    let stream_dir = PARSEABLE.get_or_create_stream(&stream_name, &tenant_id);
-    if let Err(err) = fs::remove_dir_all(&stream_dir.data_path) {
+    {
+        stream.clear_deleting();
+        return Err(e.into());
+    }
+
+    // Best-effort fan-out to live ingestors. If an ingestor misses this push,
+    // its next sync_all_streams tombstone scan will self-heal and flag it.
+    match cluster::get_node_info::<NodeMetadata>(NodeType::Ingestor, &tenant_id).await {
+        Ok(ingestor_metadata) => {
+            for ingestor in ingestor_metadata {
+                let url = format!(
+                    "{}{}/logstream/{}/sync",
+                    ingestor.domain_name,
+                    base_path_without_preceding_slash(),
+                    stream_name
+                );
+                if let Err(e) = cluster::send_stream_delete_request(&url, ingestor).await {
+                    warn!("failed to notify ingestor of deletion of {stream_name}: {e}");
+                }
+            }
+        }
+        Err(err) => {
+            warn!("failed to fetch ingestor info while deleting {stream_name}: {err}");
+        }
+    }
+
+    if let Err(err) = fs::remove_dir_all(&stream.data_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
         warn!(
             "failed to delete local data for stream {} with error {err}. Clean {} manually",
             stream_name,
-            stream_dir.data_path.to_string_lossy()
-        )
+            stream.data_path.to_string_lossy()
+        );
     }
 
     if let Some(hot_tier_manager) = GLOBAL_HOTTIER.get()
         && hot_tier_manager.check_stream_hot_tier_exists(&stream_name, &tenant_id)
-    {
-        hot_tier_manager
+        && let Err(e) = hot_tier_manager
             .delete_hot_tier(&stream_name, &tenant_id)
-            .await?;
-    }
-
-    let ingestor_metadata: Vec<NodeMetadata> =
-        cluster::get_node_info(NodeType::Ingestor, &tenant_id)
             .await
-            .map_err(|err| {
-                error!("Fatal: failed to get ingestor info: {:?}", err);
-                err
-            })?;
-
-    for ingestor in ingestor_metadata {
-        let url = format!(
-            "{}{}/logstream/{}/sync",
-            ingestor.domain_name,
-            base_path_without_preceding_slash(),
-            stream_name
-        );
-
-        // delete the stream
-        cluster::send_stream_delete_request(&url, ingestor.clone()).await?;
+    {
+        warn!("failed to delete hot tier for stream {stream_name}: {e}");
     }
 
-    // Delete from memory
-    PARSEABLE.streams.delete(&stream_name, &tenant_id);
-    stats::delete_stats(&stream_name, "json", &tenant_id)
-        .unwrap_or_else(|e| warn!("failed to delete stats for stream {}: {:?}", stream_name, e));
+    // Schedule bulk object-storage / metastore deletion last.
+    spawn_stream_deletion(stream_name.clone(), tenant_id.clone());
 
-    Ok((format!("log stream {stream_name} deleted"), StatusCode::OK))
+    Ok((
+        format!("log stream {stream_name} deletion started"),
+        StatusCode::ACCEPTED,
+    ))
 }
 
 pub async fn put_stream(
@@ -256,6 +275,12 @@ pub async fn get_stats_internal(
             .create_stream_and_schema_from_storage(stream_name, tenant_id)
             .await
             .unwrap_or(false)
+    {
+        return Err(StreamNotFound(stream_name.to_owned()).into());
+    }
+    if PARSEABLE
+        .get_stream(stream_name, tenant_id)
+        .is_ok_and(|stream| stream.is_deleting())
     {
         return Err(StreamNotFound(stream_name.to_owned()).into());
     }

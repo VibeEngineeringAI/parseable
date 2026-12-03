@@ -357,6 +357,61 @@ impl PostgresDocuments {
             .map_err(err)?
             .is_some())
     }
+    pub async fn begin_stream_deletion(
+        &self,
+        stream: &str,
+        t: &Option<String>,
+    ) -> Result<(), ObjectStorageError> {
+        let marker =
+            crate::storage::object_storage::stream_data_path(stream, &[".stream", ".deleting"], t);
+        self.put_object(&marker, Bytes::new(), t).await?;
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream_removed(stream, t);
+        Ok(())
+    }
+    pub async fn clear_stream_deletion_tombstone(
+        &self,
+        stream: &str,
+        t: &Option<String>,
+    ) -> Result<(), ObjectStorageError> {
+        let marker =
+            crate::storage::object_storage::stream_data_path(stream, &[".stream", ".deleting"], t);
+        match self.delete_object(&marker, t).await {
+            Ok(()) | Err(ObjectStorageError::NoSuchKey(_)) => {}
+            Err(e) => return Err(e),
+        }
+        crate::metastore::metadata_cache::METADATA_CACHE.invalidate_stream_removed(stream, t);
+        Ok(())
+    }
+    pub async fn list_deleting_streams(
+        &self,
+        t: &Option<String>,
+    ) -> Result<Vec<String>, ObjectStorageError> {
+        let prefix = if tenant(t).is_empty() {
+            String::new()
+        } else {
+            format!("{}/", tenant(t))
+        };
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "SELECT key FROM parseable_documents WHERE tenant=$1 AND key LIKE '%/.stream/.deleting'",
+                &[&tenant(t)],
+            )
+            .await?;
+        let mut streams: Vec<String> = rows
+            .into_iter()
+            .filter_map(|r| {
+                let key: String = r.get(0);
+                let rest = key.strip_prefix(&prefix)?;
+                let stream = rest.strip_suffix("/.stream/.deleting")?;
+                (!stream.is_empty() && !stream.contains('/')).then(|| stream.to_owned())
+            })
+            .collect();
+        streams.sort();
+        streams.dedup();
+        Ok(streams)
+    }
     async fn remove_rows(
         &self,
         path: &RelativePath,

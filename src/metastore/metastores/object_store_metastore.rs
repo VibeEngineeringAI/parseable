@@ -52,6 +52,72 @@ super::document_metastore::document_metastore!(
             .await?)
         }
 
+        async fn begin_stream_deletion(
+            &self,
+            stream_name: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<(), MetastoreError> {
+            self.storage
+                .put_object(
+                    &crate::storage::object_storage::tombstone_path(stream_name, tenant_id),
+                    crate::storage::object_storage::to_bytes(&()),
+                    tenant_id,
+                )
+                .await?;
+            crate::metastore::metadata_cache::METADATA_CACHE
+                .invalidate_stream_removed(stream_name, tenant_id);
+            // Best-effort: hide the stream from listings immediately. Failure is non-fatal
+            // because is_deleting()/is_tombstoned() already block reads, writes, and listings.
+            if let Err(e) = self
+                .storage
+                .delete_object(
+                    &crate::storage::object_storage::stream_json_path(stream_name, tenant_id),
+                    tenant_id,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "failed to eagerly delete stream.json for {stream_name}, will be removed with the rest of the prefix: {e}"
+                );
+            }
+            Ok(())
+        }
+
+        async fn clear_stream_deletion_tombstone(
+            &self,
+            stream_name: &str,
+            tenant_id: &Option<String>,
+        ) -> Result<(), MetastoreError> {
+            match self
+                .storage
+                .delete_object(
+                    &crate::storage::object_storage::tombstone_path(stream_name, tenant_id),
+                    tenant_id,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(crate::storage::ObjectStorageError::NoSuchKey(_)) => {}
+                Err(crate::storage::ObjectStorageError::IoError(e))
+                    if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            crate::metastore::metadata_cache::METADATA_CACHE
+                .invalidate_stream_removed(stream_name, tenant_id);
+            Ok(())
+        }
+
+        async fn list_deleting_streams(
+            &self,
+            tenant_id: &Option<String>,
+        ) -> Result<Vec<String>, MetastoreError> {
+            Ok(crate::storage::object_storage::list_tombstoned_streams(
+                self.storage.as_ref(),
+                tenant_id,
+            )
+            .await?)
+        }
+
         async fn delete_stream(
             &self,
             stream_name: &str,
@@ -187,12 +253,28 @@ mod boundary_compatibility_tests {
         assert!(!metastore.stream_exists("logs", &None).await.unwrap());
         // Historical prefix deletion leaves the separate marker untouched.
         assert!(metastore.is_stream_deleting("logs", &None).await.unwrap());
+        // Repeated/missing stream deletion is idempotent on LocalFS so resumed
+        // background deletions succeed after partial progress.
+        storage.delete_stream("missing", &None).await.unwrap();
+        metastore.delete_stream("missing", &None).await.unwrap();
+        // Non-NotFound storage errors still propagate identically through the trait.
+        storage
+            .put_object(
+                RelativePath::new("not_a_dir"),
+                Bytes::from_static(b"x"),
+                &None,
+            )
+            .await
+            .unwrap();
         let raw_error = storage
-            .delete_stream("missing", &None)
+            .delete_stream("not_a_dir", &None)
             .await
             .unwrap_err()
             .to_string();
-        let trait_error = metastore.delete_stream("missing", &None).await.unwrap_err();
+        let trait_error = metastore
+            .delete_stream("not_a_dir", &None)
+            .await
+            .unwrap_err();
         assert!(
             matches!(trait_error, MetastoreError::ObjectStorageError(error) if error.to_string() == raw_error)
         );

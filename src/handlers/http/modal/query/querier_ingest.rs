@@ -16,14 +16,20 @@
  *
  */
 
-use actix_web::HttpResponse;
+use actix_web::{HttpRequest, HttpResponse};
 
-use crate::handlers::http::ingest::PostError;
+use crate::handlers::http::ingest::{PostError, firehose_request_id_header};
 
 // Handler for POST /api/v1/logstream/{logstream}
 // only ingests events into the specified logstream
 // fails if the logstream does not exist
 #[allow(unused)]
-pub async fn post_event() -> Result<HttpResponse, PostError> {
+pub async fn post_event(req: HttpRequest) -> Result<HttpResponse, PostError> {
+    if let Some(request_id) = firehose_request_id_header(&req) {
+        return Err(PostError::Firehose {
+            request_id,
+            source: Box::new(PostError::IngestionNotAllowed),
+        });
+    }
     Err(PostError::IngestionNotAllowed)
 }
