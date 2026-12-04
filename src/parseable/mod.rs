@@ -111,15 +111,7 @@ pub static TENANT_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Unable to create tenant id validation regex")
 });
 
-pub fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
-    if !TENANT_ID_REGEX.is_match(tenant_id) {
-        return Err("tenant ID should follow regex- ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,35}$".into());
-    }
-    if tenant_id.eq(DEFAULT_TENANT) {
-        return Err(format!("tenant ID can't be {DEFAULT_TENANT}"));
-    }
-    Ok(())
-}
+pub use parseable_common::validate_tenant_id;
 
 /// For OTel log sources the telemetry_type is fully determined by the log_source.
 /// When the user explicitly sets x-p-telemetry-type and it disagrees with the

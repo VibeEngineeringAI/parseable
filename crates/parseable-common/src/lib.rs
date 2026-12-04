@@ -41,6 +41,28 @@ pub const LOCK_EXPECT: &str = "Thread shouldn't panic while holding a lock";
 /// Default tenant identifier when multi-tenancy headers are not supplied.
 pub const DEFAULT_TENANT: &str = "DEFAULT_TENANT";
 
+/// HTTP/Kafka header name carrying the Parseable tenant identifier.
+pub const TENANT_ID_HEADER: &str = "x-p-tenant";
+
+/// Validates a tenant identifier against `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,35}$`
+/// and rejects the reserved [`DEFAULT_TENANT`] sentinel.
+pub fn validate_tenant_id(tenant_id: &str) -> Result<(), String> {
+    let bytes = tenant_id.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 36
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid {
+        return Err("tenant ID should follow regex- ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,35}$".into());
+    }
+    if tenant_id == DEFAULT_TENANT {
+        return Err(format!("tenant ID can't be {DEFAULT_TENANT}"));
+    }
+    Ok(())
+}
+
 /// Default Parseable timestamp column name.
 pub const DEFAULT_TIMESTAMP_KEY: &str = "p_timestamp";
 
@@ -123,5 +145,105 @@ impl fmt::Display for LogSource {
             LogSource::Pmeta => "pmeta",
             LogSource::Custom(custom) => custom,
         })
+    }
+}
+
+/// Telemetry signal type associated with a stream.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TelemetryType {
+    #[default]
+    Logs,
+    Metrics,
+    Traces,
+    Events,
+}
+
+impl From<&str> for TelemetryType {
+    fn from(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "logs" => TelemetryType::Logs,
+            "metrics" => TelemetryType::Metrics,
+            "traces" => TelemetryType::Traces,
+            "events" => TelemetryType::Events,
+            _ => TelemetryType::Logs,
+        }
+    }
+}
+
+impl fmt::Display for TelemetryType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TelemetryType::Logs => "logs",
+            TelemetryType::Metrics => "metrics",
+            TelemetryType::Traces => "traces",
+            TelemetryType::Events => "events",
+        })
+    }
+}
+
+/// Whether a stream is created by a user or maintained internally by Parseable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StreamType {
+    #[default]
+    UserDefined,
+    Internal,
+}
+
+impl std::str::FromStr for StreamType {
+    type Err = String;
+
+    fn from_str(stream_type: &str) -> Result<Self, Self::Err> {
+        match stream_type {
+            "UserDefined" => Ok(Self::UserDefined),
+            "Internal" => Ok(Self::Internal),
+            t => Err(format!("Unexpected stream type: {t}")),
+        }
+    }
+}
+
+#[allow(
+    clippy::fallible_impl_from,
+    reason = "legacy public API kept for downstream compatibility; prefer FromStr"
+)]
+impl From<&str> for StreamType {
+    fn from(stream_type: &str) -> Self {
+        stream_type.parse().unwrap_or_else(|e| panic!("{e}"))
+    }
+}
+
+impl fmt::Display for StreamType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamType::UserDefined => write!(f, "UserDefined"),
+            StreamType::Internal => write!(f, "Internal"),
+        }
+    }
+}
+
+/// Disk capacity snapshot for a filesystem mount point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUtil {
+    pub total_space: u64,
+    pub available_space: u64,
+    pub used_space: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_tenant_id_accepts_valid_and_rejects_invalid() {
+        assert!(validate_tenant_id("a").is_ok());
+        assert!(validate_tenant_id("tenant_01-prod").is_ok());
+        assert!(validate_tenant_id(&"a".repeat(36)).is_ok());
+
+        assert!(validate_tenant_id("").is_err());
+        assert!(validate_tenant_id("-bad").is_err());
+        assert!(validate_tenant_id("_bad").is_err());
+        assert!(validate_tenant_id("bad.tenant").is_err());
+        assert!(validate_tenant_id(&"a".repeat(37)).is_err());
+        assert!(validate_tenant_id(DEFAULT_TENANT).is_err());
     }
 }

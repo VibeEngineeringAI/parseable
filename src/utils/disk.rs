@@ -20,12 +20,7 @@ use std::path::Path;
 
 use sysinfo::Disks;
 
-#[derive(Clone, Copy)]
-pub struct DiskUtil {
-    pub total_space: u64,
-    pub available_space: u64,
-    pub used_space: u64,
-}
+pub use parseable_common::DiskUtil;
 
 pub fn disk_usage_for_path(path: &Path) -> Option<DiskUtil> {
     let path = path.canonicalize().ok()?;

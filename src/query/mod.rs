@@ -67,7 +67,7 @@ use tracing::Instrument;
 
 use self::error::ExecuteError;
 pub use self::read_only::ReadOnlySql;
-pub use self::stream_schema_provider::PartialTimeFilter;
+pub use self::stream_schema_provider::{PartialTimeFilter, PartialTimeFilterExt};
 use self::stream_schema_provider::{
     GlobalSchemaProvider, HotTierStreamKey, MANIFEST_FETCH_CONCURRENCY,
     guarded_hot_tier_table_source as default_guarded_hot_tier_table_source,

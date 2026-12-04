@@ -4608,15 +4608,15 @@ impl datafusion::execution::RecordBatchStream for ReversedStagingMemoryStream {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum PartialTimeFilter {
-    Low(Bound<NaiveDateTime>),
-    High(Bound<NaiveDateTime>),
-    Eq(NaiveDateTime),
+pub use parseable_common::time::PartialTimeFilter;
+
+pub trait PartialTimeFilterExt: Sized {
+    fn try_from_expr(expr: &Expr, time_partition: &Option<String>) -> Option<Self>;
+    fn binary_expr(&self, left: Expr) -> Expr;
 }
 
-impl PartialTimeFilter {
-    pub fn try_from_expr(expr: &Expr, time_partition: &Option<String>) -> Option<Self> {
+impl PartialTimeFilterExt for PartialTimeFilter {
+    fn try_from_expr(expr: &Expr, time_partition: &Option<String>) -> Option<Self> {
         let Expr::BinaryExpr(binexpr) = expr else {
             return None;
         };
@@ -4646,7 +4646,7 @@ impl PartialTimeFilter {
         Some(value)
     }
 
-    pub fn binary_expr(&self, left: Expr) -> Expr {
+    fn binary_expr(&self, left: Expr) -> Expr {
         let (op, right) = match self {
             PartialTimeFilter::Low(Bound::Excluded(time)) => {
                 (Operator::Gt, time.and_utc().timestamp_millis())
