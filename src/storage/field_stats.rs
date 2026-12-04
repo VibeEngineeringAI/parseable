@@ -694,6 +694,30 @@ impl FieldStatsAccumulator {
         (self.update_fields(batch, true) && !self.exceeds_inline_budget(max_bytes)).then_some(self)
     }
 
+    /// Adds the counts of `other`, an accumulator for the same schema that
+    /// counted other rows of the same conversion with `update_inline`. Both
+    /// are exact, so the counts do not depend on the order rows are counted
+    /// in and the result is what one accumulator counting the rows of both
+    /// would hold. Returns `None` where that accumulator's `update_inline`
+    /// would have: when a field has more distinct values than it tracks
+    /// exactly, or when the counts retain more than `max_bytes`.
+    pub(crate) fn merge_inline(mut self, other: Self, max_bytes: usize) -> Option<Self> {
+        if self.is_approximate()
+            || other.is_approximate()
+            || self.field_counts.len() != other.field_counts.len()
+        {
+            return None;
+        }
+        for ((name, total), (other_name, state)) in
+            self.field_counts.iter_mut().zip(other.field_counts)
+        {
+            if *name != other_name || !total.merge_exact(state) {
+                return None;
+            }
+        }
+        (!self.exceeds_inline_budget(max_bytes)).then_some(self)
+    }
+
     fn update_fields(&mut self, batch: &RecordBatch, exact_only: bool) -> bool {
         if batch.num_rows() == 0 {
             return true;
@@ -1508,6 +1532,68 @@ impl FieldCountState {
         }
         if let Some(hll) = state.hll {
             self.sketch().merge(&hll);
+        }
+    }
+
+    /// Adds the exact counts of `other` to these exact ones. Returns false
+    /// when the result has more distinct values than are tracked exactly,
+    /// which is when counting the same rows in one state would have become
+    /// approximate.
+    fn merge_exact(&mut self, mut other: FieldCountState) -> bool {
+        debug_assert!(self.hll.is_none() && other.hll.is_none());
+        if other.total_count == 0 {
+            return true;
+        }
+        if self.total_count == 0 {
+            self.total_count = other.total_count;
+            self.counts = other.counts;
+            self.native = other.native;
+            self.min_count_hint = other.min_count_hint;
+            self.retained_bytes = other.retained_bytes;
+            return true;
+        }
+        self.total_count += other.total_count;
+        match (self.native.as_mut(), other.native.take()) {
+            (Some(native), Some(theirs)) if native.kind == theirs.kind => {
+                for (key, candidate) in theirs.values {
+                    let full = native.values.len() >= self.max_tracked_values;
+                    match native.values.entry(key) {
+                        Entry::Occupied(mut entry) => entry.get_mut().count += candidate.count,
+                        Entry::Vacant(_) if full => return false,
+                        Entry::Vacant(entry) => {
+                            self.min_count_hint = self.min_count_hint.min(candidate.count);
+                            entry.insert(NativeCount {
+                                count: candidate.count,
+                                label: None,
+                            });
+                        }
+                    }
+                }
+                self.retained_bytes = native.table_bytes();
+                true
+            }
+            (_, theirs) => {
+                // Values of different kinds are equal when they display the
+                // same, as `accumulate_array_chunks` merges them.
+                other.native = theirs;
+                other.materialize_native();
+                self.materialize_native();
+                for (label, count) in other.counts {
+                    if let Some(existing) = self.counts.get_mut(&label) {
+                        *existing += count;
+                        continue;
+                    }
+                    if self.counts.len() >= self.max_tracked_values {
+                        return false;
+                    }
+                    self.min_count_hint = self.min_count_hint.min(count);
+                    self.retained_bytes = self
+                        .retained_bytes
+                        .saturating_add(label.len() + TRACKED_VALUE_OVERHEAD_BYTES);
+                    self.counts.insert(label, count);
+                }
+                true
+            }
         }
     }
 

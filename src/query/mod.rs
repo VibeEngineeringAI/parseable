@@ -16,6 +16,7 @@
  *
  */
 
+mod dict_agg;
 mod filter_optimizer;
 mod latest_n;
 mod listing_table_builder;
@@ -812,7 +813,8 @@ impl Query {
             .with_config(config)
             .with_runtime_env(runtime)
             .with_optimizer_rule(Arc::new(filter_optimizer::CompiledILikeRule))
-            .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule));
+            .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule))
+            .with_physical_optimizer_rule(Arc::new(dict_agg::ParquetDictAggRule));
 
         // Append any additional physical optimizer rules (e.g., enterprise partial agg pushdown)
         if let Ok(rules) = ADDITIONAL_PHYSICAL_OPTIMIZER_RULES.read() {

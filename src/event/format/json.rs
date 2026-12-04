@@ -807,23 +807,15 @@ fn decimal_len(value: u64) -> usize {
     value.checked_ilog10().map_or(1, |log| log as usize + 1)
 }
 
-/// Length of a finite float as serde_json writes it
+/// Length of a float as `serde_json` writes it (`zmij` is `serde_json`'s own
+/// float formatter, avoiding `Serializer` / `io::Write` dispatch per float).
+#[inline]
 fn float_json_len(value: f64) -> usize {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    if !value.is_finite() {
+        return "null".len();
     }
-    let mut counter = Counter(0);
-    // Writing a float to a counter cannot fail
-    let _ = serde_json::to_writer(&mut counter, &value);
-    counter.0
+    let mut buffer = zmij::Buffer::new();
+    buffer.format_finite(value).len()
 }
 
 impl FlatRowSink for FlatBatchSink<'_> {
@@ -4615,6 +4607,59 @@ mod direct_batch_tests {
                     prop_assert_eq!(check_rows(&rows, schema), decodes);
                 }
             }
+        }
+
+        #[test]
+        fn float_json_len_matches_serde_json_for_any_f64_bits(bits in any::<u64>()) {
+            let value = f64::from_bits(bits);
+            let expected = serde_json::to_vec(&value).unwrap().len();
+            prop_assert_eq!(float_json_len(value), expected);
+        }
+    }
+
+    #[test]
+    fn float_json_len_matches_serde_json_edge_cases() {
+        let mut cases = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.1,
+            -0.1,
+            0.5,
+            0.1234567890123456,
+            123456.789,
+            1e-5,
+            1e-4,
+            1e15,
+            1e16,
+            1e20,
+            1e-20,
+            f64::MIN,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::EPSILON,
+            f64::from_bits(1),
+            f64::from_bits(1 | (1u64 << 63)),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for exp in -308..=308 {
+            let p = 10f64.powi(exp);
+            cases.push(p);
+            cases.push(-p);
+        }
+        for value in cases {
+            let expected = serde_json::to_vec(&value).unwrap().len();
+            assert_eq!(
+                float_json_len(value),
+                expected,
+                "mismatch for {value:?} (bits={:#018x})",
+                value.to_bits()
+            );
         }
     }
 }

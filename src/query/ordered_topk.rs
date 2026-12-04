@@ -47,7 +47,13 @@
 //!   and merge buffers are reserved in the query's memory pool. Wide,
 //!   unordered local Parquet units can instead return sort keys and absolute
 //!   file row numbers. Once all units finish, only global winners fetch their
-//!   remaining columns. Stock TopK resolves ambiguous full-key ties.
+//!   remaining columns. Rows tying on every sort key are ordered by file row
+//!   number, matching an in-order TopK's first-seen choice in one key scan.
+//! * A unit reading one whole Parquet file loads its footer once and, when the
+//!   file has several row groups with certified bounds (exact row-group
+//!   `min`/`max` and null counts; never footer `sorting_columns`), reads them
+//!   in waves, best bound first, skipping row groups that cannot beat the
+//!   unit's `fetch`-th row (see [`RowGroupWaves`]).
 //! * Every unit counts its output partitions against one shared budget of
 //!   `target_partitions` running partitions. Unbounded units start first;
 //!   bounded units start in best-bound order once the unbounded units finish
@@ -74,9 +80,8 @@ use bytes::Bytes;
 use datafusion::arrow::array::{
     Array, ArrayRef, GenericByteViewArray, UInt64Array, new_null_array,
 };
-use datafusion::arrow::compute::kernels::partition::partition;
-use datafusion::arrow::compute::{concat_batches, lexsort_to_indices, take};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::compute::{SortOptions, cast, concat_batches, lexsort_to_indices, take};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::runtime::JoinSet;
@@ -87,7 +92,8 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileSource;
 use datafusion::datasource::physical_plan::parquet::{
-    DefaultParquetFileReaderFactory, ParquetFileReaderFactory, ParquetRowSelection,
+    DefaultParquetFileReaderFactory, ParquetAccessPlan, ParquetFileReaderFactory,
+    ParquetRowSelection,
 };
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
@@ -107,11 +113,14 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::pruning::FilePruner;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, CardinalityEffect, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -126,8 +135,10 @@ use datafusion::physical_plan::{
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection};
 use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::arrow::parquet_to_arrow_schema;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 
 use crate::event::DEFAULT_TIMESTAMP_KEY;
@@ -533,6 +544,300 @@ fn exact_no_nulls(stats: Option<&ColumnStatistics>) -> bool {
     stats.is_some_and(|stats| stats.null_count == Precision::Exact(0))
 }
 
+/// The table column (index and field) behind output column `leaf_index` of a
+/// file scan, when the scan projects it as a plain column.
+fn scan_table_field(config: &FileScanConfig, leaf_index: usize) -> Option<(usize, FieldRef)> {
+    let table_schema = config.file_source().table_schema().table_schema();
+    let table_index = match config.file_source().projection() {
+        Some(projection) => projection
+            .iter()
+            .nth(leaf_index)?
+            .expr
+            .downcast_ref::<Column>()?
+            .index(),
+        None => leaf_index,
+    };
+    let field = Arc::clone(table_schema.fields().get(table_index)?);
+    Some((table_index, field))
+}
+
+/// NULL keys are impossible when the Parquet scan enforces a NULL-rejecting
+/// row filter (`pushdown_filters`), as Parseable relies on for `Exact`
+/// time-range filters.
+fn scan_rejects_nulls(config: &FileScanConfig, table_index: usize, name: &str) -> bool {
+    config
+        .file_source()
+        .downcast_ref::<ParquetSource>()
+        .is_some_and(|parquet| parquet.table_parquet_options().global.pushdown_filters)
+        && config
+            .file_source()
+            .filter()
+            .is_some_and(|predicate| rejects_nulls(&predicate, table_index, name))
+}
+
+/// Certified per-row-group bounds on `field` (a table column) from one
+/// Parquet footer, in row-group order. Row order inside the file (including
+/// any footer `sorting_columns`) is never trusted: a row group is bounded only
+/// by an exact, non-NULL `max` (`DESC`) or `min` (`ASC`) statistic of exactly
+/// the table's type. Its no-NULL certificate needs an exact zero null count
+/// (or a NULL-rejecting path). Anything else fails closed to `None`.
+fn row_group_bounds(
+    metadata: &ParquetMetaData,
+    field: &Field,
+    skip_arrow_metadata: bool,
+    key: PrimaryKey,
+    path_no_nulls: bool,
+) -> Vec<Option<UnitBound>> {
+    let groups = metadata.row_groups();
+    let certified = || -> Option<Vec<Option<UnitBound>>> {
+        let file = metadata.file_metadata();
+        let hints = file.key_value_metadata().filter(|_| !skip_arrow_metadata);
+        let file_schema = parquet_to_arrow_schema(file.schema_descr(), hints).ok()?;
+        let converter =
+            StatisticsConverter::try_new(field.name(), &file_schema, file.schema_descr())
+                .ok()?
+                .with_missing_null_counts_as_zero(false);
+        let parquet_col_idx = converter.parquet_column_index()?;
+        let file_type = converter.arrow_field().data_type();
+        let strings =
+            |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+        // A differing type is converted by the scan's schema adapter, which
+        // may move values (e.g. a timestamp gaining a time zone).
+        if file_type != field.data_type() && !(strings(file_type) && strings(field.data_type())) {
+            return None;
+        }
+        // Parquet 1.x deprecated `min`/`max` fields use signed physical order,
+        // which disagrees with SQL order for unsigned integers and UTF-8 bytes
+        // (e.g. `u32::MAX` is `-1` as signed `INT32`). Fail closed whenever a
+        // row group relies on deprecated extrema for these types.
+        let reject_deprecated_minmax = matches!(
+            field.data_type(),
+            DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+        );
+        let (values, exact) = if key.descending {
+            (
+                converter.row_group_maxes(groups).ok()?,
+                converter.row_group_is_max_value_exact(groups).ok()?,
+            )
+        } else {
+            (
+                converter.row_group_mins(groups).ok()?,
+                converter.row_group_is_min_value_exact(groups).ok()?,
+            )
+        };
+        let nulls = converter.row_group_null_counts(groups).ok()?;
+        let values = cast(&values, field.data_type()).ok()?;
+        if values.len() != groups.len() || exact.len() != groups.len() {
+            return None;
+        }
+        Some(
+            (0..groups.len())
+                .map(|i| {
+                    if reject_deprecated_minmax
+                        && groups[i]
+                            .column(parquet_col_idx)
+                            .statistics()
+                            .is_none_or(|s| s.is_min_max_deprecated())
+                    {
+                        return None;
+                    }
+                    if values.is_null(i) || !exact.is_valid(i) || !exact.value(i) {
+                        return None;
+                    }
+                    let value = ScalarValue::try_from_array(&values, i).ok()?;
+                    let no_nulls = nulls.is_valid(i) && nulls.value(i) == 0;
+                    Some(UnitBound {
+                        value,
+                        no_nulls: path_no_nulls || no_nulls,
+                    })
+                })
+                .collect(),
+        )
+    };
+    certified().unwrap_or_else(|| vec![None; groups.len()])
+}
+
+/// Schedules the row groups of one Parquet file in waves, best certified
+/// bound first, so a unit stops reading once its `fetch`-th row beats every
+/// remaining row group.
+///
+/// The first wave holds every row group that can never be pruned (no
+/// certified bound, or possible NULL keys under `NULLS FIRST`) plus the best
+/// bounded one; later waves double in width. Before each wave, bounded row
+/// groups that provably cannot hold a row sorting before or tying the current
+/// threshold are dropped (ties never prune). Every wave lists its row groups in
+/// file order.
+#[derive(Debug)]
+struct RowGroupWaves {
+    key: PrimaryKey,
+    bounds: Vec<Option<UnitBound>>,
+    pinned: Vec<usize>,
+    /// Prunable row groups, best bound first.
+    ranked: VecDeque<usize>,
+    width: usize,
+    pruned: usize,
+}
+
+impl RowGroupWaves {
+    /// `None` when waves cannot skip anything: fewer than two prunable row
+    /// groups, or every prunable row group shares the same bound.
+    fn new(bounds: Vec<Option<UnitBound>>, key: PrimaryKey) -> Option<Self> {
+        let reference = bounds.iter().flatten().next()?.value.clone();
+        let mut pinned = Vec::new();
+        let mut ranked = Vec::new();
+        for (index, bound) in bounds.iter().enumerate() {
+            match bound {
+                Some(bound)
+                    if (bound.no_nulls || !key.nulls_first)
+                        && compare_values(&bound.value, &reference).is_some() =>
+                {
+                    ranked.push(index)
+                }
+                _ => pinned.push(index),
+            }
+        }
+        let value = |index: usize| &bounds[index].as_ref().expect("ranked").value;
+        ranked.sort_by(|&a, &b| {
+            let ordering = compare_values(value(a), value(b)).unwrap_or(Ordering::Equal);
+            let ordering = if key.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            ordering.then(a.cmp(&b))
+        });
+        let (&best, &worst) = (ranked.first()?, ranked.last()?);
+        if compare_values(value(best), value(worst)) == Some(Ordering::Equal) {
+            return None;
+        }
+        Some(Self {
+            key,
+            bounds,
+            pinned,
+            ranked: ranked.into(),
+            width: 1,
+            pruned: 0,
+        })
+    }
+
+    fn next_wave(&mut self, threshold: Option<&ScalarValue>) -> Option<Vec<usize>> {
+        if let Some(threshold) = threshold {
+            // Bounds only get worse towards the back, so the prunable row
+            // groups form a suffix.
+            while let Some(&index) = self.ranked.back() {
+                let bound = self.bounds[index].as_ref().expect("ranked");
+                if !prunable(bound, threshold, self.key) {
+                    break;
+                }
+                self.ranked.pop_back();
+                self.pruned += 1;
+            }
+        }
+        let mut wave = std::mem::take(&mut self.pinned);
+        let width = self.width.min(self.ranked.len());
+        wave.extend(self.ranked.drain(..width));
+        if wave.is_empty() {
+            return None;
+        }
+        self.width = self.width.saturating_mul(2);
+        wave.sort_unstable();
+        Some(wave)
+    }
+}
+
+/// Whether a Parquet scan of `file` may skip it from its statistics and the
+/// scan predicate (including dynamic filters) alone, as DataFusion's opener
+/// does before reading any metadata. Loading the footer first would then add
+/// I/O the plain scan never does.
+fn may_skip_unread(config: &FileScanConfig, file: &PartitionedFile) -> Result<bool> {
+    let Some(predicate) = config.file_source().filter() else {
+        return Ok(false);
+    };
+    let table = config.file_source().table_schema();
+    if !table.table_partition_cols().is_empty() {
+        // The opener folds partition values into the predicate first.
+        return Ok(true);
+    }
+    match FilePruner::try_new(predicate, table.file_schema(), file, Count::new()) {
+        Some(mut pruner) => pruner.should_prune(),
+        None => Ok(false),
+    }
+}
+
+/// `file` restricted to `row_groups` (of `total`) through DataFusion's
+/// [`ParquetAccessPlan`]. File row numbers (`file_row_index()`) stay absolute:
+/// the reader derives them from each row group's ordinal.
+fn with_row_groups(file: &PartitionedFile, total: usize, row_groups: &[usize]) -> PartitionedFile {
+    let mut plan = ParquetAccessPlan::new_none(total);
+    for &index in row_groups {
+        plan.scan(index);
+    }
+    file.clone().with_extension(plan)
+}
+
+/// One Parquet footer, loaded once and handed to every later scan of the same
+/// file through [`PayloadFactory`], with its memory charged to the pool.
+struct Footer {
+    factory: Arc<dyn ParquetFileReaderFactory>,
+    metadata: Arc<ParquetMetaData>,
+    _charge: MemoryReservation,
+}
+
+impl Footer {
+    async fn load(
+        parquet: &ParquetSource,
+        store: Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+        context: &TaskContext,
+    ) -> Result<Self> {
+        let factory = parquet
+            .parquet_file_reader_factory()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(DefaultParquetFileReaderFactory::new(store)));
+        let mut reader =
+            factory.create_reader(0, file.clone(), file.metadata_size_hint, parquet.metrics())?;
+        // Load the page index only when the scans would load it anyway.
+        let policy = if parquet.table_parquet_options().global.enable_page_index {
+            PageIndexPolicy::Optional
+        } else {
+            PageIndexPolicy::Skip
+        };
+        let options = ArrowReaderOptions::new().with_page_index_policy(policy);
+        let metadata = reader.get_metadata(Some(&options)).await?;
+        drop(reader);
+        let charge =
+            MemoryConsumer::new("ProgressiveTopKExec[footer]").register(context.memory_pool());
+        charge.try_grow(metadata.memory_size())?;
+        Ok(Self {
+            factory,
+            metadata,
+            _charge: charge,
+        })
+    }
+
+    /// `parquet` reading this footer instead of fetching it again.
+    fn source(&self, parquet: &ParquetSource) -> Arc<dyn FileSource> {
+        Arc::new(
+            parquet
+                .clone()
+                .with_parquet_file_reader_factory(Arc::new(PayloadFactory {
+                    factory: Arc::clone(&self.factory),
+                    metadata: Arc::clone(&self.metadata),
+                })),
+        )
+    }
+
+    fn row_groups(&self) -> usize {
+        self.metadata.num_row_groups()
+    }
+}
+
 /// Rebuilds `path` (top to leaf) over a replacement leaf.
 fn rebuild_path(
     path: &[Arc<dyn ExecutionPlan>],
@@ -572,6 +877,51 @@ fn piece_size(file: &PartitionedFile) -> u64 {
 
 /// Spreads `pieces` over at most `groups` file groups with similar byte sizes
 /// (largest piece first onto the lightest group).
+/// Coalesces compatible byte-range `PartitionedFile` pieces (as produced by
+/// `EnforceDistribution` splitting a large Parquet file across partitions) back
+/// into one whole-file `PartitionedFile` (`range: None`) iff they prove exact,
+/// gap-free, overlap-free coverage of `[0, file_size)`.
+fn coalesce_full_file_ranges(pieces: &[PartitionedFile]) -> Option<PartitionedFile> {
+    let first = pieces.first()?;
+    if pieces.iter().all(|p| p.range.is_none()) {
+        return None;
+    }
+    let file_size = i64::try_from(first.object_meta.size).ok()?;
+    if file_size <= 0 {
+        return None;
+    }
+    let mut intervals = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        if piece.object_meta != first.object_meta
+            || piece.partition_values != first.partition_values
+            || piece.statistics != first.statistics
+            || piece.metadata_size_hint != first.metadata_size_hint
+            || !piece.extensions.is_empty()
+        {
+            return None;
+        }
+        let range = piece.range.as_ref()?;
+        if range.start < 0 || range.start >= range.end || range.end > file_size {
+            return None;
+        }
+        intervals.push((range.start, range.end));
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut cursor = 0_i64;
+    for (start, end) in intervals {
+        if start != cursor {
+            return None;
+        }
+        cursor = end;
+    }
+    if cursor != file_size {
+        return None;
+    }
+    let mut whole = first.clone();
+    whole.range = None;
+    Some(whole)
+}
+
 fn balanced_groups(mut pieces: Vec<PartitionedFile>, groups: usize) -> Vec<FileGroup> {
     let groups = groups.clamp(1, pieces.len().max(1));
     if groups == 1 {
@@ -659,39 +1009,15 @@ fn analyze_source(
         return Ok(unbounded());
     };
     let table_schema = Arc::clone(config.file_source().table_schema().table_schema());
-    let table_index = match config.file_source().projection() {
-        Some(projection) => {
-            let Some(column) = projection
-                .iter()
-                .nth(traced.leaf_index)
-                .and_then(|projected| projected.expr.downcast_ref::<Column>())
-            else {
-                return Ok(unbounded());
-            };
-            column.index()
-        }
-        None => traced.leaf_index,
-    };
-    let Some(table_field) = table_schema.fields().get(table_index) else {
+    let Some((table_index, table_field)) = scan_table_field(config, traced.leaf_index) else {
         return Ok(unbounded());
     };
     if !bound_supported(table_field.data_type()) {
         return Ok(unbounded());
     }
-
-    // NULL keys are impossible when the scan's schema forbids them, a filter
-    // above the scan rejects them, or the Parquet scan enforces a NULL-rejecting
-    // row filter (`pushdown_filters`), as Parseable relies on for `Exact`
-    // time-range filters.
-    let scan_rejects_nulls = config
-        .file_source()
-        .downcast_ref::<ParquetSource>()
-        .is_some_and(|parquet| parquet.table_parquet_options().global.pushdown_filters)
-        && config
-            .file_source()
-            .filter()
-            .is_some_and(|predicate| rejects_nulls(&predicate, table_index, table_field.name()));
-    let path_no_nulls = traced.null_rejected || scan_rejects_nulls || !output_field.is_nullable();
+    let path_no_nulls = traced.null_rejected
+        || scan_rejects_nulls(config, table_index, table_field.name())
+        || !output_field.is_nullable();
 
     // Per-file units, when the files carry their own statistics. A scan with a
     // pushed-down `limit` stays whole: every per-file copy would apply the
@@ -734,8 +1060,24 @@ fn analyze_source(
     if locations.len() == 1
         && let Some(bound) = file_bound(&locations[0].1)
     {
+        let plan = if let Some(whole) = coalesce_full_file_ranges(&locations[0].1) {
+            let stats = whole
+                .statistics
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| Statistics::new_unknown(&table_schema));
+            let scan = FileScanConfigBuilder::from(config.clone())
+                .with_file_groups(vec![FileGroup::new(vec![whole])])
+                .with_statistics(stats)
+                .build();
+            let leaf: Arc<dyn ExecutionPlan> =
+                Arc::new(exec.clone().with_data_source(Arc::new(scan)));
+            rebuild_path(&traced.path, leaf)?
+        } else {
+            Arc::clone(source)
+        };
         return Ok(vec![Unit {
-            plan: Arc::clone(source),
+            plan,
             bound: Some(bound),
         }]);
     }
@@ -768,10 +1110,13 @@ fn analyze_source(
                         .as_deref()
                         .cloned()
                         .unwrap_or_else(|| Statistics::new_unknown(&table_schema));
-                    let groups = pieces
-                        .into_iter()
-                        .map(|piece| FileGroup::new(vec![piece]))
-                        .collect();
+                    let groups = match coalesce_full_file_ranges(&pieces) {
+                        Some(whole) => vec![FileGroup::new(vec![whole])],
+                        None => pieces
+                            .into_iter()
+                            .map(|piece| FileGroup::new(vec![piece]))
+                            .collect(),
+                    };
                     units.push(Unit {
                         plan: file_unit(groups, stats)?,
                         bound: Some(bound),
@@ -807,10 +1152,24 @@ fn analyze_source(
         value,
         no_nulls: path_no_nulls || exact_no_nulls(column),
     });
-    Ok(vec![Unit {
-        plan: Arc::clone(source),
-        bound,
-    }])
+    let plan = if locations.len() == 1
+        && let Some(whole) = coalesce_full_file_ranges(&locations[0].1)
+    {
+        let stats = whole
+            .statistics
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| Statistics::new_unknown(&table_schema));
+        let scan = FileScanConfigBuilder::from(config.clone())
+            .with_file_groups(vec![FileGroup::new(vec![whole])])
+            .with_statistics(stats)
+            .build();
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(exec.clone().with_data_source(Arc::new(scan)));
+        rebuild_path(&traced.path, leaf)?
+    } else {
+        Arc::clone(source)
+    };
+    Ok(vec![Unit { plan, bound }])
 }
 
 /// Executes a TopK in waves over sources ordered by certified bounds; see the
@@ -1283,6 +1642,36 @@ fn prepare_unit(
     Ok((prepared, rebound_any))
 }
 
+/// A sound scan filter for rows that may still enter a TopK whose `fetch`-th
+/// row has primary key `threshold`: rows tying the threshold are kept so
+/// secondary keys (and row-number tie breaks) decide.
+fn threshold_predicate(
+    expr: &LexOrdering,
+    key: PrimaryKey,
+    threshold: &ScalarValue,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let column = Arc::clone(&expr.first().expr);
+    let is_null = || Arc::new(IsNullExpr::new(Arc::clone(&column))) as Arc<dyn PhysicalExpr>;
+    if threshold.is_null() {
+        return key.nulls_first.then(is_null);
+    }
+    let op = if key.descending {
+        Operator::GtEq
+    } else {
+        Operator::LtEq
+    };
+    let compare = Arc::new(BinaryExpr::new(
+        Arc::clone(&column),
+        op,
+        lit(threshold.clone()),
+    )) as Arc<dyn PhysicalExpr>;
+    Some(if key.nulls_first {
+        Arc::new(BinaryExpr::new(is_null(), Operator::Or, compare))
+    } else {
+        compare
+    })
+}
+
 /// At most `fetch` sorted rows, with their memory (and the merge buffers
 /// needed to combine them with a new batch) reserved in the query's pool.
 struct HeldRows {
@@ -1341,6 +1730,15 @@ impl HeldRows {
     fn into_rows(self) -> Option<RecordBatch> {
         self.rows
     }
+
+    /// The primary key of the `fetch`-th held row, once `fetch` rows are held.
+    fn threshold(&self) -> Result<Option<ScalarValue>> {
+        let Some(rows) = self.rows().filter(|rows| rows.num_rows() >= self.fetch) else {
+            return Ok(None);
+        };
+        let column = self.expr.first().evaluate_to_sort_column(rows)?.values;
+        Ok(Some(ScalarValue::try_from_array(&column, self.fetch - 1)?))
+    }
 }
 
 struct UnitOutput {
@@ -1372,26 +1770,7 @@ impl ProgressiveRun {
     /// A sound scan filter for rows that may still enter the TopK: rows tying
     /// the threshold are kept so secondary keys decide.
     fn threshold_filter(&self, threshold: &ScalarValue) -> Option<Arc<dyn PhysicalExpr>> {
-        let column = Arc::clone(&self.expr.first().expr);
-        let is_null = || Arc::new(IsNullExpr::new(Arc::clone(&column))) as Arc<dyn PhysicalExpr>;
-        if threshold.is_null() {
-            return self.key.nulls_first.then(is_null);
-        }
-        let op = if self.key.descending {
-            Operator::GtEq
-        } else {
-            Operator::LtEq
-        };
-        let compare = Arc::new(BinaryExpr::new(
-            Arc::clone(&column),
-            op,
-            lit(threshold.clone()),
-        )) as Arc<dyn PhysicalExpr>;
-        Some(if self.key.nulls_first {
-            Arc::new(BinaryExpr::new(is_null(), Operator::Or, compare))
-        } else {
-            compare
-        })
+        threshold_predicate(&self.expr, self.key, threshold)
     }
 
     fn bound(&self, index: usize) -> &UnitBound {
@@ -1476,6 +1855,7 @@ impl ProgressiveRun {
             )?;
             let layout = layout.clone();
             let expr = self.expr.clone();
+            let key = self.key;
             let fetch = self.fetch;
             let schema = Arc::clone(&self.schema);
             let context = Arc::clone(&context);
@@ -1485,12 +1865,33 @@ impl ProgressiveRun {
                 if let Some(layout) = &layout
                     && let Some(config) = late_scan(&plan)
                     && let Some(result) = layout
-                        .scan_keys(config, index, fetch, &expr, &context)
+                        .scan_keys(
+                            config,
+                            index,
+                            UnitScan {
+                                key,
+                                fetch,
+                                expr: &expr,
+                                unit_filter: unit_filter.as_ref(),
+                            },
+                            &context,
+                        )
                         .await?
                 {
                     return Ok(result);
                 }
-                let rows = run_unit(plan, expr, fetch, schema, context, unit_filter).await?;
+                let rows = run_unit_by_row_groups(
+                    plan,
+                    UnitScan {
+                        key,
+                        fetch,
+                        expr: &expr,
+                        unit_filter: unit_filter.as_ref(),
+                    },
+                    schema,
+                    context,
+                )
+                .await?;
                 let rows = match &layout {
                     Some(layout) => rows
                         .map(|batch| layout.with_identity(batch, None))
@@ -1801,16 +2202,21 @@ impl LateLayout {
         )?)
     }
 
-    /// None asks the caller to use the ordinary TopK. Include one extra key
-    /// so a tie at the LIMIT boundary is visible even for LIMIT 1.
+    /// The unit's best `fetch` sort keys with their absolute file row numbers,
+    /// or `None` to use the ordinary TopK.
+    ///
+    /// Rows tying on every sort key are ordered by file row number, so the
+    /// unit's result does not depend on which row groups are read or in which
+    /// order, and matches an in-order TopK's first-seen choice without a
+    /// second scan. Certified row groups are read in [`RowGroupWaves`].
     async fn scan_keys(
         &self,
         config: &FileScanConfig,
         unit: usize,
-        fetch: usize,
-        expr: &LexOrdering,
+        scan: UnitScan<'_>,
         context: &Arc<TaskContext>,
     ) -> Result<Option<UnitOutput>> {
+        let fetch = scan.fetch;
         let mut file = config.file_groups[0].files()[0].clone();
         if file
             .statistics
@@ -1858,42 +2264,122 @@ impl LateLayout {
             )));
         }
         file.object_meta = version.clone();
-        let scan = row_number_scan(
+        if may_skip_unread(config, &file)? {
+            // No row of the file can match or beat the current threshold.
+            return Ok(Some(UnitOutput {
+                rows: None,
+                version: None,
+            }));
+        }
+        let parquet = source
+            .downcast_ref::<ParquetSource>()
+            .expect("late scans read Parquet");
+        let footer = Footer::load(parquet, Arc::clone(&store), &file, context).await?;
+        let source = footer.source(parquet);
+        let probe = row_number_scan(
             config,
-            file,
+            file.clone(),
             &self.keys,
-            config.file_source().clone(),
+            Arc::clone(&source),
             context,
         )?;
-        let schema = scan.schema();
-        let narrow_order = LexOrdering::new(expr.iter().map(|e| {
-            let i = self
-                .keys
-                .binary_search(&e.expr.downcast_ref::<Column>().unwrap().index())
-                .unwrap();
-            PhysicalSortExpr::new(Arc::new(Column::new(schema.field(i).name(), i)), e.options)
-        }))
-        .expect("order has at least one column");
-        let rows = run_unit(
-            scan,
-            narrow_order,
-            fetch + 1,
-            schema,
-            Arc::clone(context),
-            None,
-        )
-        .await?;
+        let schema = probe.schema();
+        let mut narrow_order = scan
+            .expr
+            .iter()
+            .map(|e| {
+                let i = self
+                    .keys
+                    .binary_search(&e.expr.downcast_ref::<Column>().unwrap().index())
+                    .unwrap();
+                PhysicalSortExpr::new(Arc::new(Column::new(schema.field(i).name(), i)), e.options)
+            })
+            .collect::<Vec<_>>();
+        narrow_order.push(PhysicalSortExpr::new(
+            Arc::new(Column::new(ROW_ID, self.keys.len())),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        ));
+        let narrow_order = LexOrdering::new(narrow_order).expect("order has at least one column");
+        let waves = scan
+            .key_matches()
+            .then(|| {
+                let (table_index, field) = scan_table_field(config, scan.key.index)?;
+                let path_no_nulls = scan_rejects_nulls(config, table_index, field.name())
+                    || !config
+                        .projected_schema()
+                        .ok()?
+                        .field(scan.key.index)
+                        .is_nullable();
+                let bounds = row_group_bounds(
+                    &footer.metadata,
+                    &field,
+                    parquet.table_parquet_options().global.skip_metadata,
+                    scan.key,
+                    path_no_nulls,
+                );
+                RowGroupWaves::new(bounds, scan.key)
+            })
+            .flatten();
+        let mut held = HeldRows::new(
+            "ProgressiveTopKExec[keys]",
+            Arc::clone(&schema),
+            narrow_order.clone(),
+            fetch,
+            context.memory_pool(),
+        );
+        match waves {
+            None => {
+                let rows = run_unit(
+                    probe,
+                    narrow_order,
+                    fetch,
+                    schema,
+                    Arc::clone(context),
+                    None,
+                )
+                .await?;
+                if let Some(rows) = rows {
+                    held.push(rows)?;
+                }
+            }
+            Some(mut waves) => {
+                drop(probe);
+                let mut threshold = None;
+                while let Some(wave) = waves.next_wave(threshold.as_ref()) {
+                    let file = with_row_groups(&file, footer.row_groups(), &wave);
+                    let plan =
+                        row_number_scan(config, file, &self.keys, Arc::clone(&source), context)?;
+                    let rows = run_unit(
+                        plan,
+                        narrow_order.clone(),
+                        fetch,
+                        Arc::clone(&schema),
+                        Arc::clone(context),
+                        None,
+                    )
+                    .await?;
+                    if let Some(rows) = rows {
+                        held.push(rows)?;
+                    }
+                    let current = held.threshold()?;
+                    if let Some(value) = current.as_ref().filter(|v| threshold.as_ref() != Some(*v))
+                    {
+                        scan.publish(value)?;
+                        threshold = current;
+                    }
+                }
+            }
+        }
         verify_version(store.as_ref(), &version).await?;
-        let Some(rows) = rows else {
+        let Some(rows) = held.into_rows() else {
             return Ok(Some(UnitOutput {
                 rows: None,
                 version: None,
             }));
         };
-        if partition(&rows.columns()[..self.keys.len()])?.len() != rows.num_rows() {
-            return Ok(None);
-        }
-        let rows = rows.slice(0, fetch.min(rows.num_rows()));
         let ids = Arc::clone(rows.column(self.keys.len()));
         Ok(Some(UnitOutput {
             rows: Some(self.with_identity(rows, Some((unit, ids)))?),
@@ -2163,6 +2649,212 @@ impl AsyncFileReader for PayloadReader {
     ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
         Box::pin(std::future::ready(Ok(Arc::clone(&self.metadata))))
     }
+}
+
+/// What a unit computes: the best `fetch` rows under `expr`, whose primary key
+/// is `key`, optionally publishing its threshold to the unit-local filter.
+#[derive(Clone, Copy)]
+struct UnitScan<'a> {
+    key: PrimaryKey,
+    fetch: usize,
+    expr: &'a LexOrdering,
+    unit_filter: Option<&'a Arc<DynamicFilterPhysicalExpr>>,
+}
+
+impl UnitScan<'_> {
+    /// Whether `key` really describes the first sort expression (it is a
+    /// placeholder when the primary key is not a plain column).
+    fn key_matches(&self) -> bool {
+        let first = self.expr.first();
+        first
+            .expr
+            .downcast_ref::<Column>()
+            .is_some_and(|column| column.index() == self.key.index)
+            && first.options.descending == self.key.descending
+            && first.options.nulls_first == self.key.nulls_first
+    }
+
+    /// Tightens the scans' unit-local filter between row-group waves.
+    fn publish(&self, threshold: &ScalarValue) -> Result<()> {
+        if let Some(filter) = self.unit_filter
+            && let Some(predicate) = threshold_predicate(self.expr, self.key, threshold)
+        {
+            filter.update(predicate)?;
+        }
+        Ok(())
+    }
+}
+
+/// A unit reading exactly one whole Parquet file with a single scan.
+struct SingleFile {
+    /// Nodes from the unit's top down to and including the `DataSourceExec`.
+    path: Vec<Arc<dyn ExecutionPlan>>,
+    /// The primary key's table column.
+    field: FieldRef,
+    path_no_nulls: bool,
+}
+
+impl SingleFile {
+    fn find(plan: &Arc<dyn ExecutionPlan>, key: PrimaryKey) -> Option<Self> {
+        let traced = trace_primary(plan, key.index)?;
+        let leaf = traced.path.last()?;
+        let config = leaf
+            .downcast_ref::<DataSourceExec>()?
+            .data_source()
+            .downcast_ref::<FileScanConfig>()?;
+        let parquet = config.file_source().downcast_ref::<ParquetSource>()?;
+        let crypto = &parquet.table_parquet_options().crypto;
+        if config.limit.is_some()
+            || !config.output_ordering.is_empty()
+            || config.output_partitioning.is_some()
+            || config.preserve_order
+            || config.file_groups.len() != 1
+            || config.file_groups[0].len() != 1
+            || crypto.file_decryption.is_some()
+            || crypto.factory_id.is_some()
+        {
+            return None;
+        }
+        let file = &config.file_groups[0].files()[0];
+        if file.range.is_some() || !file.extensions.is_empty() {
+            return None;
+        }
+        let output = leaf.schema();
+        let output_field = output.fields().get(traced.leaf_index)?;
+        let (table_index, field) = scan_table_field(config, traced.leaf_index)?;
+        if !bound_supported(field.data_type()) {
+            return None;
+        }
+        let path_no_nulls = traced.null_rejected
+            || scan_rejects_nulls(config, table_index, field.name())
+            || !output_field.is_nullable();
+        Some(Self {
+            path: traced.path,
+            field,
+            path_no_nulls,
+        })
+    }
+
+    fn exec(&self) -> &DataSourceExec {
+        self.path
+            .last()
+            .and_then(|leaf| leaf.downcast_ref::<DataSourceExec>())
+            .expect("single-file scan")
+    }
+
+    fn config(&self) -> &FileScanConfig {
+        self.exec()
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .expect("file scan")
+    }
+
+    fn parquet(&self) -> &ParquetSource {
+        self.config()
+            .file_source()
+            .downcast_ref::<ParquetSource>()
+            .expect("Parquet scan")
+    }
+
+    fn file(&self) -> &PartitionedFile {
+        &self.config().file_groups[0].files()[0]
+    }
+
+    /// Whether DataFusion may skip the file from its statistics alone,
+    /// without reading its footer.
+    fn may_skip_unread(&self) -> Result<bool> {
+        may_skip_unread(self.config(), self.file())
+    }
+
+    /// The unit's plan over a fresh scan of `file` through `source`.
+    fn with_scan(
+        &self,
+        file: PartitionedFile,
+        source: Arc<dyn FileSource>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let scan = FileScanConfigBuilder::from(self.config().clone())
+            .with_source(source)
+            .with_file_groups(vec![FileGroup::new(vec![file])])
+            .build();
+        let leaf: Arc<dyn ExecutionPlan> =
+            Arc::new(self.exec().clone().with_data_source(Arc::new(scan)));
+        rebuild_path(&self.path, leaf)
+    }
+}
+
+/// Runs one unit's TopK. A unit reading one whole Parquet file loads its
+/// footer once; when the file has several certified row groups, they are read
+/// in [`RowGroupWaves`] and row groups that cannot beat the unit's `fetch`-th
+/// row are never read. Any other unit runs DataFusion's TopK once.
+async fn run_unit_by_row_groups(
+    plan: Arc<dyn ExecutionPlan>,
+    scan: UnitScan<'_>,
+    schema: SchemaRef,
+    context: Arc<TaskContext>,
+) -> Result<Option<RecordBatch>> {
+    let single = scan
+        .key_matches()
+        .then(|| SingleFile::find(&plan, scan.key))
+        .flatten();
+    let single = match single {
+        Some(single) if !single.may_skip_unread()? => single,
+        _ => {
+            let filter = scan.unit_filter.cloned();
+            return run_unit(plan, scan.expr.clone(), scan.fetch, schema, context, filter).await;
+        }
+    };
+    let store = context
+        .runtime_env()
+        .object_store(&single.config().object_store_url)?;
+    let footer = Footer::load(single.parquet(), store, single.file(), &context).await?;
+    let source = footer.source(single.parquet());
+    let bounds = row_group_bounds(
+        &footer.metadata,
+        &single.field,
+        single
+            .parquet()
+            .table_parquet_options()
+            .global
+            .skip_metadata,
+        scan.key,
+        single.path_no_nulls,
+    );
+    let Some(mut waves) = RowGroupWaves::new(bounds, scan.key) else {
+        let plan = single.with_scan(single.file().clone(), source)?;
+        let filter = scan.unit_filter.cloned();
+        return run_unit(plan, scan.expr.clone(), scan.fetch, schema, context, filter).await;
+    };
+    let mut held = HeldRows::new(
+        "ProgressiveTopKExec[row groups]",
+        Arc::clone(&schema),
+        scan.expr.clone(),
+        scan.fetch,
+        context.memory_pool(),
+    );
+    let mut threshold = None;
+    while let Some(wave) = waves.next_wave(threshold.as_ref()) {
+        let file = with_row_groups(single.file(), footer.row_groups(), &wave);
+        let plan = single.with_scan(file, Arc::clone(&source))?;
+        // Each wave's TopK starts empty, so it must not drive the unit filter.
+        let rows = run_unit(
+            plan,
+            scan.expr.clone(),
+            scan.fetch,
+            Arc::clone(&schema),
+            Arc::clone(&context),
+            None,
+        )
+        .await?;
+        if let Some(rows) = rows {
+            held.push(rows)?;
+        }
+        let current = held.threshold()?;
+        if let Some(value) = current.as_ref().filter(|v| threshold.as_ref() != Some(*v)) {
+            scan.publish(value)?;
+            threshold = current;
+        }
+    }
+    Ok(held.into_rows())
 }
 
 /// Runs DataFusion's TopK over one unit and returns at most `fetch` sorted rows.
@@ -3374,7 +4066,14 @@ mod tests {
             "SELECT * FROM t WHERE level = 'rare' ORDER BY ts ASC NULLS LAST, id LIMIT 500",
         ] {
             let (_, _, _, stock, progressive) = differential(&data, Layout::default(), sql).await;
-            assert_eq!(progressive.total_opens(), stock.total_opens(), "{sql}");
+            // Every file is read (a single-file unit may open a file twice:
+            // once for its footer, once for the scan reusing it).
+            let files = |opens: &Opens| {
+                let mut files = opens.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+                files.sort();
+                files
+            };
+            assert_eq!(files(&progressive.opens), files(&stock.opens), "{sql}");
         }
     }
 
@@ -4105,7 +4804,14 @@ mod tests {
                 .iter()
                 .find(|unit| unit.bound.as_ref().unwrap().value == ts(99))
                 .unwrap();
-            assert_eq!(split.plan.output_partitioning().partition_count(), 2);
+            // Identical-stats contiguous `[0, file_size)` pieces coalesce to one
+            // whole-file partition for row-group waves and late materialization;
+            // pieces with differing statistics stay separate.
+            let expected_partitions = if first == second { 1 } else { 2 };
+            assert_eq!(
+                split.plan.output_partitioning().partition_count(),
+                expected_partitions
+            );
             let bound = split.bound.as_ref().unwrap();
             assert_eq!(
                 bound.no_nulls, no_nulls,
@@ -4594,7 +5300,9 @@ mod tests {
             concat_batches(&schema, &actual).unwrap(),
             concat_batches(&schema, &expected).unwrap()
         );
-        assert!(recorder.rows.lock().unwrap().is_empty());
+        // One key scan ranks the tie by file row number; only the winner's
+        // payload is read.
+        assert_eq!(*recorder.rows.lock().unwrap(), vec![1]);
     }
 
     #[tokio::test]
@@ -4639,5 +5347,880 @@ mod tests {
             ScalarValue::TimestampMillisecond(Some(200), None)
         );
         assert!(bound.no_nulls);
+    }
+
+    // ---- Progressive row groups inside one Parquet file ----
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Open {
+        Whole,
+        RowGroups(Vec<usize>),
+        Rows(usize),
+    }
+
+    /// Records every reader opened for a file and counts footer reads.
+    #[derive(Debug, Default)]
+    struct OpenRecorder {
+        opens: Mutex<Vec<Open>>,
+        footers: Arc<AtomicUsize>,
+    }
+
+    impl OpenRecorder {
+        fn take(&self) -> (Vec<Open>, usize) {
+            let opens = std::mem::take(&mut *self.opens.lock().unwrap());
+            (opens, self.footers.swap(0, AtomicOrdering::SeqCst))
+        }
+    }
+
+    impl ParquetFileReaderFactory for OpenRecorder {
+        fn create_reader(
+            &self,
+            partition: usize,
+            file: PartitionedFile,
+            hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            let open = if let Some(plan) = file.extensions.get::<ParquetAccessPlan>() {
+                Open::RowGroups(plan.row_group_indexes())
+            } else if let Some(selection) = file.extensions.get::<ParquetRowSelection>() {
+                Open::Rows(selection.selection().row_count())
+            } else {
+                Open::Whole
+            };
+            self.opens.lock().unwrap().push(open);
+            let inner = DefaultParquetFileReaderFactory::new(Arc::new(LocalFileSystem::new()))
+                .create_reader(partition, file, hint, metrics)?;
+            Ok(Box::new(CountingReader {
+                inner,
+                footers: Arc::clone(&self.footers),
+            }))
+        }
+    }
+
+    struct CountingReader {
+        inner: Box<dyn AsyncFileReader + Send>,
+        footers: Arc<AtomicUsize>,
+    }
+
+    impl AsyncFileReader for CountingReader {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            self.inner.get_bytes(range)
+        }
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+            self.inner.get_byte_ranges(ranges)
+        }
+        fn get_metadata<'a>(
+            &'a mut self,
+            options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            self.footers.fetch_add(1, AtomicOrdering::SeqCst);
+            self.inner.get_metadata(options)
+        }
+    }
+
+    const RG_ROWS: usize = 512;
+    /// Time block of each row group: the newest block (7) sits in the middle
+    /// of the file and the oldest (0) at its start.
+    const RG_BLOCKS: [i64; 8] = [0, 3, 1, 7, 2, 5, 4, 6];
+    const BLOCK: i64 = 1_000_000;
+
+    /// A unique timestamp for row `i` of row group `rg`, scattered inside the
+    /// row group so that no row order is implied.
+    fn rg_ts(rg: usize, i: usize) -> i64 {
+        BASE + RG_BLOCKS[rg] * BLOCK + ((i * 37) % RG_ROWS) as i64 * 10 + 10
+    }
+
+    fn rg_schema() -> SchemaRef {
+        let mut fields = vec![
+            Field::new(
+                "p_timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new("id", DataType::Int64, false),
+            Field::new("level", DataType::Utf8, false),
+            Field::new("message", DataType::Utf8, false),
+        ];
+        fields.extend((0..6).map(|i| Field::new(format!("value{i}"), DataType::Int64, false)));
+        Arc::new(Schema::new(fields))
+    }
+
+    /// Writes eight row groups of `RG_ROWS` rows; `row(rg, i)` gives each
+    /// row's timestamp and level. `id` is the absolute file row number.
+    fn rg_file(
+        dir: &TempDir,
+        name: &str,
+        statistics: parquet::file::properties::EnabledStatistics,
+        row: impl Fn(usize, usize) -> (Option<i64>, &'static str),
+    ) -> std::path::PathBuf {
+        use parquet::file::properties::WriterProperties;
+        let schema = rg_schema();
+        let rows = (0..RG_BLOCKS.len())
+            .flat_map(|rg| (0..RG_ROWS).map(move |i| (rg, i)))
+            .map(|(rg, i)| row(rg, i))
+            .collect::<Vec<_>>();
+        let n = rows.len() as i64;
+        let messages = (0..n)
+            .map(|i| format!("message {i:06} with enough text to make the payload wide"))
+            .collect::<Vec<_>>();
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(TimestampMillisecondArray::from_iter(
+                rows.iter().map(|(ts, _)| *ts),
+            )),
+            Arc::new(Int64Array::from_iter_values(0..n)),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|(_, l)| *l))),
+            Arc::new(StringArray::from_iter_values(&messages)),
+        ];
+        columns.extend((0..6).map(|j| {
+            Arc::new(Int64Array::from_iter_values(
+                (0..n).map(|i| i * (j + 3) + 1),
+            )) as ArrayRef
+        }));
+        let data = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        let path = dir.path().join(name);
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(RG_ROWS))
+            .set_data_page_row_count_limit(64)
+            .set_write_batch_size(64)
+            .set_statistics_enabled(statistics)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, Some(props))
+                .unwrap();
+        writer.write(&data).unwrap();
+        assert_eq!(writer.close().unwrap().num_row_groups(), RG_BLOCKS.len());
+        assert!(path.metadata().unwrap().len() >= 64 * 1024);
+        path
+    }
+
+    fn rg_scan(
+        path: &std::path::Path,
+        level: Option<&str>,
+        projection: Option<Vec<usize>>,
+        recorder: &Arc<OpenRecorder>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let file = PartitionedFile::new(path.to_str().unwrap(), path.metadata().unwrap().len());
+        let mut source = ParquetSource::new(rg_schema())
+            .with_pushdown_filters(true)
+            .with_enable_page_index(true)
+            .with_parquet_file_reader_factory(Arc::clone(recorder) as _);
+        if let Some(level) = level {
+            source = source.with_predicate(Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("level", 2)),
+                Operator::Eq,
+                lit(level),
+            )));
+        }
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_file(file)
+                .with_projection_indices(projection)
+                .unwrap()
+                .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    fn rg_order(descending: bool, nulls_first: bool) -> LexOrdering {
+        LexOrdering::new([PhysicalSortExpr::new(
+            Arc::new(Column::new("p_timestamp", 0)),
+            SortOptions {
+                descending,
+                nulls_first,
+            },
+        )])
+        .unwrap()
+    }
+
+    fn sorted_by_id(batch: &RecordBatch) -> RecordBatch {
+        let indices = lexsort_to_indices(
+            &[datafusion::arrow::compute::SortColumn {
+                values: Arc::clone(batch.column(1)),
+                options: None,
+            }],
+            None,
+        )
+        .unwrap();
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|c| take(c.as_ref(), &indices, None).unwrap())
+            .collect();
+        RecordBatch::try_new(batch.schema(), columns).unwrap()
+    }
+
+    /// Runs stock single-partition `SortExec` TopK and the progressive TopK,
+    /// asserts they agree, and returns what the progressive run opened.
+    async fn rg_differential(
+        scan: impl Fn() -> Arc<dyn ExecutionPlan>,
+        expr: LexOrdering,
+        fetch: usize,
+        recorder: &Arc<OpenRecorder>,
+    ) -> (Vec<Open>, usize) {
+        rg_differential_with(scan, expr, fetch, recorder, true).await
+    }
+
+    /// With `same_ties`, rows tying on every sort key must be the very rows
+    /// stock picks; otherwise any rows with those keys are valid SQL.
+    async fn rg_differential_with(
+        scan: impl Fn() -> Arc<dyn ExecutionPlan>,
+        expr: LexOrdering,
+        fetch: usize,
+        recorder: &Arc<OpenRecorder>,
+        same_ties: bool,
+    ) -> (Vec<Open>, usize) {
+        let ctx = SessionContext::new_with_config(session_config(1)).task_ctx();
+        let stock: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(expr.clone(), scan()).with_fetch(Some(fetch)));
+        let schema = stock.schema();
+        let expected = collect(stock, Arc::clone(&ctx)).await.unwrap();
+        recorder.take();
+        let progressive: Arc<dyn ExecutionPlan> = Arc::new(
+            ProgressiveTopKExec::try_new(
+                expr.clone(),
+                fetch,
+                Arc::clone(&schema),
+                vec![scan()],
+                None,
+                1,
+            )
+            .unwrap(),
+        );
+        let actual = collect(progressive, Arc::clone(&ctx)).await.unwrap();
+        let opened = recorder.take();
+        let expected = concat_batches(&schema, &expected).unwrap();
+        let actual = concat_batches(&schema, &actual).unwrap();
+        // The sort keys must match row for row; rows tying on every sort key
+        // may come out in any order.
+        assert_eq!(actual.num_rows(), expected.num_rows());
+        assert_eq!(actual.column(0), expected.column(0));
+        if same_ties {
+            let ids = |batch: &RecordBatch| {
+                let mut ids = batch
+                    .column(1)
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values()
+                    .to_vec();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(ids(&actual), ids(&expected), "fetch={fetch}");
+            assert_eq!(sorted_by_id(&actual), sorted_by_id(&expected));
+        } else {
+            // Every returned row is a real, distinct input row.
+            let all = SortExec::new(expr, scan());
+            let all = collect(Arc::new(all), Arc::clone(&ctx)).await.unwrap();
+            let all = sorted_by_id(&concat_batches(&schema, &all).unwrap());
+            let ids = all
+                .column(1)
+                .as_primitive::<arrow_array::types::Int64Type>();
+            let actual = sorted_by_id(&actual);
+            let wanted = actual
+                .column(1)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .values()
+                .iter()
+                .map(|id| ids.values().binary_search(id).unwrap() as u64)
+                .collect::<UInt64Array>();
+            assert!(wanted.values().windows(2).all(|w| w[0] < w[1]));
+            let columns = all
+                .columns()
+                .iter()
+                .map(|c| take(c.as_ref(), &wanted, None).unwrap())
+                .collect();
+            assert_eq!(
+                actual,
+                RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()
+            );
+        }
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+        opened
+    }
+
+    fn row_groups_read(opens: &[Open]) -> Vec<usize> {
+        let mut read = opens
+            .iter()
+            .flat_map(|open| match open {
+                Open::RowGroups(groups) => groups.clone(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        read.sort_unstable();
+        read.dedup();
+        read
+    }
+
+    fn payload_reads(opens: &[Open]) -> Vec<usize> {
+        opens
+            .iter()
+            .filter_map(|open| match open {
+                Open::Rows(rows) => Some(*rows),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const ALL_COLUMNS: Option<Vec<usize>> = None;
+
+    fn narrow() -> Option<Vec<usize>> {
+        Some(vec![0, 1, 2])
+    }
+
+    #[tokio::test]
+    async fn out_of_order_row_groups_read_only_the_winning_row_group() {
+        use parquet::file::properties::EnabledStatistics;
+        let dir = TempDir::new().unwrap();
+        let path = rg_file(&dir, "rg.parquet", EnabledStatistics::Chunk, |rg, i| {
+            (Some(rg_ts(rg, i)), "info")
+        });
+        let recorder = Arc::new(OpenRecorder::default());
+        for (descending, nulls_first) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            // The newest block is row group 3; the oldest is row group 0.
+            let winner = if descending { 3 } else { 0 };
+            for fetch in [1, 100] {
+                let case = format!("desc={descending} nulls_first={nulls_first} fetch={fetch}");
+                // Late materialization: one key scan per wave, then one
+                // payload read; the footer is read once per phase.
+                let (opens, footers) = rg_differential(
+                    || rg_scan(&path, None, ALL_COLUMNS, &recorder),
+                    rg_order(descending, nulls_first),
+                    fetch,
+                    &recorder,
+                )
+                .await;
+                assert_eq!(row_groups_read(&opens), vec![winner], "{case}: {opens:?}");
+                assert_eq!(payload_reads(&opens), vec![fetch], "{case}");
+                assert_eq!(footers, 2, "{case}");
+                // Stock per-unit TopK over a narrow projection (no late
+                // materialization) reads row groups the same way, with one
+                // footer read shared by every wave.
+                let (opens, footers) = rg_differential(
+                    || rg_scan(&path, None, narrow(), &recorder),
+                    rg_order(descending, nulls_first),
+                    fetch,
+                    &recorder,
+                )
+                .await;
+                assert_eq!(row_groups_read(&opens), vec![winner], "{case}: {opens:?}");
+                assert!(payload_reads(&opens).is_empty(), "{case}");
+                assert_eq!(footers, 1, "{case}");
+            }
+        }
+    }
+
+    /// `WHERE level = 'error'` over page-indexed row groups where every page
+    /// holds both levels: DataFusion's page filter keeps every page (a
+    /// select-all `RowSelection`), which disables its own runtime row-group
+    /// pruning, so only the waves stop the scan.
+    #[tokio::test]
+    async fn filtered_query_with_page_index_reads_only_the_winning_row_group() {
+        use parquet::file::properties::EnabledStatistics;
+        let dir = TempDir::new().unwrap();
+        let path = rg_file(&dir, "errors.parquet", EnabledStatistics::Page, |rg, i| {
+            (
+                Some(rg_ts(rg, i)),
+                if i % 4 == 0 { "error" } else { "info" },
+            )
+        });
+        let recorder = Arc::new(OpenRecorder::default());
+        for projection in [ALL_COLUMNS, narrow()] {
+            for descending in [true, false] {
+                let (opens, _) = rg_differential(
+                    || rg_scan(&path, Some("error"), projection.clone(), &recorder),
+                    rg_order(descending, false),
+                    100,
+                    &recorder,
+                )
+                .await;
+                let winner = if descending { 3 } else { 0 };
+                assert_eq!(row_groups_read(&opens), vec![winner], "{opens:?}");
+            }
+        }
+        // A sparse filter widens the waves until `fetch` rows are held:
+        // 1 + 2 row groups hold 3 * 16 = 48 errors, then four more reach 100
+        // and the oldest row group is pruned.
+        let path = rg_file(&dir, "sparse.parquet", EnabledStatistics::Page, |rg, i| {
+            (
+                Some(rg_ts(rg, i)),
+                if i % 32 == 0 { "error" } else { "info" },
+            )
+        });
+        let (opens, _) = rg_differential(
+            || rg_scan(&path, Some("error"), ALL_COLUMNS, &recorder),
+            rg_order(true, false),
+            100,
+            &recorder,
+        )
+        .await;
+        // (A filtered scan may open a reader twice per wave.)
+        let mut waves = opens
+            .iter()
+            .filter(|open| matches!(open, Open::RowGroups(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        waves.dedup();
+        assert_eq!(
+            waves,
+            vec![
+                Open::RowGroups(vec![3]),
+                Open::RowGroups(vec![5, 7]),
+                Open::RowGroups(vec![1, 2, 4, 6]),
+            ]
+        );
+    }
+
+    /// 150 rows share the boundary timestamp, split over two row groups read
+    /// in different waves: one key scan ranks them by file row number (as an
+    /// in-order TopK keeps the first rows seen), with no fallback scan.
+    #[tokio::test]
+    async fn duplicate_timestamps_across_the_limit_use_one_key_scan() {
+        use parquet::file::properties::EnabledStatistics;
+        let dir = TempDir::new().unwrap();
+        let tie = rg_ts(3, 0) + 5 * BLOCK;
+        let path = rg_file(&dir, "ties.parquet", EnabledStatistics::Chunk, |rg, i| {
+            let ts = match (rg, i) {
+                // Newest rows of the file, ahead of the tie in file order.
+                (3, 0..30) => tie + 1 + i as i64,
+                (3, 30..90) | (5, 0..90) => tie,
+                _ => rg_ts(rg, i),
+            };
+            (Some(ts), "info")
+        });
+        let recorder = Arc::new(OpenRecorder::default());
+        for fetch in [31, 100, 120] {
+            // Late materialization handles at most 100 rows; above that the
+            // stock per-unit TopK reads the same waves, and its choice among
+            // boundary ties is any valid one (checked, not pinned).
+            let late = fetch <= 100;
+            let (opens, footers) = rg_differential_with(
+                || rg_scan(&path, None, ALL_COLUMNS, &recorder),
+                rg_order(true, false),
+                fetch,
+                &recorder,
+                late,
+            )
+            .await;
+            let mut waves = opens
+                .iter()
+                .filter(|open| matches!(open, Open::RowGroups(_)))
+                .collect::<Vec<_>>();
+            waves.dedup();
+            assert_eq!(
+                waves,
+                [&Open::RowGroups(vec![3]), &Open::RowGroups(vec![5])],
+                "fetch={fetch}"
+            );
+            if late {
+                assert_eq!(payload_reads(&opens), vec![fetch], "fetch={fetch}");
+                assert_eq!(footers, 2, "fetch={fetch}");
+            } else {
+                assert!(payload_reads(&opens).is_empty(), "fetch={fetch}");
+                assert_eq!(footers, 1, "fetch={fetch}");
+            }
+        }
+        // Stock per-unit TopK reads the same waves. Without row numbers its
+        // choice among boundary ties is any valid one (checked, not pinned).
+        let (opens, _) = rg_differential_with(
+            || rg_scan(&path, None, narrow(), &recorder),
+            rg_order(true, false),
+            100,
+            &recorder,
+            false,
+        )
+        .await;
+        assert_eq!(row_groups_read(&opens), vec![3, 5]);
+    }
+
+    #[tokio::test]
+    async fn null_keys_and_missing_statistics_fail_closed() {
+        use parquet::file::properties::EnabledStatistics;
+        let dir = TempDir::new().unwrap();
+        // Row group 5 holds 20 NULL keys and row group 6 only NULL keys
+        // (no min/max, so it has no certified bound).
+        let row = |rg: usize, i: usize| {
+            let ts = match (rg, i) {
+                (5, 100..120) | (6, _) => None,
+                _ => Some(rg_ts(rg, i)),
+            };
+            (ts, "info")
+        };
+        let path = rg_file(&dir, "nulls.parquet", EnabledStatistics::Chunk, row);
+        let recorder = Arc::new(OpenRecorder::default());
+        for projection in [ALL_COLUMNS, narrow()] {
+            for (descending, nulls_first) in
+                [(true, false), (true, true), (false, false), (false, true)]
+            {
+                for fetch in [1, 100] {
+                    let (opens, _) = rg_differential(
+                        || rg_scan(&path, None, projection.clone(), &recorder),
+                        rg_order(descending, nulls_first),
+                        fetch,
+                        &recorder,
+                    )
+                    .await;
+                    let winner = if descending { 3 } else { 0 };
+                    // The NULL-only row group is always read. Under NULLS
+                    // FIRST row group 5 may hold winning NULLs, so it is read
+                    // too; once `fetch` NULLs are held, nothing else can win.
+                    let expected = if nulls_first {
+                        vec![winner, 5, 6]
+                    } else {
+                        vec![winner, 6]
+                    };
+                    assert_eq!(
+                        row_groups_read(&opens),
+                        expected,
+                        "desc={descending} nulls_first={nulls_first} fetch={fetch}"
+                    );
+                }
+            }
+        }
+        // Without statistics no row group is certified: one ordinary pass.
+        let path = rg_file(&dir, "nostats.parquet", EnabledStatistics::None, row);
+        for projection in [ALL_COLUMNS, narrow()] {
+            for (descending, nulls_first) in [(true, false), (false, true)] {
+                let (opens, _) = rg_differential(
+                    || rg_scan(&path, None, projection.clone(), &recorder),
+                    rg_order(descending, nulls_first),
+                    100,
+                    &recorder,
+                )
+                .await;
+                assert!(row_groups_read(&opens).is_empty(), "{opens:?}");
+            }
+        }
+    }
+
+    /// File row numbers stay absolute when a scan reads a subset of row
+    /// groups through `ParquetAccessPlan`, with or without a page-filtered
+    /// `RowSelection`.
+    #[tokio::test]
+    async fn file_row_numbers_stay_absolute_for_row_group_subsets() {
+        use parquet::file::properties::EnabledStatistics;
+        let dir = TempDir::new().unwrap();
+        let path = rg_file(&dir, "ids.parquet", EnabledStatistics::Page, |rg, i| {
+            (
+                Some(rg_ts(rg, i)),
+                if i % 3 == 0 { "error" } else { "info" },
+            )
+        });
+        let recorder = Arc::new(OpenRecorder::default());
+        let ctx = SessionContext::new_with_config(session_config(1)).task_ctx();
+        for level in [None, Some("error")] {
+            let scan = rg_scan(&path, level, ALL_COLUMNS, &recorder);
+            let config = late_scan(&scan).unwrap();
+            let file = with_row_groups(&config.file_groups[0].files()[0], 8, &[5, 2]);
+            let plan = row_number_scan(config, file, &[1], Arc::clone(config.file_source()), &ctx)
+                .unwrap();
+            let batches = collect(plan, Arc::clone(&ctx)).await.unwrap();
+            let mut seen = Vec::new();
+            for batch in &batches {
+                let ids = batch
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>();
+                let rows = batch
+                    .column(1)
+                    .as_primitive::<arrow_array::types::Int64Type>();
+                assert_eq!(ids, rows);
+                seen.extend(ids.values().iter().copied());
+            }
+            seen.sort_unstable();
+            let expected = [2, 5]
+                .into_iter()
+                .flat_map(|rg| (rg * RG_ROWS..(rg + 1) * RG_ROWS).map(|i| i as i64))
+                .filter(|i| level.is_none() || (*i as usize % RG_ROWS).is_multiple_of(3))
+                .collect::<Vec<_>>();
+            assert_eq!(seen, expected, "level={level:?}");
+        }
+    }
+
+    #[test]
+    fn row_group_bounds_use_only_exact_statistics() {
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let dir = TempDir::new().unwrap();
+        let row = |rg: usize, i: usize| {
+            let ts = match (rg, i) {
+                (5, 7) | (6, _) => None,
+                _ => Some(rg_ts(rg, i)),
+            };
+            (ts, "info")
+        };
+        let read = |path: &std::path::Path| {
+            SerializedFileReader::new(std::fs::File::open(path).unwrap())
+                .unwrap()
+                .metadata()
+                .clone()
+        };
+        let schema = rg_schema();
+        let field = schema.field(0).clone();
+        let desc = PrimaryKey {
+            index: 0,
+            descending: true,
+            nulls_first: true,
+        };
+        let asc = PrimaryKey {
+            descending: false,
+            ..desc
+        };
+        let metadata = read(&rg_file(&dir, "a.parquet", EnabledStatistics::Chunk, row));
+        let bounds = row_group_bounds(&metadata, &field, false, desc, false);
+        for (rg, bound) in bounds.iter().enumerate() {
+            if rg == 6 {
+                assert!(bound.is_none(), "all-NULL row group has no bound");
+                continue;
+            }
+            let bound = bound.as_ref().unwrap();
+            let max = (0..RG_ROWS).map(|i| rg_ts(rg, i)).max().unwrap();
+            assert_eq!(bound.value, ts(max));
+            assert_eq!(bound.no_nulls, rg != 5, "rg={rg}");
+        }
+        let bounds = row_group_bounds(&metadata, &field, false, asc, true);
+        let min = (0..RG_ROWS).map(|i| rg_ts(0, i)).min().unwrap();
+        assert_eq!(bounds[0].as_ref().unwrap().value, ts(min));
+        // A NULL-rejecting path certifies every bounded row group.
+        assert!(bounds.iter().flatten().all(|bound| bound.no_nulls));
+
+        // Disabled statistics, a column missing from the file, and a
+        // different type (a time zone the scan would cast to) fail closed.
+        let none = read(&rg_file(&dir, "b.parquet", EnabledStatistics::None, row));
+        assert!(
+            row_group_bounds(&none, &field, false, desc, false)
+                .iter()
+                .all(Option::is_none)
+        );
+        let missing = Field::new("other", field.data_type().clone(), true);
+        assert!(
+            row_group_bounds(&metadata, &missing, false, desc, false)
+                .iter()
+                .all(Option::is_none)
+        );
+        let zoned = Field::new(
+            "p_timestamp",
+            DataType::Timestamp(TimeUnit::Millisecond, Some("+05:00".into())),
+            true,
+        );
+        assert!(
+            row_group_bounds(&metadata, &zoned, false, desc, false)
+                .iter()
+                .all(Option::is_none)
+        );
+
+        // Truncated string statistics are inexact.
+        let strings = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let data = RecordBatch::try_new(
+            Arc::clone(&strings),
+            vec![Arc::new(StringArray::from_iter_values(
+                (0..64).map(|i| format!("{i:03} long string value")),
+            ))],
+        )
+        .unwrap();
+        let write = |truncate: Option<usize>| {
+            let path = dir.path().join(format!("s{truncate:?}.parquet"));
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(16))
+                .set_statistics_truncate_length(truncate)
+                .build();
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(&path).unwrap(),
+                Arc::clone(&strings),
+                Some(props),
+            )
+            .unwrap();
+            writer.write(&data).unwrap();
+            writer.close().unwrap();
+            read(&path)
+        };
+        let exact = write(None);
+        let truncated = write(Some(4));
+        let field = strings.field(0);
+        for key in [desc, asc] {
+            let bounds = row_group_bounds(&exact, field, false, key, false);
+            assert_eq!(bounds.iter().flatten().count(), 4);
+            assert!(
+                row_group_bounds(&truncated, field, false, key, false)
+                    .iter()
+                    .all(Option::is_none)
+            );
+        }
+        // String-family types are interchangeable; the bound takes the
+        // table's type.
+        let view = Field::new("s", DataType::Utf8View, false);
+        let bounds = row_group_bounds(&exact, &view, false, desc, false);
+        assert_eq!(
+            bounds[3].as_ref().unwrap().value,
+            ScalarValue::Utf8View(Some("063 long string value".into()))
+        );
+    }
+
+    #[test]
+    fn row_group_waves_order_prune_and_pin() {
+        let bound = |value: i64, no_nulls: bool| {
+            Some(UnitBound {
+                value: ts(value),
+                no_nulls,
+            })
+        };
+        let key = |descending: bool, nulls_first: bool| PrimaryKey {
+            index: 0,
+            descending,
+            nulls_first,
+        };
+        // Row groups: 0 -> 10, 1 -> unbounded, 2 -> 40, 3 -> 30 (may hold
+        // NULLs), 4 -> 20.
+        let bounds = vec![
+            bound(10, true),
+            None,
+            bound(40, true),
+            bound(30, false),
+            bound(20, true),
+        ];
+        let mut waves = RowGroupWaves::new(bounds.clone(), key(true, false)).unwrap();
+        assert_eq!(waves.next_wave(None), Some(vec![1, 2]));
+        assert_eq!(waves.next_wave(None), Some(vec![3, 4]));
+        // A bound tying the threshold is never pruned.
+        assert_eq!(waves.next_wave(Some(&ts(10))), Some(vec![0]));
+        assert_eq!(waves.next_wave(Some(&ts(10))), None);
+
+        let mut waves = RowGroupWaves::new(bounds.clone(), key(true, false)).unwrap();
+        assert_eq!(waves.next_wave(None), Some(vec![1, 2]));
+        assert_eq!(waves.next_wave(Some(&ts(31))), None);
+        assert_eq!(waves.pruned, 3);
+
+        // NULLS FIRST pins the row group that may hold NULLs.
+        let mut waves = RowGroupWaves::new(bounds.clone(), key(true, true)).unwrap();
+        assert_eq!(waves.next_wave(None), Some(vec![1, 2, 3]));
+        // A NULL threshold prunes every certified NULL-free row group.
+        assert_eq!(
+            waves.next_wave(Some(&ScalarValue::TimestampMillisecond(None, None))),
+            None
+        );
+
+        // Ascending: best is the smallest minimum.
+        let mut waves = RowGroupWaves::new(bounds.clone(), key(false, false)).unwrap();
+        assert_eq!(waves.next_wave(None), Some(vec![0, 1]));
+        assert_eq!(waves.next_wave(Some(&ts(25))), Some(vec![4]));
+        assert_eq!(waves.next_wave(Some(&ts(25))), None);
+
+        // Nothing to skip: a single bounded row group, or equal bounds.
+        assert!(RowGroupWaves::new(vec![bound(1, true), None], key(true, false)).is_none());
+        assert!(
+            RowGroupWaves::new(vec![bound(1, true), bound(1, true)], key(true, false)).is_none()
+        );
+        assert!(RowGroupWaves::new(vec![None, None], key(true, false)).is_none());
+    }
+
+    #[test]
+    fn row_group_bounds_reject_deprecated_signed_extrema_for_unsigned_keys() {
+        use parquet::basic::{ConvertedType, Repetition, Type as PhysicalType};
+        use parquet::file::metadata::{
+            ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData,
+        };
+        use parquet::file::statistics::{Statistics as ParquetStats, ValueStatistics};
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let col_type = Arc::new(
+            Type::primitive_type_builder("u", PhysicalType::INT32)
+                .with_repetition(Repetition::REQUIRED)
+                .with_converted_type(ConvertedType::UINT_32)
+                .build()
+                .unwrap(),
+        );
+        let group_type = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![col_type])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(group_type));
+
+        // Legacy Parquet 1.x footer using deprecated signed `min`/`max`:
+        // RG 0 holds [100] (signed min=100, max=100);
+        // RG 1 holds [0, u32::MAX] -> physical INT32 [0, -1] (signed min=-1, max=0).
+        let legacy_stats = |min: i32, max: i32| {
+            ParquetStats::Int32(ValueStatistics::new(
+                Some(min),
+                Some(max),
+                None,
+                Some(0),
+                true, // is_min_max_deprecated = true
+            ))
+        };
+        let make_rg = |min: i32, max: i32| {
+            let col = ColumnChunkMetaData::builder(schema_descr.column(0))
+                .set_num_values(2)
+                .set_statistics(legacy_stats(min, max))
+                .build()
+                .unwrap();
+            RowGroupMetaData::builder(Arc::clone(&schema_descr))
+                .set_num_rows(2)
+                .set_total_byte_size(8)
+                .set_column_metadata(vec![col])
+                .build()
+                .unwrap()
+        };
+        let metadata = ParquetMetaData::new(
+            FileMetaData::new(1, 4, None, None, Arc::clone(&schema_descr), None),
+            vec![make_rg(100, 100), make_rg(-1, 0)],
+        );
+        let field = Field::new("u", DataType::UInt32, false);
+        let desc = PrimaryKey {
+            index: 0,
+            descending: true,
+            nulls_first: false,
+        };
+        let bounds = row_group_bounds(&metadata, &field, false, desc, true);
+        assert!(
+            bounds.iter().all(Option::is_none),
+            "deprecated signed min/max on UInt32 must fail closed to unbounded: {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn coalesce_full_file_ranges_requires_exact_contiguous_coverage() {
+        use datafusion::datasource::listing::FileRange;
+
+        let make_piece = |start: i64, end: i64, size: u64| {
+            let mut pf = PartitionedFile::new("part-0.parquet", size);
+            pf.range = Some(FileRange { start, end });
+            pf
+        };
+
+        // Contiguous unsorted 3-piece split covering [0, 300) coalesces cleanly.
+        let valid = vec![
+            make_piece(100, 200, 300),
+            make_piece(0, 100, 300),
+            make_piece(200, 300, 300),
+        ];
+        let coalesced = coalesce_full_file_ranges(&valid).expect("contiguous split must coalesce");
+        assert!(coalesced.range.is_none());
+        assert_eq!(coalesced.object_meta.size, 300);
+
+        // Gap [100..150) fails closed.
+        let gap = vec![make_piece(0, 100, 300), make_piece(150, 300, 300)];
+        assert!(coalesce_full_file_ranges(&gap).is_none());
+
+        // Overlap [0..150) + [100..300) fails closed.
+        let overlap = vec![make_piece(0, 150, 300), make_piece(100, 300, 300)];
+        assert!(coalesce_full_file_ranges(&overlap).is_none());
+
+        // Truncated coverage [0..250) of 300-byte file fails closed.
+        let short = vec![make_piece(0, 100, 300), make_piece(100, 250, 300)];
+        assert!(coalesce_full_file_ranges(&short).is_none());
+
+        // Duplicate piece fails closed.
+        let dup = vec![
+            make_piece(0, 150, 300),
+            make_piece(0, 150, 300),
+            make_piece(150, 300, 300),
+        ];
+        assert!(coalesce_full_file_ranges(&dup).is_none());
     }
 }

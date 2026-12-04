@@ -23,7 +23,12 @@ use tokio::{runtime::Handle, sync::oneshot};
 
 const MAX_JOBS: usize = 64;
 const MAX_BYTES: usize = 64 << 20;
-const TURN_JOBS: usize = 8;
+// A turn writes up to this many queued jobs before handing over. Jobs are
+// usually pre-encoded, so the turn's work is copying bytes and one flush;
+// grouping 32 of them amortises that flush/syscall while `TURN_BYTES` caps the
+// bytes (and the time) a turn can hold the writer for. `MAX_JOBS` stays
+// larger so waiters keep queueing behind the turn instead of parking.
+const TURN_JOBS: usize = 32;
 const TURN_BYTES: usize = 16 << 20;
 
 const PUSH_QUEUE_MAX_WAITERS_VAR: &str = "P_INGEST_PUSH_QUEUE_MAX_WAITERS";
@@ -1042,7 +1047,8 @@ mod tests {
             let state = stream.push_queue.lock();
             assert_eq!((state.active, state.bytes, state.jobs.len()), (0, 0, 0));
         }
-        // A handful of turns flushed the file, not one flush per push.
+        // A handful of turns flushed the file, not one flush per push. One
+        // turn can hold all 32 batches, so only the upper bound matters.
         let flushes = stream
             .writer
             .lock()
@@ -1052,7 +1058,7 @@ mod tests {
             .map(|disk| disk.flush_count())
             .sum::<usize>();
         assert!(
-            (2..=1 + 32usize.div_ceil(TURN_JOBS)).contains(&flushes),
+            (1..=1 + 32usize.div_ceil(TURN_JOBS)).contains(&flushes),
             "{flushes}"
         );
 

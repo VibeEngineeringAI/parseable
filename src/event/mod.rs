@@ -337,23 +337,66 @@ impl PreparedEventPush {
 pub fn get_schema_key(fields: &[Arc<Field>]) -> String {
     use std::hash::Hash;
 
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    let hash_field = |field: &Arc<Field>| {
+    #[inline]
+    fn hash_field(hasher: &mut xxhash_rust::xxh3::Xxh3, field: &Field) {
         hasher.update(field.name().as_bytes());
         hasher.update(&[0xFF]);
-        field.data_type().hash(&mut hasher);
+        field.data_type().hash(hasher);
         hasher.update(&[0xFE]);
-    };
+    }
+
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     if fields
         .windows(2)
         .all(|pair| pair[0].name() <= pair[1].name())
     {
-        fields.iter().for_each(hash_field);
+        for field in fields {
+            hash_field(&mut hasher, field);
+        }
+    } else if fields[1..]
+        .windows(2)
+        .all(|pair| pair[0].name() <= pair[1].name())
+    {
+        // Common ingested-batch layout (`add_parseable_fields`): `p_timestamp`
+        // prepended to already-sorted body fields. Insert `fields[0]` before
+        // any equal name in `fields[1..]` to preserve stable sort order.
+        let insert_at = fields[1..].partition_point(|f| f.name() < fields[0].name());
+        for field in &fields[1..1 + insert_at] {
+            hash_field(&mut hasher, field);
+        }
+        hash_field(&mut hasher, &fields[0]);
+        for field in &fields[1 + insert_at..] {
+            hash_field(&mut hasher, field);
+        }
     } else {
-        fields
-            .iter()
-            .sorted_by_key(|field| field.name())
-            .for_each(hash_field);
+        const STACK_SORT_LIMIT: usize = 128;
+        if fields.len() <= STACK_SORT_LIMIT {
+            let mut order = [0u16; STACK_SORT_LIMIT];
+            let order = &mut order[..fields.len()];
+            for (idx, slot) in order.iter_mut().enumerate() {
+                *slot = idx as u16;
+            }
+            order.sort_unstable_by(|&a, &b| {
+                fields[a as usize]
+                    .name()
+                    .cmp(fields[b as usize].name())
+                    .then_with(|| a.cmp(&b))
+            });
+            for &idx in order.iter() {
+                hash_field(&mut hasher, &fields[idx as usize]);
+            }
+        } else {
+            let mut order: Vec<usize> = (0..fields.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                fields[a]
+                    .name()
+                    .cmp(fields[b].name())
+                    .then_with(|| a.cmp(&b))
+            });
+            for idx in order {
+                hash_field(&mut hasher, &fields[idx]);
+            }
+        }
     }
     let hash = hasher.digest();
     let mut hex = [0; 16];
@@ -753,6 +796,66 @@ mod tests {
             assert_eq!(super::get_schema_key(&fields), expected);
         }
         assert!(saw_short_key);
+
+        // `p_timestamp`-first layout (sorted tail), including a duplicate name matching fields[0].
+        let ts_first = vec![
+            Arc::new(Field::new(
+                DEFAULT_TIMESTAMP_KEY,
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            )),
+            Arc::new(Field::new("app", DataType::Utf8, true)),
+            Arc::new(Field::new("level", DataType::Utf8, true)),
+            Arc::new(Field::new(DEFAULT_TIMESTAMP_KEY, DataType::Int64, true)),
+            Arc::new(Field::new("service", DataType::Utf8, true)),
+            Arc::new(Field::new("trace_id", DataType::Utf8, true)),
+        ];
+        assert_eq!(super::get_schema_key(&ts_first), original(&ts_first));
+
+        // General unsorted schema within stack-sort limit (<= 128) with duplicates.
+        let mut mid_unsorted: Vec<Arc<Field>> = (0..64)
+            .rev()
+            .map(|i| {
+                Arc::new(Field::new(
+                    format!("f{:03}", i % 20),
+                    if i % 2 == 0 {
+                        DataType::Utf8
+                    } else {
+                        DataType::Int64
+                    },
+                    true,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            super::get_schema_key(&mid_unsorted),
+            original(&mid_unsorted)
+        );
+        mid_unsorted.rotate_left(17);
+        assert_eq!(
+            super::get_schema_key(&mid_unsorted),
+            original(&mid_unsorted)
+        );
+
+        // Large unsorted schema (> 128 fields) exercising the heap index-sort path.
+        let large_unsorted: Vec<Arc<Field>> = (0..200)
+            .rev()
+            .map(|i| {
+                Arc::new(Field::new(
+                    format!("col_{:03}", (i * 37) % 150),
+                    if i % 3 == 0 {
+                        DataType::Float64
+                    } else {
+                        DataType::Utf8
+                    },
+                    true,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            super::get_schema_key(&large_unsorted),
+            original(&large_unsorted)
+        );
     }
 
     #[test]

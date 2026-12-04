@@ -6475,16 +6475,16 @@ mod staging_disk_tests {
     use chrono::Utc;
     use datafusion::{
         execution::context::SessionContext,
-        physical_plan::collect,
+        physical_plan::{ExecutionPlan, collect},
         prelude::{col, lit},
     };
     use temp_dir::TempDir;
 
-    use super::staging_disk_plan;
+    use super::{StagingDiskScanExec, staging_disk_plan};
     use crate::{
         OBJECT_STORE_DATA_GRANULARITY,
         parseable::{
-            StagingCapture, StagingMemoryBudget,
+            StagingCapture, StagingDiskSource, StagingMemoryBudget,
             staging::writer::{MemWriter, Writer},
         },
         utils::time::TimeRange,
@@ -6558,6 +6558,87 @@ mod staging_disk_tests {
             .collect::<Vec<_>>();
         ids.sort_unstable();
         ids
+    }
+
+    #[tokio::test]
+    async fn staging_disk_scan_exec_reads_a_mixed_codec_file_full_and_projected() {
+        use crate::parseable::staging::writer::{
+            DiskWriter, PreEncodedBatch, StagingIpcCompression,
+        };
+        use arrow_array::StringArray;
+
+        // Plain (IPC) and LZ4 staging files from releases predate the codec
+        // setting, and a single file may mix every codec including fast Zstd;
+        // the scan used by captured live queries must read them all.
+        let schema = file_schema();
+        let encodings = [
+            (StagingIpcCompression::None, None),
+            (StagingIpcCompression::Lz4, None),
+            (StagingIpcCompression::Zstd, Some(1)),
+            (StagingIpcCompression::Zstd, Some(-1)),
+            (StagingIpcCompression::Zstd, Some(-3)),
+        ];
+        let dir = TempDir::new().unwrap();
+        let range = TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY);
+        let mut writer = DiskWriter::try_new_with_compression(
+            dir.path().join("mixed.data.arrows"),
+            schema.clone(),
+            range,
+            StagingIpcCompression::Lz4,
+        )
+        .unwrap();
+        let path = writer.path().to_path_buf();
+        let mut expected = Vec::new();
+        for (index, (compression, level)) in encodings.into_iter().enumerate() {
+            let ids = (index as i32 * 200)..(index as i32 * 200 + 200);
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(ids.clone())),
+                    Arc::new(StringArray::from_iter_values(
+                        ids.clone().map(|id| format!("n{id}")),
+                    )),
+                ],
+            )
+            .unwrap();
+            expected.extend(ids);
+            let encoded = match level {
+                Some(level) => PreEncodedBatch::encode_with_zstd_level(&batch, level),
+                None => PreEncodedBatch::encode_with(&batch, compression),
+            }
+            .unwrap()
+            .unwrap();
+            writer.write_preencoded(&batch, Some(&encoded)).unwrap();
+        }
+        let source =
+            StagingDiskSource::open_first(&[path.as_path()], 0, writer.acknowledged_len()).unwrap();
+        let capture = StagingCapture {
+            memory: Vec::new(),
+            disk: vec![source],
+        };
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        for projection in [None, Some(vec![2])] {
+            let inner = staging_disk_plan(
+                table_schema(),
+                capture.disk.clone(),
+                &state,
+                projection.as_ref(),
+                &[],
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(StagingDiskScanExec {
+                inner,
+                topk_units: Vec::new(),
+            });
+            let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+            assert_eq!(ids(&batches), expected, "projection {projection:?}");
+        }
     }
 
     #[tokio::test]
