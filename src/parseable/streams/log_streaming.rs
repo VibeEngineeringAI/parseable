@@ -251,6 +251,7 @@ fn plan_ipc_bytes(plan: &StreamedLogPlan, layouts: &[StagedFileLayout]) -> usize
 /// Plans the row groups of a log conversion of `layouts` from their message
 /// headers: consecutive ranges of `max_rows` rows of the merged order, the
 /// last one shorter. `None` when the conversion is to use the merged reader.
+#[cfg(test)]
 pub(super) fn plan_streamed_log_row_groups(
     layouts: &[StagedFileLayout],
     time_partition: Option<&str>,
