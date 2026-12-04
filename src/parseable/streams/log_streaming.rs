@@ -64,6 +64,18 @@ const LOG_STREAMED_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// every one of them; such a group goes to the merged reader.
 const LOG_STREAMED_MAX_ROW_GROUPS_PER_MESSAGE: usize = 4;
 
+/// Maximum on-disk IPC bytes packed into a single planned range when a
+/// `row_group_bytes` cap is active, bounding per-worker encoded memory even
+/// when row widths jump mid-file.
+pub(super) const LOG_STREAMED_MAX_RANGE_IPC_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum combined on-disk IPC bytes encoded concurrently in one wave.
+const LOG_STREAMED_WAVE_MAX_IPC_BYTES: usize = 128 * 1024 * 1024;
+
+/// Flush pending encoded row groups before starting the next wave once the
+/// previous wave exceeds this estimated byte threshold.
+const LOG_STREAMED_PENDING_FLUSH_BYTES: usize = 64 * 1024 * 1024;
+
 const LOG_STREAMED_CONVERSION_VAR: &str = "LOG_STREAMED_CONVERSION";
 const LOG_STREAMED_ROW_GROUPS_IN_FLIGHT_VAR: &str = "LOG_STREAMED_ROW_GROUPS_IN_FLIGHT";
 
@@ -172,6 +184,69 @@ fn merged_batch_order(
     Some(order)
 }
 
+/// Estimates the target row count per planned range when `max_bytes` is set
+/// by sampling the first non-empty batch. Keeps row groups uniform (avoiding
+/// alternating full + tail-fragment row groups when `row_group_bytes` binds
+/// before `max_rows`) and keeps wide-row ranges bounded to ~1 row group.
+pub(super) fn estimate_streamed_range_max_rows(
+    layouts: &[StagedFileLayout],
+    max_rows: usize,
+    max_bytes: Option<usize>,
+    merged_columns: usize,
+    merged_row_bytes: usize,
+) -> usize {
+    let Some(max_bytes) = max_bytes else {
+        return max_rows;
+    };
+    let mut bytes_per_row = merged_row_bytes.max(1);
+    'sample: for layout in layouts {
+        if layout.has_dictionaries || layout.has_non_record_batch_messages {
+            continue;
+        }
+        // Sample the newest non-empty batch (the first batch in reverse order).
+        for (batch_idx, &(_, size, rows)) in layout.batches.iter().enumerate().rev() {
+            if rows == 0 || size > LOG_STREAMED_MAX_MESSAGE_BYTES {
+                continue;
+            }
+            if let Ok(mut reader) = layout.batch_reader([batch_idx], reverse_reader_buffer_bytes(1))
+                && let Some(Ok(batch)) = reader.next()
+                && batch.num_rows() > 0
+            {
+                bytes_per_row = log_batch_bytes_per_row(&batch, merged_columns, merged_row_bytes);
+                break 'sample;
+            }
+            break 'sample;
+        }
+    }
+    // Bound each range to at most `max(max_bytes, 64 MiB)` estimated adapted
+    // bytes: keeps production 128 MiB row groups uniform (no 189k + 73k tail
+    // splits) and prevents wide-row ranges from accumulating many 128 MiB row
+    // groups per worker, while leaving small byte-limit inputs (< 64 MiB)
+    // single-range so they cut identically to `LogRowGroupSource`.
+    let range_byte_cap = max_bytes.max(LOG_STREAMED_MAX_RANGE_IPC_BYTES);
+    max_rows.min((range_byte_cap / bytes_per_row.max(1)).max(1))
+}
+
+/// Proportional on-disk IPC bytes covered by `piece`.
+fn piece_ipc_bytes(piece: &StreamedLogPiece, layouts: &[StagedFileLayout]) -> usize {
+    let (_, size, total_rows) = layouts[piece.file].batches[piece.batch];
+    if total_rows == 0 || piece.rows == 0 {
+        return 0;
+    }
+    if piece.rows >= total_rows {
+        return size;
+    }
+    ((size as u128 * piece.rows as u128).div_ceil(total_rows as u128)) as usize
+}
+
+/// On-disk IPC bytes covered by a planned range.
+fn plan_ipc_bytes(plan: &StreamedLogPlan, layouts: &[StagedFileLayout]) -> usize {
+    plan.pieces
+        .iter()
+        .map(|piece| piece_ipc_bytes(piece, layouts))
+        .fold(0usize, usize::saturating_add)
+}
+
 /// Plans the row groups of a log conversion of `layouts` from their message
 /// headers: consecutive ranges of `max_rows` rows of the merged order, the
 /// last one shorter. `None` when the conversion is to use the merged reader.
@@ -180,12 +255,24 @@ pub(super) fn plan_streamed_log_row_groups(
     time_partition: Option<&str>,
     max_rows: usize,
 ) -> Option<Vec<StreamedLogPlan>> {
+    plan_streamed_log_row_groups_with_limits(layouts, time_partition, max_rows, None)
+}
+
+/// Plans streamed log row-group ranges with an optional per-range on-disk IPC
+/// byte cap (`max_range_ipc_bytes`).
+pub(super) fn plan_streamed_log_row_groups_with_limits(
+    layouts: &[StagedFileLayout],
+    time_partition: Option<&str>,
+    max_rows: usize,
+    max_range_ipc_bytes: Option<usize>,
+) -> Option<Vec<StreamedLogPlan>> {
     if max_rows == 0 || layouts.is_empty() || layouts.len() > LOG_STREAMED_MAX_FILES {
         return None;
     }
     let max_message_rows = max_rows.saturating_mul(LOG_STREAMED_MAX_ROW_GROUPS_PER_MESSAGE);
     for layout in layouts {
         if layout.has_dictionaries
+            || layout.has_non_record_batch_messages
             || layout.batches.iter().any(|&(_, size, rows)| {
                 size > LOG_STREAMED_MAX_MESSAGE_BYTES || rows > max_message_rows
             })
@@ -197,6 +284,7 @@ pub(super) fn plan_streamed_log_row_groups(
 
     let mut plans = Vec::new();
     let mut current = StreamedLogPlan::default();
+    let mut current_ipc_bytes = 0usize;
     for (file, batch, rows) in order {
         if rows == 0 {
             current.pieces.push(StreamedLogPiece {
@@ -207,18 +295,44 @@ pub(super) fn plan_streamed_log_row_groups(
             });
             continue;
         }
+        let batch_ipc_size = layouts[file].batches[batch].1;
         let mut offset = 0;
+        let mut touched_ranges = 0usize;
         while offset < rows {
-            if current.rows == max_rows {
+            let ipc_full = max_range_ipc_bytes
+                .is_some_and(|cap| current.rows > 0 && current_ipc_bytes >= cap);
+            if current.rows == max_rows || ipc_full {
                 plans.push(std::mem::take(&mut current));
+                current_ipc_bytes = 0;
             }
-            let taken = (rows - offset).min(max_rows - current.rows);
-            current.pieces.push(StreamedLogPiece {
+            let remaining_by_rows = max_rows - current.rows;
+            let remaining_by_ipc = match max_range_ipc_bytes {
+                Some(cap) if batch_ipc_size > 0 => {
+                    let avail = cap.saturating_sub(current_ipc_bytes);
+                    let fit = ((avail as u128 * rows as u128) / (batch_ipc_size as u128)) as usize;
+                    if fit == 0 && current.rows > 0 {
+                        plans.push(std::mem::take(&mut current));
+                        current_ipc_bytes = 0;
+                        continue;
+                    }
+                    fit.max(1)
+                }
+                _ => usize::MAX,
+            };
+            let taken = (rows - offset).min(remaining_by_rows).min(remaining_by_ipc);
+            touched_ranges += 1;
+            if touched_ranges > LOG_STREAMED_MAX_ROW_GROUPS_PER_MESSAGE {
+                return None;
+            }
+            let piece = StreamedLogPiece {
                 file,
                 batch,
                 offset,
                 rows: taken,
-            });
+            };
+            current_ipc_bytes =
+                current_ipc_bytes.saturating_add(piece_ipc_bytes(&piece, layouts));
+            current.pieces.push(piece);
             current.rows += taken;
             offset += taken;
         }
@@ -672,8 +786,33 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
         ..Default::default()
     };
     let mut pending: Vec<EncodedLogRowGroup> = Vec::new();
-    for (wave_index, wave) in plans.chunks(in_flight).enumerate() {
-        let first_plan = wave_index * in_flight;
+    let mut pending_ipc_bytes: usize = 0;
+    let mut cursor = 0usize;
+    while cursor < plans.len() {
+        let first_plan = cursor;
+        let mut wave_end = cursor;
+        let mut wave_ipc_bytes = 0usize;
+        while wave_end < plans.len() && (wave_end - cursor) < in_flight {
+            let next_bytes = plan_ipc_bytes(&plans[wave_end], layouts);
+            if wave_end > cursor
+                && wave_ipc_bytes.saturating_add(next_bytes) > LOG_STREAMED_WAVE_MAX_IPC_BYTES
+            {
+                break;
+            }
+            wave_ipc_bytes = wave_ipc_bytes.saturating_add(next_bytes);
+            wave_end += 1;
+        }
+        let wave = &plans[cursor..wave_end];
+        cursor = wave_end;
+
+        // When the pending wave already carries a large byte footprint, flush
+        // it before encoding the next wave so two oversized waves are never
+        // retained in memory at once.
+        if !pending.is_empty() && pending_ipc_bytes >= LOG_STREAMED_PENDING_FLUSH_BYTES {
+            let previous = std::mem::take(&mut pending);
+            timings.append_duration += append(&mut writer, previous)?;
+        }
+
         let encode = || {
             let started = Instant::now();
             let ranges = wave
@@ -697,6 +836,7 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
             pending.extend(range.row_groups);
             stats = merge_range_stats(stats, range.stats);
         }
+        pending_ipc_bytes = wave_ipc_bytes;
         if stats.is_none() {
             stats_dropped.store(true, Ordering::Relaxed);
         }

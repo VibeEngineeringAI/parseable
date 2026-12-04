@@ -114,6 +114,29 @@ pub(crate) struct StagedFileLayout {
     /// Whether the file has dictionary batches. Their record batches can only
     /// be decoded after them, in file order.
     pub(crate) has_dictionaries: bool,
+    /// Whether any message after the initial schema is not a `RecordBatch`
+    /// (for example, `DictionaryBatch`, `Tensor`, or a duplicate `Schema`).
+    /// Such files must go through the sequential merged reader so every
+    /// message is validated and decoded in order.
+    pub(crate) has_non_record_batch_messages: bool,
+}
+
+/// Whether an `io::Error` indicates corrupt/truncated Arrow IPC data rather
+/// than a transient OS/filesystem failure (such as `EMFILE`, `EINTR`, `EIO`).
+pub(crate) fn is_corrupt_ipc_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
+}
+
+/// Whether an `ArrowError` during IPC decode indicates corrupt data rather
+/// than a transient I/O failure.
+pub(crate) fn is_corrupt_ipc_arrow_error(err: &ArrowError) -> bool {
+    match err {
+        ArrowError::IoError(_, io_err) => is_corrupt_ipc_io_error(io_err),
+        _ => true,
+    }
 }
 
 impl StagedFileLayout {
@@ -431,11 +454,17 @@ impl MergedReverseRecordReader {
                     let (reader, layout) =
                         match reverse_reader_with_layout(file, read_buffer_bytes, path) {
                             Ok(r) => r,
-                            Err(err) => {
+                            Err(err) if is_corrupt_ipc_io_error(&err) => {
                                 error!(
                                     "Invalid file detected, ignoring it: {path:?}; error = {err}"
                                 );
                                 invalid_files.push(path.clone());
+                                continue;
+                            }
+                            Err(err) => {
+                                error!(
+                                    "Transient I/O error scanning file, retaining for retry: {path:?}; error = {err}"
+                                );
                                 continue;
                             }
                         };
@@ -3500,6 +3529,10 @@ fn reverse_reader_with_layout<T: Read + Seek>(
     let has_dictionaries = scanned
         .iter()
         .any(|msg| msg.header == MessageHeader::DictionaryBatch);
+    let has_non_record_batch_messages = scanned
+        .iter()
+        .skip(1)
+        .any(|msg| msg.header != MessageHeader::RecordBatch);
     let schema_range = (scanned[0].offset as u64, scanned[0].size);
     let batches = scanned
         .iter()
@@ -3536,6 +3569,7 @@ fn reverse_reader_with_layout<T: Read + Seek>(
         schema_range,
         batches,
         has_dictionaries,
+        has_non_record_batch_messages,
     };
     Ok((reader, layout))
 }

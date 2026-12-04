@@ -4584,10 +4584,20 @@ impl Stream {
             };
             let streamed = match (&record_reader, streamed_in_flight) {
                 (ConversionRecordReader::Reverse(reader), Some(in_flight)) => {
-                    log_streaming::plan_streamed_log_row_groups(
+                    let effective_max_rows = log_streaming::estimate_streamed_range_max_rows(
+                        &reader.layouts,
+                        max_rows,
+                        max_bytes,
+                        merged_columns,
+                        merged_row_bytes,
+                    );
+                    let max_range_ipc_bytes =
+                        max_bytes.map(|_| log_streaming::LOG_STREAMED_MAX_RANGE_IPC_BYTES);
+                    log_streaming::plan_streamed_log_row_groups_with_limits(
                         &reader.layouts,
                         time_partition.map(String::as_str),
-                        max_rows,
+                        effective_max_rows,
+                        max_range_ipc_bytes,
                     )
                     .map(|plans| (plans, reader.layouts.clone(), in_flight))
                 }
@@ -4963,14 +4973,20 @@ impl Stream {
         }
     }
 
-    /// Returns files whose Arrow bodies cannot be decoded completely.
+    /// Returns files whose Arrow bodies are structurally corrupt/truncated.
+    /// Transient filesystem/OS I/O errors leave healthy files on disk for retry.
     fn invalid_arrow_files(arrow_files: &[PathBuf]) -> Vec<PathBuf> {
+        use crate::parseable::staging::reader::{
+            is_corrupt_ipc_arrow_error, is_corrupt_ipc_io_error,
+        };
         arrow_files
             .iter()
             .filter_map(|path| {
                 let invalid = match File::open(path).and_then(get_reverse_reader) {
-                    Ok(mut reader) => reader.any(|batch| batch.is_err()),
-                    Err(_) => true,
+                    Ok(mut reader) => {
+                        reader.any(|batch| batch.as_ref().is_err_and(is_corrupt_ipc_arrow_error))
+                    }
+                    Err(err) => is_corrupt_ipc_io_error(&err),
                 };
                 invalid.then(|| path.clone())
             })

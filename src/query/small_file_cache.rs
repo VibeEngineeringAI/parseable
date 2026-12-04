@@ -79,10 +79,11 @@ const PINNED_MAX_COALESCE_SPAN: u64 = 4 * 1024 * 1024;
 /// Upper bound on simultaneously open per-reader pinned local FDs across
 /// concurrent scans, keeping `RLIMIT_NOFILE` headroom deterministic.
 const MAX_CONCURRENT_PINNED_FDS: usize = 256;
-/// Maximum number of idle pinned local FDs a single `RequestView` retains
-/// between non-overlapping readers of the same file. Active sibling readers
-/// always share an open handle via `Weak` even beyond this cap, and idle
-/// handles are evicted immediately if `PINNED_FD_SEMAPHORE` is saturated.
+/// Maximum number of idle pinned local FDs retained process-wide across all
+/// `RequestView`s between non-overlapping readers of the same file. Active
+/// sibling readers always share an open handle via `Weak` even beyond this cap,
+/// and ALL idle handles are reclaimed globally if `PINNED_FD_SEMAPHORE` is
+/// saturated, preventing cross-view permit deadlocks.
 const MAX_VIEW_RETAINED_PINNED_FDS: usize = 64;
 /// Upper bound on resident entries in the process-wide `PinnedMetadataCache`.
 const MAX_PINNED_META_ENTRIES: usize = 16_384;
@@ -92,6 +93,10 @@ const DEFAULT_PINNED_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024;
 
 static PINNED_FD_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PINNED_FDS)));
+static NEXT_REQUEST_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_IDLE_PINNED_FDS: LazyLock<
+    Mutex<std::collections::VecDeque<(u64, Arc<SharedPinnedLocalFile>)>>,
+> = LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
 
 fn pinned_metadata_cache_budget() -> usize {
     if let Some(parseable) = once_cell::sync::Lazy::get(&crate::parseable::PARSEABLE) {
@@ -352,13 +357,11 @@ impl CachedBody {
         let column_policy = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
         let offset_policy = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
 
-        // Always populate the bound metadata with `PageIndexPolicy::Optional`
-        // (ignoring `Skip` on miss) because `self.bytes` is already in RAM
-        // (0 extra I/O) and DataFusion's `load_page_index` can then short-circuit
-        // with 0 syscalls, 0 parses, and 0 clones on warm queries.
+        // Always populate the bound metadata with canonical options and
+        // `PageIndexPolicy::Optional` so no caller with partial column-stats
+        // skips can poison the cached metadata for other readers.
         let meta = match self.metadata.get_or_try_init(|| {
             let parsed = ParquetMetaDataReader::new()
-                .with_arrow_reader_options(options)
                 .with_column_index_policy(PageIndexPolicy::Optional)
                 .with_offset_index_policy(PageIndexPolicy::Optional)
                 .parse_and_finish(&self.bytes)?;
@@ -397,11 +400,10 @@ fn can_cache_metadata(options: Option<&ArrowReaderOptions>) -> bool {
         return true;
     };
     let meta = options.metadata_options();
-    meta.schema().is_none()
-        && meta.encoding_stats_as_mask()
-        && !meta.skip_column_stats(0)
-        && !meta.skip_encoding_stats(0)
-        && !meta.skip_size_stats(0)
+    // Cached entries always hold a canonical full footer parse (all stats kept,
+    // encoding stats as bitmask, no custom schema override). Any caller that
+    // accepts those canonical fields can reuse the cached footer safely.
+    meta.schema().is_none() && meta.encoding_stats_as_mask()
 }
 
 type Key = (usize, Path);
@@ -1163,18 +1165,20 @@ impl PinnedMetadataLru {
 }
 
 type InflightMetadataCell = Arc<tokio::sync::OnceCell<Arc<ParquetMetaData>>>;
+type InflightMetadataKey = (LocalFileFingerprint, u64, u64);
 
 /// Bounded process-wide metadata cache for `PinnedLocalFileReader` (large local
 /// and hot-tier Parquet files that bypass `ShardedCache`'s full-body storage).
 ///
 /// Keyed by `LocalFileFingerprint` `(dev, ino, size, mtime_sec, mtime_nsec)`,
 /// bounded by `parquet_metadata_cache_size`, singleflight-coalesced across
-/// concurrent byte-range partitions on cold misses, and invalidated on local
-/// path/prefix mutations and soft memory pressure relief.
+/// concurrent byte-range partitions on cold misses (isolated per invalidation
+/// epoch), and invalidated on local path/prefix mutations and soft memory
+/// pressure relief.
 #[derive(Debug)]
 struct PinnedMetadataCache {
     lru: Mutex<PinnedMetadataLru>,
-    inflight: Mutex<FxHashMap<LocalFileFingerprint, InflightMetadataCell>>,
+    inflight: Mutex<FxHashMap<InflightMetadataKey, InflightMetadataCell>>,
     local_path_epochs: [AtomicU64; LOCAL_PATH_EPOCH_STRIPES],
     prefix_epoch: AtomicU64,
     recent_prefix_invalidations: Mutex<std::collections::VecDeque<(u64, Option<PathBuf>)>>,
@@ -1190,8 +1194,8 @@ impl Default for PinnedMetadataCache {
 
 struct InflightMetadataCleanup<'a> {
     cache: &'a PinnedMetadataCache,
-    fp: LocalFileFingerprint,
-    cell: InflightMetadataCell,
+    key: InflightMetadataKey,
+    cell: Option<InflightMetadataCell>,
 }
 
 impl Drop for InflightMetadataCleanup<'_> {
@@ -1201,12 +1205,18 @@ impl Drop for InflightMetadataCleanup<'_> {
             .inflight
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let should_remove = inflight.get(&self.fp).is_some_and(|existing| {
-            Arc::ptr_eq(existing, &self.cell)
-                && (self.cell.initialized() || Arc::strong_count(&self.cell) == 2)
-        });
-        if should_remove {
-            inflight.remove(&self.fp);
+        if let Some(cell) = self.cell.take() {
+            let should_remove = inflight.get(&self.key).is_some_and(|existing| {
+                Arc::ptr_eq(existing, &cell)
+                    && (cell.initialized() || Arc::strong_count(&cell) == 2)
+            });
+            if should_remove {
+                inflight.remove(&self.key);
+            }
+            // Drop `cell` while still holding `inflight` so concurrent
+            // cancellations linearize on `strong_count` and never strand an
+            // empty cell in the map.
+            drop(cell);
         }
     }
 }
@@ -1307,17 +1317,13 @@ impl PinnedMetadataCache {
         inserted
     }
 
-    async fn parse_optional(
+    async fn parse_canonical_optional(
         &self,
-        file: Arc<std::fs::File>,
-        len: u64,
-        options: Option<&ArrowReaderOptions>,
+        shared: Arc<SharedPinnedLocalFile>,
     ) -> Result<Arc<ParquetMetaData>> {
-        let opts = options.cloned();
         let meta = tokio::task::spawn_blocking(move || {
-            let chunk_reader = PreadFileChunkReader { file, len };
+            let chunk_reader = PreadFileChunkReader { shared };
             ParquetMetaDataReader::new()
-                .with_arrow_reader_options(opts.as_ref())
                 .with_column_index_policy(PageIndexPolicy::Optional)
                 .with_offset_index_policy(PageIndexPolicy::Optional)
                 .parse_and_finish(&chunk_reader)
@@ -1334,38 +1340,40 @@ impl PinnedMetadataCache {
         &self,
         fp: LocalFileFingerprint,
         fs_path: &FsPath,
-        file: Arc<std::fs::File>,
-        len: u64,
-        options: Option<&ArrowReaderOptions>,
+        shared: Arc<SharedPinnedLocalFile>,
         budget: usize,
     ) -> Result<Arc<ParquetMetaData>> {
         if budget == 0 {
-            return self.parse_optional(file, len, options).await;
+            return self.parse_canonical_optional(shared).await;
         }
         if let Some(meta) = self.get(&fp) {
             return Ok(meta);
         }
+        let cleaned_path = path_clean::clean(fs_path);
+        let epoch_before = self.local_epoch_for(&cleaned_path);
+        let inflight_key = (fp, epoch_before.path_epoch, epoch_before.prefix_epoch);
+        let cell = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                inflight
+                    .entry(inflight_key)
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
+        };
         let cleanup = InflightMetadataCleanup {
             cache: self,
-            fp,
-            cell: {
-                let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-                Arc::clone(
-                    inflight
-                        .entry(fp)
-                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
-                )
-            },
+            key: inflight_key,
+            cell: Some(Arc::clone(&cell)),
         };
         let meta = cleanup
             .cell
+            .as_ref()
+            .expect("cleanup holds cell until Drop")
             .get_or_try_init(|| async {
                 if let Some(meta) = self.get(&fp) {
                     return Ok(meta);
                 }
-                let cleaned_path = path_clean::clean(fs_path);
-                let epoch_before = self.local_epoch_for(&cleaned_path);
-                let meta = self.parse_optional(file, len, options).await?;
+                let meta = self.parse_canonical_optional(shared).await?;
                 self.insert_with_epoch(fp, cleaned_path, Arc::clone(&meta), budget, epoch_before);
                 Ok::<_, ParquetError>(meta)
             })
@@ -1638,19 +1646,13 @@ enum LocalColdRead {
         fp: Option<LocalFileFingerprint>,
     },
     LargePinned {
-        file: Arc<std::fs::File>,
         size: u64,
-        fp: Option<LocalFileFingerprint>,
     },
 }
 
 enum LocalLoadResult {
     Cached(Arc<CachedBody>),
-    LargePinned {
-        file: Arc<std::fs::File>,
-        size: u64,
-        fp: Option<LocalFileFingerprint>,
-    },
+    LargePinned { size: u64 },
 }
 
 fn io_to_object_store_error(path: &Path, err: io::Error) -> object_store::Error {
@@ -1732,11 +1734,10 @@ async fn load_local_immutable(
         let size = meta.len();
         let fp = LocalFileFingerprint::from_metadata(&meta);
         if size > max_file_bytes {
-            return Ok(LocalColdRead::LargePinned {
-                file: Arc::new(file),
-                size,
-                fp,
-            });
+            // Drop `file` immediately so no unpermitted FD is ever held across
+            // the pinned-FD semaphore await in `get_or_open_pinned_local`.
+            drop(file);
+            return Ok(LocalColdRead::LargePinned { size });
         }
         // Reserve `size + 1` so `read_to_end`'s trailing EOF probe finds spare
         // capacity instead of doubling the Vec and memcpying the whole file.
@@ -1761,9 +1762,9 @@ async fn load_local_immutable(
     })?;
 
     match cold {
-        Ok(LocalColdRead::LargePinned { file, size, fp }) => {
+        Ok(LocalColdRead::LargePinned { size }) => {
             cache.remove(scope, &key);
-            Ok(LocalLoadResult::LargePinned { file, size, fp })
+            Ok(LocalLoadResult::LargePinned { size })
         }
         Ok(LocalColdRead::Small { bytes, fp }) => {
             let body = Arc::new(CachedBody::new_local(bytes, cleaned_fs_path, fp));
@@ -1800,13 +1801,12 @@ fn pread_exact(file: &std::fs::File, offset: u64, len: usize) -> io::Result<Byte
 }
 
 struct PreadFileChunkReader {
-    file: Arc<std::fs::File>,
-    len: u64,
+    shared: Arc<SharedPinnedLocalFile>,
 }
 
 impl Length for PreadFileChunkReader {
     fn len(&self) -> u64 {
-        self.len
+        self.shared.len
     }
 }
 
@@ -1815,6 +1815,7 @@ impl ChunkReader for PreadFileChunkReader {
 
     fn get_read(&self, start: u64) -> Result<Self::T> {
         let remaining = self
+            .shared
             .len
             .checked_sub(start)
             .ok_or_else(|| ParquetError::EOF("read start past EOF".into()))?;
@@ -1828,13 +1829,14 @@ impl ChunkReader for PreadFileChunkReader {
         let end = start
             .checked_add(length as u64)
             .ok_or_else(|| ParquetError::General("byte range overflow".into()))?;
-        if end > self.len {
+        if end > self.shared.len {
             return Err(ParquetError::EOF(format!(
                 "Expected to read {length} bytes at {start}, file length is {}",
-                self.len
+                self.shared.len
             )));
         }
-        pread_exact(&self.file, start, length).map_err(|e| ParquetError::External(Box::new(e)))
+        pread_exact(&self.shared.file, start, length)
+            .map_err(|e| ParquetError::External(Box::new(e)))
     }
 }
 
@@ -1937,9 +1939,9 @@ impl PinnedLocalFileReader {
         if len == 0 {
             return Ok(Bytes::new());
         }
-        let file = Arc::clone(&self.shared.file);
+        let shared = Arc::clone(&self.shared);
         let start = range.start;
-        tokio::task::spawn_blocking(move || pread_exact(&file, start, len))
+        tokio::task::spawn_blocking(move || pread_exact(&shared.file, start, len))
             .await
             .map_err(|e| ParquetError::External(Box::new(e)))?
             .map_err(|e| ParquetError::External(Box::new(e)))
@@ -1957,8 +1959,8 @@ impl PinnedLocalFileReader {
             total_bytes = total_bytes.saturating_add((range.end - range.start) as usize);
         }
         self.file_metrics.bytes_scanned.add(total_bytes);
-        let file = Arc::clone(&self.shared.file);
-        tokio::task::spawn_blocking(move || read_coalesced_ranges(&file, &ranges))
+        let shared = Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || read_coalesced_ranges(&shared.file, &ranges))
             .await
             .map_err(|e| ParquetError::External(Box::new(e)))?
             .map_err(|e| ParquetError::External(Box::new(e)))
@@ -1970,11 +1972,10 @@ impl PinnedLocalFileReader {
     ) -> Result<Arc<ParquetMetaData>> {
         ensure_local_invalidation_hook_registered();
         if !can_cache_metadata(options) {
-            let file = Arc::clone(&self.shared.file);
-            let len = self.shared.len;
+            let shared = Arc::clone(&self.shared);
             let opts = options.cloned();
             let meta = tokio::task::spawn_blocking(move || {
-                let chunk_reader = PreadFileChunkReader { file, len };
+                let chunk_reader = PreadFileChunkReader { shared };
                 ParquetMetaDataReader::new()
                     .with_arrow_reader_options(opts.as_ref())
                     .parse_and_finish(&chunk_reader)
@@ -1992,28 +1993,31 @@ impl PinnedLocalFileReader {
         let column_policy = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
         let offset_policy = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
 
-        // Populate metadata once with `PageIndexPolicy::Optional` (matching
-        // `CachedBody::get_or_parse_metadata`) so initial footer reads,
-        // `load_page_index`, sibling byte-range partitions, auxiliary bloom
-        // readers, and subsequent queries hit in O(1) with 0 disk I/O,
+        // Populate metadata once with canonical `PageIndexPolicy::Optional`
+        // (matching `CachedBody::get_or_parse_metadata`) so initial footer
+        // reads, `load_page_index`, sibling byte-range partitions, auxiliary
+        // bloom readers, and subsequent queries hit in O(1) with 0 disk I/O,
         // 0 `spawn_blocking`, and 0 Thrift parses.
         let meta = if let Some(cached) = &self.cached_metadata {
             Arc::clone(cached)
         } else {
-            let loaded = if let Some(fp) = self.shared.fp {
+            #[cfg(unix)]
+            let cache_fp = self.shared.fp;
+            #[cfg(not(unix))]
+            let cache_fp: Option<LocalFileFingerprint> = None;
+
+            let loaded = if let Some(fp) = cache_fp {
                 self.metadata_cache
                     .get_or_load(
                         fp,
                         &self.shared.fs_path,
-                        Arc::clone(&self.shared.file),
-                        self.shared.len,
-                        options,
+                        Arc::clone(&self.shared),
                         self.metadata_budget,
                     )
                     .await?
             } else {
                 self.metadata_cache
-                    .parse_optional(Arc::clone(&self.shared.file), self.shared.len, options)
+                    .parse_canonical_optional(Arc::clone(&self.shared))
                     .await?
             };
             self.cached_metadata = Some(Arc::clone(&loaded));
@@ -2026,11 +2030,10 @@ impl PinnedLocalFileReader {
             return Ok(meta);
         }
         // Required index absent in file: let ParquetMetaDataReader emit its exact error.
-        let file = Arc::clone(&self.shared.file);
-        let len = self.shared.len;
+        let shared = Arc::clone(&self.shared);
         let opts = options.cloned();
         let res = tokio::task::spawn_blocking(move || {
-            let chunk_reader = PreadFileChunkReader { file, len };
+            let chunk_reader = PreadFileChunkReader { shared };
             ParquetMetaDataReader::new()
                 .with_arrow_reader_options(opts.as_ref())
                 .parse_and_finish(&chunk_reader)
@@ -2144,23 +2147,16 @@ impl std::error::Error for SharedIoError {
     }
 }
 
-#[derive(Debug)]
-struct PinnedLocalEntry {
-    weak: std::sync::Weak<SharedPinnedLocalFile>,
-    retained: Option<Arc<SharedPinnedLocalFile>>,
-}
-
 #[derive(Debug, Default)]
 struct PinnedLocalCache {
-    entries: HashMap<Key, PinnedLocalEntry>,
-    retained_order: std::collections::VecDeque<Key>,
+    entries: HashMap<Key, std::sync::Weak<SharedPinnedLocalFile>>,
     inflight: HashMap<Key, InflightPinnedFileCell>,
 }
 
 struct InflightPinnedFileCleanup<'a> {
     view: &'a RequestView,
     key: Key,
-    cell: InflightPinnedFileCell,
+    cell: Option<InflightPinnedFileCell>,
 }
 
 impl Drop for InflightPinnedFileCleanup<'_> {
@@ -2170,18 +2166,25 @@ impl Drop for InflightPinnedFileCleanup<'_> {
             .pinned_files
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let should_remove = state.inflight.get(&self.key).is_some_and(|existing| {
-            Arc::ptr_eq(existing, &self.cell)
-                && (self.cell.initialized() || Arc::strong_count(&self.cell) == 2)
-        });
-        if should_remove {
-            state.inflight.remove(&self.key);
+        if let Some(cell) = self.cell.take() {
+            let should_remove = state.inflight.get(&self.key).is_some_and(|existing| {
+                Arc::ptr_eq(existing, &cell)
+                    && (cell.initialized() || Arc::strong_count(&cell) == 2)
+            });
+            if should_remove {
+                state.inflight.remove(&self.key);
+            }
+            // Drop `cell` while holding `pinned_files` so concurrent
+            // cancellations linearize on `strong_count` and never strand an
+            // empty cell.
+            drop(cell);
         }
     }
 }
 
 #[derive(Debug)]
 pub(super) struct RequestView {
+    view_id: u64,
     files: Mutex<HashMap<Key, Arc<tokio::sync::OnceCell<Loaded>>>>,
     /// Shares one opened inode-pinned local `Arc<std::fs::File>` (and its
     /// single FD semaphore permit) across sibling byte-range partitions and
@@ -2301,6 +2304,7 @@ impl RequestView {
 
     fn with_capacity(trust_immutable: bool, capacity: &'static ViewCapacity) -> Self {
         Self {
+            view_id: NEXT_REQUEST_VIEW_ID.fetch_add(1, Ordering::Relaxed),
             files: Mutex::default(),
             pinned_files: Mutex::default(),
             pinned_fingerprints: Mutex::default(),
@@ -2370,77 +2374,52 @@ impl RequestView {
         }
     }
 
-    fn evict_idle_pinned_files(&self) {
-        let mut evicted = Vec::new();
-        {
-            let mut state = self
-                .pinned_files
+    fn evict_global_idle_pinned_files() {
+        let evicted = {
+            let mut global = GLOBAL_IDLE_PINNED_FDS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut still_active = std::collections::VecDeque::new();
-            while let Some(key) = state.retained_order.pop_front() {
-                let Some(entry) = state.entries.get_mut(&key) else {
-                    continue;
-                };
-                let is_idle = entry
-                    .retained
-                    .as_ref()
-                    .is_some_and(|arc| Arc::strong_count(arc) == 1);
-                if is_idle {
-                    if let Some(rel) = entry.retained.take() {
-                        evicted.push(rel);
-                    }
-                    state.entries.remove(&key);
-                } else if entry.retained.is_some() {
-                    still_active.push_back(key);
-                }
-            }
-            state.retained_order = still_active;
-        }
+            std::mem::take(&mut *global)
+        };
         drop(evicted);
     }
 
     fn store_pinned_local(&self, key: Key, shared: Arc<SharedPinnedLocalFile>) {
-        let mut evicted = Vec::new();
         {
             let mut state = self
                 .pinned_files
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let weak = Arc::downgrade(&shared);
-            if let Some(old) = state.entries.insert(
-                key.clone(),
-                PinnedLocalEntry {
-                    weak,
-                    retained: Some(shared),
-                },
-            ) && let Some(old_retained) = old.retained
-            {
-                evicted.push(old_retained);
+            state.entries.insert(key, Arc::downgrade(&shared));
+            if state.entries.len() > MAX_VIEW_RETAINED_PINNED_FDS {
+                state.entries.retain(|_, weak| weak.strong_count() > 0);
             }
-            state.retained_order.push_back(key);
-            while state.retained_order.len() > MAX_VIEW_RETAINED_PINNED_FDS {
-                let Some(oldest_key) = state.retained_order.pop_front() else {
-                    break;
-                };
-                if let Some(entry) = state.entries.get_mut(&oldest_key) {
-                    if let Some(rel) = entry.retained.take() {
+        }
+        // Only retain idle handles when permit headroom exists; cap globally
+        // across all views so no combination of concurrent views can exhaust
+        // `PINNED_FD_SEMAPHORE`.
+        if PINNED_FD_SEMAPHORE.available_permits() > 0 {
+            let mut evicted = Vec::new();
+            {
+                let mut global = GLOBAL_IDLE_PINNED_FDS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                global.push_back((self.view_id, shared));
+                while global.len() > MAX_VIEW_RETAINED_PINNED_FDS {
+                    if let Some((_, rel)) = global.pop_front() {
                         evicted.push(rel);
-                    }
-                    if entry.weak.strong_count() == 0 {
-                        state.entries.remove(&oldest_key);
                     }
                 }
             }
+            drop(evicted);
         }
-        drop(evicted);
     }
 
     async fn acquire_pinned_fd_permit(&self) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
         match Arc::clone(&PINNED_FD_SEMAPHORE).try_acquire_owned() {
             Ok(permit) => Ok(permit),
             Err(tokio::sync::TryAcquireError::NoPermits) => {
-                self.evict_idle_pinned_files();
+                Self::evict_global_idle_pinned_files();
                 match Arc::clone(&PINNED_FD_SEMAPHORE).try_acquire_owned() {
                     Ok(permit) => Ok(permit),
                     Err(tokio::sync::TryAcquireError::NoPermits) => {
@@ -2464,97 +2443,135 @@ impl RequestView {
         &self,
         key: &Key,
         fs_path: PathBuf,
-        preopened: Option<(Arc<std::fs::File>, u64, Option<LocalFileFingerprint>)>,
     ) -> Result<Arc<SharedPinnedLocalFile>> {
-        let cell = {
-            let mut state = self
-                .pinned_files
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = state.entries.get(key)
-                && let Some(shared) = entry.weak.upgrade()
-            {
-                return Ok(shared);
-            }
-            state.entries.remove(key);
-            Arc::clone(
-                state
-                    .inflight
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
-            )
-        };
-        let cleanup = InflightPinnedFileCleanup {
-            view: self,
-            key: key.clone(),
-            cell,
-        };
-        let loaded = cleanup
-            .cell
-            .get_or_init(|| async {
-                {
-                    let state = self
-                        .pinned_files
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if let Some(entry) = state.entries.get(key)
-                        && let Some(shared) = entry.weak.upgrade()
-                    {
-                        return Ok(shared);
-                    }
+        // On non-Unix platforms `pread_exact` uses `try_clone` + `seek`, which
+        // shares the kernel file offset across clones; never share a single FD
+        // across concurrent readers there.
+        #[cfg(not(unix))]
+        {
+            let _ = key;
+            let permit = self
+                .acquire_pinned_fd_permit()
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
+            let cleaned_path = path_clean::clean(&fs_path);
+            let open_path = cleaned_path.clone();
+            let (file, len, fp) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let file = std::fs::File::open(&open_path)?;
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "local parquet path is not a regular file",
+                    ));
                 }
-                let permit = match self.acquire_pinned_fd_permit().await {
-                    Ok(permit) => permit,
-                    Err(err) => return Err(Arc::new(err)),
-                };
-                let cleaned_path = path_clean::clean(&fs_path);
-                let opened = match preopened {
-                    Some((file, len, fp)) => Ok((file, len, fp)),
-                    None => {
-                        let open_path = cleaned_path.clone();
-                        match tokio::task::spawn_blocking(move || -> io::Result<_> {
-                            let file = std::fs::File::open(&open_path)?;
-                            let meta = file.metadata()?;
-                            if !meta.is_file() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "local parquet path is not a regular file",
-                                ));
-                            }
-                            let len = meta.len();
-                            let fp = LocalFileFingerprint::from_metadata(&meta);
-                            Ok((Arc::new(file), len, fp))
-                        })
-                        .await
+                let len = meta.len();
+                let fp = LocalFileFingerprint::from_metadata(&meta);
+                Ok((Arc::new(file), len, fp))
+            })
+            .await
+            .map_err(|e| ParquetError::External(Box::new(e)))?
+            .map_err(|e| ParquetError::External(Box::new(e)))?;
+            #[cfg(test)]
+            self.pinned_open_count.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::new(SharedPinnedLocalFile {
+                file,
+                _fd_permit: permit,
+                len,
+                fp,
+                fs_path: cleaned_path,
+            }));
+        }
+
+        #[cfg(unix)]
+        {
+            let cell = {
+                let mut state = self
+                    .pinned_files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(weak) = state.entries.get(key)
+                    && let Some(shared) = weak.upgrade()
+                {
+                    return Ok(shared);
+                }
+                state.entries.remove(key);
+                Arc::clone(
+                    state
+                        .inflight
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+                )
+            };
+            let cleanup = InflightPinnedFileCleanup {
+                view: self,
+                key: key.clone(),
+                cell: Some(Arc::clone(&cell)),
+            };
+            let loaded = cleanup
+                .cell
+                .as_ref()
+                .expect("cleanup holds cell until Drop")
+                .get_or_init(|| async {
+                    {
+                        let state = self
+                            .pinned_files
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(weak) = state.entries.get(key)
+                            && let Some(shared) = weak.upgrade()
                         {
-                            Ok(res) => res,
-                            Err(err) => Err(io::Error::other(err)),
+                            return Ok(shared);
                         }
                     }
-                };
-                match opened {
-                    Ok((file, len, fp)) => {
-                        #[cfg(test)]
-                        self.pinned_open_count.fetch_add(1, Ordering::Relaxed);
-                        let shared = Arc::new(SharedPinnedLocalFile {
-                            file,
-                            _fd_permit: permit,
-                            len,
-                            fp,
-                            fs_path: cleaned_path,
-                        });
-                        self.store_pinned_local(key.clone(), Arc::clone(&shared));
-                        Ok(shared)
+                    let permit = match self.acquire_pinned_fd_permit().await {
+                        Ok(permit) => permit,
+                        Err(err) => return Err(Arc::new(err)),
+                    };
+                    let cleaned_path = path_clean::clean(&fs_path);
+                    let open_path = cleaned_path.clone();
+                    let opened = match tokio::task::spawn_blocking(move || -> io::Result<_> {
+                        let file = std::fs::File::open(&open_path)?;
+                        let meta = file.metadata()?;
+                        if !meta.is_file() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "local parquet path is not a regular file",
+                            ));
+                        }
+                        let len = meta.len();
+                        let fp = LocalFileFingerprint::from_metadata(&meta);
+                        Ok((Arc::new(file), len, fp))
+                    })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => Err(io::Error::other(err)),
+                    };
+                    match opened {
+                        Ok((file, len, fp)) => {
+                            #[cfg(test)]
+                            self.pinned_open_count.fetch_add(1, Ordering::Relaxed);
+                            let shared = Arc::new(SharedPinnedLocalFile {
+                                file,
+                                _fd_permit: permit,
+                                len,
+                                fp,
+                                fs_path: cleaned_path,
+                            });
+                            self.store_pinned_local(key.clone(), Arc::clone(&shared));
+                            Ok(shared)
+                        }
+                        Err(err) => Err(Arc::new(err)),
                     }
-                    Err(err) => Err(Arc::new(err)),
-                }
-            })
-            .await;
-        match loaded {
-            Ok(shared) => Ok(Arc::clone(shared)),
-            Err(err) => Err(ParquetError::External(Box::new(SharedIoError(Arc::clone(
-                err,
-            ))))),
+                })
+                .await;
+            match loaded {
+                Ok(shared) => Ok(Arc::clone(shared)),
+                Err(err) => Err(ParquetError::External(Box::new(SharedIoError(Arc::clone(
+                    err,
+                ))))),
+            }
         }
     }
 }
@@ -2573,6 +2590,22 @@ impl Drop for RequestView {
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner),
         ));
+        let mut evicted = Vec::new();
+        {
+            let mut global = GLOBAL_IDLE_PINNED_FDS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut kept = std::collections::VecDeque::with_capacity(global.len());
+            while let Some((id, handle)) = global.pop_front() {
+                if id == self.view_id {
+                    evicted.push(handle);
+                } else {
+                    kept.push_back((id, handle));
+                }
+            }
+            *global = kept;
+        }
+        drop(evicted);
         drop(std::mem::take(
             self.files.get_mut().unwrap_or_else(PoisonError::into_inner),
         ));
@@ -2752,13 +2785,9 @@ async fn load_planned_local(
                         Ok((size, ViewBody::PinnedLocal))
                     }
                 }
-                Ok(LocalLoadResult::LargePinned { file, size, fp }) => {
+                Ok(LocalLoadResult::LargePinned { size }) => {
                     match view
-                        .get_or_open_pinned_local(
-                            &key,
-                            fs_path.to_path_buf(),
-                            Some((file, size, fp)),
-                        )
+                        .get_or_open_pinned_local(&key, fs_path.to_path_buf())
                         .await
                     {
                         Ok(shared) => {
@@ -3047,7 +3076,7 @@ impl Reader {
             Some(shared) => shared,
             None => {
                 self.view
-                    .get_or_open_pinned_local(&key, fs_path, None)
+                    .get_or_open_pinned_local(&key, fs_path)
                     .await?
             }
         };
@@ -6503,7 +6532,7 @@ mod phase3_track3b_tests {
             let p = dir.path().join(format!("many-{i}.parquet"));
             std::fs::write(&p, &bytes).unwrap();
             let key = (1003, Path::from(format!("file:///many-{i}.parquet")));
-            let shared = view.get_or_open_pinned_local(&key, p, None).await.unwrap();
+            let shared = view.get_or_open_pinned_local(&key, p).await.unwrap();
             assert_eq!(shared.len, bytes.len() as u64);
             drop(shared);
             let held = permits_before - PINNED_FD_SEMAPHORE.available_permits();
