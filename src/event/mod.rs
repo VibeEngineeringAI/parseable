@@ -17,12 +17,18 @@
 *
 */
 
-pub mod format;
+pub use parseable_event_format::{
+    DEFAULT_TIMESTAMP_KEY, Event, FORMAT_KEY, FORMAT_VERIFY_KEY, SOURCE_IP_KEY, USER_AGENT_KEY,
+    format, get_schema_key,
+};
 
-use arrow_array::RecordBatch;
+#[cfg(test)]
+mod format_integration_tests;
+
 use arrow_schema::{ArrowError, Field, Fields, Schema, SchemaRef};
+use chrono::NaiveDateTime;
 use itertools::Itertools;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 
@@ -31,54 +37,22 @@ use tracing::{info_span, instrument};
 use self::error::EventError;
 use crate::{
     LOCK_EXPECT,
-    handlers::TelemetryType,
     metadata::{LogStreamMetadata, update_stats},
     metrics::{increment_events_ingested_by_date, increment_events_ingested_size_by_date},
     parseable::{DEFAULT_TENANT, PARSEABLE, StagingError, StreamNotFound, StreamRef},
     storage::StreamType,
     tenants::TenantNotFound,
 };
-use chrono::NaiveDateTime;
-use std::collections::HashMap;
 
-pub use parseable_common::DEFAULT_TIMESTAMP_KEY;
-pub const USER_AGENT_KEY: &str = "p_user_agent";
-pub const SOURCE_IP_KEY: &str = "p_src_ip";
-pub const FORMAT_KEY: &str = "p_format";
-pub const FORMAT_VERIFY_KEY: &str = "p_format_verified";
-
-#[derive(Clone)]
-pub struct Event {
-    pub stream_name: String,
-    pub rb: RecordBatch,
-    pub origin_format: &'static str,
-    pub origin_size: u64,
-    pub is_first_event: bool,
-    pub parsed_timestamp: NaiveDateTime,
-    pub time_partition: Option<String>,
-    pub custom_partition_values: HashMap<String, String>,
-    pub stream_type: StreamType,
-    pub telemetry_type: TelemetryType,
-    pub tenant_id: Option<String>,
-}
-
-// Events holds the schema related to a each event for a single log stream
-impl Event {
+/// Server-side ingestion methods on [`Event`] (staging, schema commit, stats, live tail).
+pub trait EventIngestExt: Sized {
     /// Processes the event, holding user-defined streams to the configured
     /// dataset field limit.
-    pub fn process(self) -> Result<(), EventError> {
-        let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
-        self.process_on_stream(&stream)
-    }
-
+    fn process(self) -> Result<(), EventError>;
     /// Processes the event on an already-resolved stream handle, holding
     /// user-defined streams to the configured dataset field limit without
     /// re-looking up the stream in `PARSEABLE.streams`.
-    pub fn process_on_stream(self, stream: &StreamRef) -> Result<(), EventError> {
-        let limit = PARSEABLE.options.dataset_fields_allowed_limit;
-        self.process_with_field_limit_on_stream(stream, limit, true)
-    }
-
+    fn process_on_stream(self, stream: &StreamRef) -> Result<(), EventError>;
     /// Processes the event without enforcing the dataset field limit.
     ///
     /// For connector ingestion (such as Kafka), which commits source offsets
@@ -88,77 +62,147 @@ impl Event {
     /// Also used for events whose schemas were already checked and committed
     /// together with `commit_ingested_schemas`, so that a request yielding
     /// several events cannot fail on the limit after some were staged.
-    pub fn process_without_field_limit(self) -> Result<(), EventError> {
+    fn process_without_field_limit(self) -> Result<(), EventError>;
+    /// Like `process_without_field_limit`, using an already-resolved stream
+    /// handle instead of re-looking up `PARSEABLE.streams`.
+    fn process_without_field_limit_on_stream(self, stream: &StreamRef) -> Result<(), EventError>;
+    fn stage_without_observers(self) -> Result<(), EventError>;
+    /// Prepares `self` on a CPU thread for `PreparedEventPush::push_async`:
+    /// computes the push key, checks and commits schema updates, and
+    /// pre-encodes the IPC batch so the caller can release its Rayon worker
+    /// before entering the stream's `PushQueue`.
+    fn prepare_for_async_push_on_stream(
+        self,
+        stream: &StreamRef,
+        field_limit: usize,
+    ) -> Result<PreparedEventPush, EventError>;
+    /// Prepares an event whose schema key and IPC bytes were already computed
+    /// on a CPU thread, performing only in-memory schema checks on the caller
+    /// and deferring any rare `stage_schema_file` disk write to `push_async`.
+    fn prepare_preencoded_for_async_push_on_stream(
+        self,
+        stream: &StreamRef,
+        field_limit: usize,
+        key: String,
+        preencoded: Option<crate::parseable::staging::writer::PreEncodedBatch>,
+    ) -> Result<PreparedEventPush, EventError>;
+    fn process_with_field_limit_on_stream(
+        self,
+        stream: &StreamRef,
+        field_limit: usize,
+        observers: bool,
+    ) -> Result<(), EventError>;
+    fn observe(&self, size: u64, num_rows: usize, timestamp: NaiveDateTime);
+    fn process_unchecked(&self) -> Result<(), EventError>;
+    fn process_unchecked_on_stream(&self, stream: &StreamRef) -> Result<(), EventError>;
+}
+
+/// Server-side ingestion methods on [`format::json::PartitionedEvents`].
+pub trait PartitionedEventsIngestExt {
+    fn process(self) -> Result<(), EventError>;
+}
+
+impl PartitionedEventsIngestExt for format::json::PartitionedEvents {
+    fn process(self) -> Result<(), EventError> {
+        let mut totals = format::json::DateTotals::default();
+        let result = self.process_with(
+            |event| event.clone().stage_without_observers(),
+            |event, offset, size, timestamp| {
+                totals.add(event, size, timestamp);
+                crate::livetail::LIVETAIL.process_row(
+                    event.tenant_id.as_deref(),
+                    &event.stream_name,
+                    &event.rb,
+                    offset,
+                );
+            },
+        );
+        for (_, event, size, rows, timestamp) in totals.into_entries() {
+            event.observe(size, rows, timestamp);
+        }
+        result
+    }
+}
+
+fn compute_push_key(event: &Event) -> String {
+    let mut key = get_schema_key(&event.rb.schema().fields);
+    if event.time_partition.is_some() {
+        let parsed_timestamp_to_min = event.parsed_timestamp.format("%Y%m%dT%H%M").to_string();
+        key.push_str(&parsed_timestamp_to_min);
+    }
+
+    if !event.custom_partition_values.is_empty() {
+        for (k, v) in event.custom_partition_values.iter().sorted_by_key(|v| v.0) {
+            let _ = write!(key, "&{k}={v}");
+        }
+    }
+    key
+}
+
+fn commit_schema_on_stream(
+    event: &Event,
+    stream: &StreamRef,
+    field_limit: usize,
+) -> Result<bool, EventError> {
+    // User ingestion is held to the given field limit; internal
+    // streams have fixed schemas and are exempt.
+    if event.stream_type == StreamType::UserDefined {
+        commit_ingested_schema(
+            &event.stream_name,
+            &stream.metadata,
+            &event.rb.schema(),
+            field_limit,
+            event.is_first_event,
+        )
+    } else if event.is_first_event {
+        commit_schema_to_metadata(&stream.metadata, &event.rb.schema())?;
+        Ok(!stream.get_static_schema_flag())
+    } else {
+        Ok(false)
+    }
+}
+
+// Events holds the schema related to a each event for a single log stream
+impl EventIngestExt for Event {
+    /// Processes the event, holding user-defined streams to the configured
+    /// dataset field limit.
+    fn process(self) -> Result<(), EventError> {
+        let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
+        self.process_on_stream(&stream)
+    }
+
+    /// Processes the event on an already-resolved stream handle, holding
+    /// user-defined streams to the configured dataset field limit without
+    /// re-looking up the stream in `PARSEABLE.streams`.
+    fn process_on_stream(self, stream: &StreamRef) -> Result<(), EventError> {
+        let limit = PARSEABLE.options.dataset_fields_allowed_limit;
+        self.process_with_field_limit_on_stream(stream, limit, true)
+    }
+
+    /// Processes the event without enforcing the dataset field limit.
+    fn process_without_field_limit(self) -> Result<(), EventError> {
         let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
         self.process_without_field_limit_on_stream(&stream)
     }
 
     /// Like `process_without_field_limit`, using an already-resolved stream
     /// handle instead of re-looking up `PARSEABLE.streams`.
-    pub fn process_without_field_limit_on_stream(
-        self,
-        stream: &StreamRef,
-    ) -> Result<(), EventError> {
+    fn process_without_field_limit_on_stream(self, stream: &StreamRef) -> Result<(), EventError> {
         self.process_with_field_limit_on_stream(stream, usize::MAX, true)
     }
 
-    pub(crate) fn stage_without_observers(self) -> Result<(), EventError> {
+    fn stage_without_observers(self) -> Result<(), EventError> {
         let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
         self.process_with_field_limit_on_stream(&stream, usize::MAX, false)
     }
 
-    fn compute_push_key(&self) -> String {
-        let mut key = get_schema_key(&self.rb.schema().fields);
-        if self.time_partition.is_some() {
-            let parsed_timestamp_to_min = self.parsed_timestamp.format("%Y%m%dT%H%M").to_string();
-            key.push_str(&parsed_timestamp_to_min);
-        }
-
-        if !self.custom_partition_values.is_empty() {
-            for (k, v) in self.custom_partition_values.iter().sorted_by_key(|v| v.0) {
-                let _ = write!(key, "&{k}={v}");
-            }
-        }
-        key
-    }
-
-    fn commit_schema_on_stream(
-        &self,
-        stream: &StreamRef,
-        field_limit: usize,
-    ) -> Result<bool, EventError> {
-        // User ingestion is held to the given field limit; internal
-        // streams have fixed schemas and are exempt.
-        if self.stream_type == StreamType::UserDefined {
-            // `commit_ingested_schema` already returns `false` for static
-            // schemas, so a `true` return implies `!static_schema_flag`
-            // without an extra `metadata.read()` lock.
-            commit_ingested_schema(
-                &self.stream_name,
-                &stream.metadata,
-                &self.rb.schema(),
-                field_limit,
-                self.is_first_event,
-            )
-        } else if self.is_first_event {
-            commit_schema_to_metadata(&stream.metadata, &self.rb.schema())?;
-            Ok(!stream.get_static_schema_flag())
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Prepares `self` on a CPU thread for `PreparedEventPush::push_async`:
-    /// computes the push key, checks and commits schema updates, and
-    /// pre-encodes the IPC batch so the caller can release its Rayon worker
-    /// before entering the stream's `PushQueue`.
-    pub(crate) fn prepare_for_async_push_on_stream(
+    fn prepare_for_async_push_on_stream(
         self,
         stream: &StreamRef,
         field_limit: usize,
     ) -> Result<PreparedEventPush, EventError> {
-        let key = self.compute_push_key();
-        let stage_schema = self.commit_schema_on_stream(stream, field_limit)?;
+        let key = compute_push_key(&self);
+        let stage_schema = commit_schema_on_stream(&self, stream, field_limit)?;
         if stage_schema {
             stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
         }
@@ -171,17 +215,14 @@ impl Event {
         })
     }
 
-    /// Prepares an event whose schema key and IPC bytes were already computed
-    /// on a CPU thread, performing only in-memory schema checks on the caller
-    /// and deferring any rare `stage_schema_file` disk write to `push_async`.
-    pub(crate) fn prepare_preencoded_for_async_push_on_stream(
+    fn prepare_preencoded_for_async_push_on_stream(
         self,
         stream: &StreamRef,
         field_limit: usize,
         key: String,
         preencoded: Option<crate::parseable::staging::writer::PreEncodedBatch>,
     ) -> Result<PreparedEventPush, EventError> {
-        let needs_stage_schema_file = self.commit_schema_on_stream(stream, field_limit)?;
+        let needs_stage_schema_file = commit_schema_on_stream(&self, stream, field_limit)?;
         Ok(PreparedEventPush {
             event: self,
             key,
@@ -201,14 +242,14 @@ impl Event {
         )
     )]
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub fn process_with_field_limit_on_stream(
+    fn process_with_field_limit_on_stream(
         self,
         stream: &StreamRef,
         field_limit: usize,
         observers: bool,
     ) -> Result<(), EventError> {
-        let key = self.compute_push_key();
-        let stage_schema = self.commit_schema_on_stream(stream, field_limit)?;
+        let key = compute_push_key(&self);
+        let stage_schema = commit_schema_on_stream(&self, stream, field_limit)?;
         if stage_schema {
             stream.stage_schema_file(stream.get_schema().as_ref().clone())?;
         }
@@ -232,7 +273,7 @@ impl Event {
         Ok(())
     }
 
-    pub(crate) fn observe(&self, size: u64, num_rows: usize, timestamp: NaiveDateTime) {
+    fn observe(&self, size: u64, num_rows: usize, timestamp: NaiveDateTime) {
         let tenant = self.tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         update_stats(
             &self.stream_name,
@@ -249,12 +290,12 @@ impl Event {
         increment_events_ingested_size_by_date(size, &date_string, self.telemetry_type, tenant);
     }
 
-    pub fn process_unchecked(&self) -> Result<(), EventError> {
+    fn process_unchecked(&self) -> Result<(), EventError> {
         let stream = PARSEABLE.get_or_create_stream(&self.stream_name, &self.tenant_id);
         self.process_unchecked_on_stream(&stream)
     }
 
-    pub fn process_unchecked_on_stream(&self, stream: &StreamRef) -> Result<(), EventError> {
+    fn process_unchecked_on_stream(&self, stream: &StreamRef) -> Result<(), EventError> {
         let key = get_schema_key(&self.rb.schema().fields);
 
         stream.push(
@@ -272,7 +313,7 @@ impl Event {
 /// An ingested `Event` whose schema check and optional IPC pre-encoding have
 /// completed on a CPU thread and is ready to be awaited on `Stream::push_async`
 /// without holding a Rayon worker thread.
-pub(crate) struct PreparedEventPush {
+pub struct PreparedEventPush {
     event: Event,
     key: String,
     preencoded: Option<crate::parseable::staging::writer::PreEncodedBatch>,
@@ -319,93 +360,6 @@ impl PreparedEventPush {
         }
         Ok(())
     }
-}
-
-/// Key of the staging writer, and so of the Arrow file, a batch is appended to.
-///
-/// An Arrow IPC file declares one schema, so the key covers field names *and*
-/// types: a batch whose field has another type must not be appended to a file
-/// whose header declares the old one. Every name and type is framed, so
-/// `["ab", "c"]` and `["a", "bc"]` differ: `0xFF` never occurs in a UTF-8 name,
-/// and `DataType`'s hash is length-prefixed where it is variable.
-///
-/// The key is the first dot-separated component of a staged file name and is
-/// opaque everywhere else: discovery goes by extension and grouping by the
-/// rest of the name, so files named by an older key are still converted.
-/// Nullability, metadata and field order are not part of the key; the writer
-/// compares the exact schema before reusing a file (`Writer::push_disk_ref`).
-pub fn get_schema_key(fields: &[Arc<Field>]) -> String {
-    use std::hash::Hash;
-
-    #[inline]
-    fn hash_field(hasher: &mut xxhash_rust::xxh3::Xxh3, field: &Field) {
-        hasher.update(field.name().as_bytes());
-        hasher.update(&[0xFF]);
-        field.data_type().hash(hasher);
-        hasher.update(&[0xFE]);
-    }
-
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    if fields
-        .windows(2)
-        .all(|pair| pair[0].name() <= pair[1].name())
-    {
-        for field in fields {
-            hash_field(&mut hasher, field);
-        }
-    } else if fields[1..]
-        .windows(2)
-        .all(|pair| pair[0].name() <= pair[1].name())
-    {
-        // Common ingested-batch layout (`add_parseable_fields`): `p_timestamp`
-        // prepended to already-sorted body fields. Insert `fields[0]` before
-        // any equal name in `fields[1..]` to preserve stable sort order.
-        let insert_at = fields[1..].partition_point(|f| f.name() < fields[0].name());
-        for field in &fields[1..1 + insert_at] {
-            hash_field(&mut hasher, field);
-        }
-        hash_field(&mut hasher, &fields[0]);
-        for field in &fields[1 + insert_at..] {
-            hash_field(&mut hasher, field);
-        }
-    } else {
-        const STACK_SORT_LIMIT: usize = 128;
-        if fields.len() <= STACK_SORT_LIMIT {
-            let mut order = [0u16; STACK_SORT_LIMIT];
-            let order = &mut order[..fields.len()];
-            for (idx, slot) in order.iter_mut().enumerate() {
-                *slot = idx as u16;
-            }
-            order.sort_unstable_by(|&a, &b| {
-                fields[a as usize]
-                    .name()
-                    .cmp(fields[b as usize].name())
-                    .then_with(|| a.cmp(&b))
-            });
-            for &idx in order.iter() {
-                hash_field(&mut hasher, &fields[idx as usize]);
-            }
-        } else {
-            let mut order: Vec<usize> = (0..fields.len()).collect();
-            order.sort_unstable_by(|&a, &b| {
-                fields[a]
-                    .name()
-                    .cmp(fields[b].name())
-                    .then_with(|| a.cmp(&b))
-            });
-            for idx in order {
-                hash_field(&mut hasher, &fields[idx]);
-            }
-        }
-    }
-    let hash = hasher.digest();
-    let mut hex = [0; 16];
-    hex::encode_to_slice(hash.to_be_bytes(), &mut hex).expect("a u64 fits in 16 hex digits");
-    // Match LowerHex: omit leading zeroes, retaining one digit for zero.
-    let first = (hash.leading_zeros() / 4).min(15) as usize;
-    str::from_utf8(&hex[first..])
-        .expect("ASCII hex digits")
-        .to_owned()
 }
 
 pub fn commit_schema(
@@ -684,6 +638,7 @@ pub mod error {
 
 #[cfg(test)]
 mod tests {
+    use crate::event::EventIngestExt;
     use std::{
         collections::HashMap,
         fmt::Debug,
@@ -1055,6 +1010,7 @@ mod tests {
     fn header_fields_left_out_are_counted_per_stream() {
         use crate::{handlers::TelemetryType, parseable::DEFAULT_TENANT, storage::StreamType};
 
+        crate::parseable::register_ingest_metrics_hooks();
         let name = "header-fields-counted";
         let schema = metadata(vec![
             p_timestamp(),

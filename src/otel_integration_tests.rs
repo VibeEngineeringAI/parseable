@@ -639,7 +639,7 @@ mod metrics_hooks {
 
     #[test]
     fn logs_collected_metric_counts_only_converted_requests() {
-        crate::parseable::register_otel_metrics_hooks();
+        crate::parseable::register_ingest_metrics_hooks();
         let tenant = "flatten-limit-metric-tenant";
         let before = logs_collected(tenant);
         // Fails on the third record, after the scopes of the first resource were converted
@@ -673,7 +673,7 @@ mod metrics_hooks {
             ],
         };
 
-        crate::parseable::register_otel_metrics_hooks();
+        crate::parseable::register_ingest_metrics_hooks();
         let before = logs_collected(tenant);
         assert!(matches!(
             flatten_otel_logs(&logs, tenant, &mut byte_limit(4096)),

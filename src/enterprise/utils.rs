@@ -29,7 +29,7 @@ use crate::{
     catalog::{Snapshot, manifest::File, snapshot},
     event,
     parseable::PARSEABLE,
-    query::{PartialTimeFilter, stream_schema_provider::ManifestExt},
+    query::{PartialTimeFilter, PartialTimeFilterExt, stream_schema_provider::ManifestExt},
     storage::{ObjectStorageError, ObjectStoreFormat},
     utils::time::TimeRange,
 };

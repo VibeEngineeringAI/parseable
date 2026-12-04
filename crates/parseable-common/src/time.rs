@@ -16,7 +16,70 @@
  *
  */
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike, Utc};
+use std::ops::Bound;
+
+use chrono::{
+    DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike, Utc,
+};
+
+/// A single-sided or exact bound on a stream's partition timestamp column.
+#[derive(Debug, Clone)]
+pub enum PartialTimeFilter {
+    Low(Bound<NaiveDateTime>),
+    High(Bound<NaiveDateTime>),
+    Eq(NaiveDateTime),
+}
+
+/// Extracts `date=YYYY-MM-DD/hour=HH/minute=MM` from an object-store or local
+/// partition path without regex compilation or heap allocation.
+pub fn extract_datetime(path: &str) -> Option<NaiveDateTime> {
+    const NEEDLE: &[u8] = b"date=";
+    // "date=YYYY-MM-DD/hour=HH/minute=MM" -> 33 bytes
+    const SEG_LEN: usize = 33;
+
+    let bytes = path.as_bytes();
+    let mut pos = 0;
+    while pos + SEG_LEN <= bytes.len() {
+        let rel = bytes[pos..]
+            .windows(NEEDLE.len())
+            .position(|w| w == NEEDLE)?;
+        let start = pos + rel;
+        if start + SEG_LEN > bytes.len() {
+            return None;
+        }
+        let seg = &bytes[start..start + SEG_LEN];
+        if seg[9] == b'-'
+            && seg[12] == b'-'
+            && &seg[15..21] == b"/hour="
+            && &seg[23..31] == b"/minute="
+            && let (Some(year), Some(month), Some(day), Some(hour), Some(minute)) = (
+                parse_u32_digits(&seg[5..9]),
+                parse_u32_digits(&seg[10..12]),
+                parse_u32_digits(&seg[13..15]),
+                parse_u32_digits(&seg[21..23]),
+                parse_u32_digits(&seg[31..33]),
+            )
+        {
+            let date = NaiveDate::from_ymd_opt(year as i32, month, day)?;
+            let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+            return Some(NaiveDateTime::new(date, time));
+        }
+        pos = start + NEEDLE.len();
+    }
+    None
+}
+
+#[inline]
+fn parse_u32_digits(bytes: &[u8]) -> Option<u32> {
+    let mut value: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(b - b'0');
+    }
+    Some(value)
+}
 
 pub const DATE_BIN_EPOCH_ANCHOR: &str = "1970-01-01 00:00:00+00";
 
@@ -1367,5 +1430,30 @@ mod tests {
         assert_eq!(range.end.minute(), 0);
         assert_eq!(range.start.hour(), 12);
         assert_eq!(range.end.hour(), 13);
+    }
+
+    #[test]
+    fn extract_datetime_matches_partition_paths_and_handles_edge_cases() {
+        let dt = extract_datetime("stream/date=2025-03-14/hour=09/minute=05/file.parquet").unwrap();
+        assert_eq!(
+            dt,
+            NaiveDate::from_ymd_opt(2025, 3, 14)
+                .unwrap()
+                .and_hms_opt(9, 5, 0)
+                .unwrap()
+        );
+        // Skips an earlier malformed `date=` prefix and matches the valid segment.
+        let dt2 = extract_datetime("date=bad/stream/date=2025-12-31/hour=23/minute=59/x").unwrap();
+        assert_eq!(
+            dt2,
+            NaiveDate::from_ymd_opt(2025, 12, 31)
+                .unwrap()
+                .and_hms_opt(23, 59, 0)
+                .unwrap()
+        );
+        // Invalid calendar date/time returns None (matches regex + chrono behavior).
+        assert!(extract_datetime("date=2025-02-30/hour=10/minute=00").is_none());
+        assert!(extract_datetime("date=2025-03-14/hour=24/minute=00").is_none());
+        assert!(extract_datetime("no-partition-here").is_none());
     }
 }

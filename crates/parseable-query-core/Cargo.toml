@@ -1,0 +1,62 @@
+[package]
+name = "parseable-query-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+parseable-common = { path = "../parseable-common" }
+anyhow = { version = "1.0", features = ["backtrace"] }
+# `test-support` fixtures only.
+chrono = { version = "0.4", optional = true }
+arrow-array = "59.2.0"
+arrow-schema = { version = "59.3.0", features = ["serde"] }
+arrow-select = "59.3.0"
+bytes = "1.11"
+dashmap = "6.2.1"
+datafusion = "55.0.0"
+futures = "0.3.32"
+futures-util = "0.3.32"
+memchr = "2"
+num_cpus = "1.15"
+object_store = "0.13.2"
+once_cell = "1.20"
+parquet = "59.3.0"
+path-clean = "1.0.1"
+regex = "1.12.2"
+rustc-hash = "2.1.2"
+# `test-support` fixtures only.
+tempfile = { version = "3.20.0", optional = true }
+tokio = { version = "^1.52.3", default-features = false, features = [
+    "macros",
+    "sync",
+    "rt-multi-thread",
+    "time",
+] }
+tracing = "0.1.44"
+url = "2.4.0"
+xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
+
+[dev-dependencies]
+async-trait = "0.1.92"
+chrono = "0.4"
+object_store = { version = "0.13.2", features = ["aws"] }
+tempfile = "3.20.0"
+tokio = { version = "^1.52.3", default-features = false, features = [
+    "sync",
+    "macros",
+    "fs",
+    "net",
+    "rt-multi-thread",
+    "time",
+] }
+
+[features]
+# Test hooks (parse/open counters, cache introspection, test-only loaders)
+# for the server's own integration tests. Strictly additive: enabling it only
+# adds counters and accessors; it never swaps a production code path.
+test-support = ["dep:chrono", "dep:tempfile"]

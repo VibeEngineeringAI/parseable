@@ -23,7 +23,7 @@ pub mod cpu_pool;
 pub mod disk;
 pub mod error;
 pub mod header_parsing;
-pub mod human_size;
+pub use parseable_hottier::human_size;
 pub use parseable_json as json;
 #[cfg(test)]
 mod json_extractor_tests;
@@ -48,36 +48,14 @@ use actix_web::dev::ServiceRequest;
 use actix_web::http::header::{HeaderMap, HeaderName, HeaderValue};
 use actix_web::{FromRequest, HttpMessage, HttpRequest};
 use actix_web_httpauth::extractors::basic::BasicAuth;
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use once_cell::sync::Lazy;
-use regex::Regex;
-
-/// Compiled once at startup; reused for every `extract_datetime` call.
-/// Recompiling per call was the hot-path bottleneck for hot-tier work-list
-/// construction (~50μs per call * 100k+ files per tick).
-static PARTITION_DATETIME_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"date=(\d{4}-\d{2}-\d{2})/hour=(\d{2})/minute=(\d{2})")
-        .expect("partition datetime regex is valid")
-});
+use chrono::Utc;
 use sha2::{Digest, Sha256};
+
+pub use parseable_common::time::extract_datetime;
 
 pub fn get_node_id() -> String {
     let now = Utc::now().to_rfc3339();
     get_hash(&now).to_string().split_at(15).0.to_string()
-}
-
-pub fn extract_datetime(path: &str) -> Option<NaiveDateTime> {
-    if let Some(caps) = PARTITION_DATETIME_RE.captures(path) {
-        let date_str = caps.get(1)?.as_str();
-        let hour_str = caps.get(2)?.as_str();
-        let minute_str = caps.get(3)?.as_str();
-
-        let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
-        let time = NaiveTime::parse_from_str(&format!("{hour_str}:{minute_str}"), "%H:%M").ok()?;
-        Some(NaiveDateTime::new(date, time))
-    } else {
-        None
-    }
 }
 
 pub fn mutate_request_with_tenant(req: &mut ServiceRequest) {

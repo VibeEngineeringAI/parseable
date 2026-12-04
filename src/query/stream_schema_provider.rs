@@ -472,7 +472,7 @@ impl SmallFileCacheSettings {
         } else {
             super::small_file_cache::LocalValidationMode::Stat
         };
-        let budget = super::small_file_cache::effective_small_file_cache_budget(
+        let budget = super::effective_small_file_cache_budget(
             PARSEABLE.options.small_file_cache_size,
             PARSEABLE.options.query_memory_pool_size,
             mode,
@@ -764,6 +764,7 @@ async fn parquet_scan_plan_with_small_file_cache(
         )
         .await?;
     let plan = if let Some((store, cache_policy)) = cache_install {
+        super::ensure_small_file_cache_wired();
         super::small_file_cache::install_with_policy(
             plan,
             store,
@@ -2581,79 +2582,8 @@ fn split_ipc_messages_by_bytes(
     chunks
 }
 
-pub(crate) type CertifiedTimeBounds = Option<(i64, i64)>;
-pub(crate) type StagingTopKUnit = (CertifiedTimeBounds, Arc<dyn ExecutionPlan>);
+pub(crate) use parseable_query_core::staging_scan::{CertifiedTimeBounds, StagingDiskScanExec};
 type StagingTopKMessageSlice = (CertifiedTimeBounds, Vec<(u64, usize)>);
-
-/// Leaf wrapper over a parallel `StreamingTable` staging-disk scan that also
-/// exposes chronologically sliced, `p_timestamp`-bounded single-partition plans
-/// to `ProgressiveTopKRule`. Non-TopK queries execute `inner` directly with zero
-/// overhead; `ORDER BY p_timestamp DESC/ASC LIMIT N` splits into bounded slices
-/// so the newest slice fills the TopK threshold and prunes older slices unopened.
-#[derive(Debug)]
-pub(crate) struct StagingDiskScanExec {
-    inner: Arc<dyn ExecutionPlan>,
-    topk_units: Vec<StagingTopKUnit>,
-}
-
-impl StagingDiskScanExec {
-    pub(crate) fn topk_units(&self) -> &[StagingTopKUnit] {
-        &self.topk_units
-    }
-}
-
-impl DisplayAs for StagingDiskScanExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "StagingDiskScanExec: topk_units={}",
-            self.topk_units.len()
-        )
-    }
-}
-
-impl ExecutionPlan for StagingDiskScanExec {
-    fn name(&self) -> &str {
-        "StagingDiskScanExec"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.inner.properties()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(
-            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-        ) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Internal(
-                "StagingDiskScanExec does not accept children".to_string(),
-            ));
-        }
-        Ok(self)
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        self.inner.execute(partition, context)
-    }
-}
 
 /// Groups newest-first indexed IPC messages into contiguous chronological slices
 /// (starting with small newest slices so `ORDER BY p_timestamp DESC LIMIT N`
@@ -3433,7 +3363,7 @@ async fn staging_disk_plan(
                 .await?;
                 topk_units.push((bounds, plan));
             }
-            sub_plans.push(Arc::new(StagingDiskScanExec { inner, topk_units }));
+            sub_plans.push(Arc::new(StagingDiskScanExec::new(inner, topk_units)));
         } else {
             sub_plans.push(inner);
         }
@@ -4608,15 +4538,15 @@ impl datafusion::execution::RecordBatchStream for ReversedStagingMemoryStream {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum PartialTimeFilter {
-    Low(Bound<NaiveDateTime>),
-    High(Bound<NaiveDateTime>),
-    Eq(NaiveDateTime),
+pub use parseable_common::time::PartialTimeFilter;
+
+pub trait PartialTimeFilterExt: Sized {
+    fn try_from_expr(expr: &Expr, time_partition: &Option<String>) -> Option<Self>;
+    fn binary_expr(&self, left: Expr) -> Expr;
 }
 
-impl PartialTimeFilter {
-    pub fn try_from_expr(expr: &Expr, time_partition: &Option<String>) -> Option<Self> {
+impl PartialTimeFilterExt for PartialTimeFilter {
+    fn try_from_expr(expr: &Expr, time_partition: &Option<String>) -> Option<Self> {
         let Expr::BinaryExpr(binexpr) = expr else {
             return None;
         };
@@ -4646,7 +4576,7 @@ impl PartialTimeFilter {
         Some(value)
     }
 
-    pub fn binary_expr(&self, left: Expr) -> Expr {
+    fn binary_expr(&self, left: Expr) -> Expr {
         let (op, right) = match self {
             PartialTimeFilter::Low(Bound::Excluded(time)) => {
                 (Operator::Gt, time.and_utc().timestamp_millis())
@@ -6632,10 +6562,8 @@ mod staging_disk_tests {
             .await
             .unwrap()
             .unwrap();
-            let plan: Arc<dyn ExecutionPlan> = Arc::new(StagingDiskScanExec {
-                inner,
-                topk_units: Vec::new(),
-            });
+            let plan: Arc<dyn ExecutionPlan> =
+                Arc::new(StagingDiskScanExec::new(inner, Vec::new()));
             let batches = collect(plan, ctx.task_ctx()).await.unwrap();
             assert_eq!(ids(&batches), expected, "projection {projection:?}");
         }

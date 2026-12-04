@@ -4733,9 +4733,6 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "async-trait",
- "aws-config",
- "aws-msk-iam-sasl-signer",
- "aws-types",
  "base64 0.22.1",
  "brotli",
  "byteorder",
@@ -4783,10 +4780,15 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "parquet",
+ "parseable-catalog",
  "parseable-common",
+ "parseable-connectors",
+ "parseable-event-format",
+ "parseable-hottier",
  "parseable-json",
  "parseable-otel",
  "parseable-promql",
+ "parseable-query-core",
  "parseable-staging",
  "parseable-test-util",
  "path-clean",
@@ -4798,7 +4800,6 @@ dependencies = [
  "prost",
  "rand 0.8.6",
  "rayon",
- "rdkafka",
  "regex",
  "relative-path 2.0.1",
  "reqwest 0.12.28",
@@ -4806,7 +4807,6 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pemfile",
- "sasl2-sys",
  "semver",
  "serde",
  "serde_json",
@@ -4844,6 +4844,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "parseable-catalog"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "chrono",
+ "datafusion-common",
+ "parquet",
+ "parseable-common",
+ "rayon",
+ "relative-path 2.0.1",
+ "serde",
+ "serde_json",
+ "serde_repr",
+ "tempfile",
+ "thiserror 2.0.17",
+ "tokio",
+ "tracing",
+ "ulid",
+ "zstd",
+]
+
+[[package]]
 name = "parseable-common"
 version = "3.2.5"
 dependencies = [
@@ -4852,6 +4877,82 @@ dependencies = [
  "rstest",
  "serde",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "parseable-connectors"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-config",
+ "aws-msk-iam-sasl-signer",
+ "aws-types",
+ "clap",
+ "futures-util",
+ "humantime",
+ "once_cell",
+ "parseable-common",
+ "prometheus",
+ "rand 0.8.6",
+ "rdkafka",
+ "sasl2-sys",
+ "serde",
+ "thiserror 2.0.17",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "parseable-event-format"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "arrow-array",
+ "arrow-json",
+ "arrow-schema",
+ "chrono",
+ "hex",
+ "hotpath",
+ "itertools 0.15.0",
+ "once_cell",
+ "parseable-common",
+ "parseable-json",
+ "parseable-otel",
+ "parseable-staging",
+ "parseable-test-util",
+ "proptest",
+ "rayon",
+ "regex",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+ "tracing",
+ "xxhash-rust",
+ "zmij",
+]
+
+[[package]]
+name = "parseable-hottier"
+version = "3.2.5"
+dependencies = [
+ "chrono",
+ "futures",
+ "human-size",
+ "indexmap",
+ "parseable-catalog",
+ "parseable-common",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.17",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4907,6 +5008,37 @@ dependencies = [
  "regex",
  "serde_json",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "parseable-query-core"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "datafusion",
+ "futures",
+ "futures-util",
+ "memchr",
+ "num_cpus",
+ "object_store",
+ "once_cell",
+ "parquet",
+ "parseable-common",
+ "path-clean",
+ "regex",
+ "rustc-hash",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "xxhash-rust",
 ]
 
 [[package]]

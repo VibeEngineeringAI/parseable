@@ -478,43 +478,7 @@ impl StreamInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
-pub enum StreamType {
-    #[default]
-    UserDefined,
-    Internal,
-}
-
-impl std::str::FromStr for StreamType {
-    type Err = String;
-
-    fn from_str(stream_type: &str) -> Result<Self, Self::Err> {
-        match stream_type {
-            "UserDefined" => Ok(Self::UserDefined),
-            "Internal" => Ok(Self::Internal),
-            t => Err(format!("Unexpected stream type: {t}")),
-        }
-    }
-}
-
-#[allow(
-    clippy::fallible_impl_from,
-    reason = "legacy public API kept for downstream compatibility; prefer FromStr"
-)]
-impl From<&str> for StreamType {
-    fn from(stream_type: &str) -> Self {
-        stream_type.parse().unwrap_or_else(|e| panic!("{e}"))
-    }
-}
-
-impl std::fmt::Display for StreamType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StreamType::UserDefined => write!(f, "UserDefined"),
-            StreamType::Internal => write!(f, "Internal"),
-        }
-    }
-}
+pub use parseable_common::StreamType;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Owner {

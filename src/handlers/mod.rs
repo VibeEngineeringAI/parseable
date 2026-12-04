@@ -43,7 +43,7 @@ pub const DATASET_TAG_KEY: &str = "x-p-dataset-tag";
 pub const DATASET_TAGS_KEY: &str = "x-p-dataset-tags";
 pub const DATASET_LABELS_KEY: &str = "x-p-dataset-labels";
 pub const INFER_TIMESTAMP_KEY: &str = "x-p-infer-timestamp";
-pub const TENANT_ID: &str = "x-p-tenant";
+pub use parseable_common::{TENANT_ID_HEADER as TENANT_ID, TelemetryType};
 const COOKIE_AGE_DAYS: usize = 7;
 const SESSION_COOKIE_NAME: &str = "session";
 const USER_COOKIE_NAME: &str = "username";
@@ -58,39 +58,6 @@ pub const KINESIS_REQUEST_ID_KEY: &str = "x-amz-firehose-request-id";
 // constants for content type values
 pub const CONTENT_TYPE_JSON: &str = "application/json";
 pub const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum TelemetryType {
-    #[default]
-    Logs,
-    Metrics,
-    Traces,
-    Events,
-}
-
-impl From<&str> for TelemetryType {
-    fn from(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "logs" => TelemetryType::Logs,
-            "metrics" => TelemetryType::Metrics,
-            "traces" => TelemetryType::Traces,
-            "events" => TelemetryType::Events,
-            _ => TelemetryType::Logs,
-        }
-    }
-}
-
-impl Display for TelemetryType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            TelemetryType::Logs => "logs",
-            TelemetryType::Metrics => "metrics",
-            TelemetryType::Traces => "traces",
-            TelemetryType::Events => "events",
-        })
-    }
-}
 
 /// Tag for categorizing datasets/streams by observability domain
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
