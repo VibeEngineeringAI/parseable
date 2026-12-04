@@ -4908,6 +4908,7 @@ dependencies = [
  "vergen-gitcl",
  "webpki-roots",
  "xxhash-rust",
+ "zmij",
  "zstd",
 ]
 

@@ -564,23 +564,54 @@ impl<R: Read + Seek> MessageRangeReader<R> {
 
         self.positioned = false;
         self.reader.seek(SeekFrom::Start(lowest_offset))?;
-        read_ipc_exact(&mut self.reader, &mut buf[..total])?;
 
-        // `buf[..total]` now holds the ranges in ascending file-offset order:
-        // `[range_{end-1}, ..., range_{next_index}, current_range]`.
-        // Reversing each individual block and then reversing the whole slice
-        // puts the blocks into `[current_range, range_{next_index}, ..., range_{end-1}]`
-        // order while keeping every block's internal bytes intact.
-        let mut pos = 0usize;
-        for &(_, size) in self.ranges[self.next_index..end_index].iter().rev() {
-            if size > 0 {
-                buf[pos..pos + size].reverse();
-                pos += size;
+        if total <= buf.len() - total {
+            // The upper tail of `buf` is disjoint from `buf[..total]`, so read
+            // the ascending on-disk span there and copy each block forward once
+            // into `buf[..total]` in requested order (no byte-reversal pass and
+            // no extra allocation).
+            let src_base = buf.len() - total;
+            read_ipc_exact(&mut self.reader, &mut buf[src_base..])?;
+            let mut dst = 0usize;
+            let mut src_end = buf.len();
+            let cur_start = src_end - self.remaining;
+            buf.copy_within(cur_start..src_end, dst);
+            dst += self.remaining;
+            src_end = cur_start;
+            for &(_, size) in &self.ranges[self.next_index..end_index] {
+                if size > 0 {
+                    let src_start = src_end - size;
+                    buf.copy_within(src_start..src_end, dst);
+                    dst += size;
+                    src_end = src_start;
+                }
+            }
+            debug_assert_eq!(dst, total);
+            debug_assert_eq!(src_end, src_base);
+        } else {
+            read_ipc_exact(&mut self.reader, &mut buf[..total])?;
+            if count == 2 {
+                // Exactly two non-empty blocks: `[other, current_range]`.
+                // `rotate_left` reorders them via forward block copies in place.
+                buf[..total].rotate_left(total - self.remaining);
+            } else {
+                // `buf[..total]` now holds the ranges in ascending file-offset order:
+                // `[range_{end-1}, ..., range_{next_index}, current_range]`.
+                // Reversing each individual block and then reversing the whole slice
+                // puts the blocks into `[current_range, range_{next_index}, ..., range_{end-1}]`
+                // order while keeping every block's internal bytes intact.
+                let mut pos = 0usize;
+                for &(_, size) in self.ranges[self.next_index..end_index].iter().rev() {
+                    if size > 0 {
+                        buf[pos..pos + size].reverse();
+                        pos += size;
+                    }
+                }
+                buf[pos..pos + self.remaining].reverse();
+                debug_assert_eq!(pos + self.remaining, total);
+                buf[..total].reverse();
             }
         }
-        buf[pos..pos + self.remaining].reverse();
-        debug_assert_eq!(pos + self.remaining, total);
-        buf[..total].reverse();
 
         self.next_index = end_index;
         self.remaining = 0;
@@ -682,12 +713,18 @@ fn scan_complete_messages<T: Read + Seek>(
     let mut saw_retain_boundary = retain_from == 0;
     let mut message_count = 0usize;
     let mut small_streak = 0usize;
+    let mut metadata_buf = Vec::new();
 
     loop {
         let remaining = file_len.saturating_sub(offset as u64);
         // A relative seek keeps the buffered bytes when the next header is
         // already among them.
-        match scan_message_with_rows(&mut reader, remaining, BufReader::seek_relative) {
+        match scan_message_with_rows(
+            &mut reader,
+            remaining,
+            &mut metadata_buf,
+            BufReader::seek_relative,
+        ) {
             Ok(Some((header, size, rows))) => {
                 let next_offset = offset.checked_add(size).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Arrow message size overflow")
@@ -3366,7 +3403,8 @@ fn find_limit_and_type(
     reader: &mut (impl Read + Seek),
     remaining_bytes: u64,
 ) -> Result<Option<(MessageHeader, usize)>, io::Error> {
-    scan_message_with_rows(reader, remaining_bytes, |reader, by| {
+    let mut metadata_buf = Vec::new();
+    scan_message_with_rows(reader, remaining_bytes, &mut metadata_buf, |reader, by| {
         reader.seek(SeekFrom::Current(by)).map(drop)
     })
     .map(|opt| opt.map(|(header, size, _)| (header, size)))
@@ -3374,10 +3412,12 @@ fn find_limit_and_type(
 
 /// Reads one IPC message header and skips its body with `skip`. Returns the
 /// message type, its padded byte length, and (for `RecordBatch`) its declared
-/// row count.
+/// row count. Reuses `metadata_buf` across messages to avoid per-message heap
+/// allocations while scanning a file.
 fn scan_message_with_rows<R: Read>(
     reader: &mut R,
     remaining_bytes: u64,
+    metadata_buf: &mut Vec<u8>,
     skip: impl FnOnce(&mut R, i64) -> io::Result<()>,
 ) -> Result<Option<(MessageHeader, usize, Option<usize>)>, io::Error> {
     let mut size = 0;
@@ -3411,11 +3451,11 @@ fn scan_message_with_rows<R: Read>(
         ));
     }
 
-    let mut message = vec![0u8; metadata_size];
-    reader.read_exact(&mut message)?;
+    metadata_buf.resize(metadata_size, 0);
+    reader.read_exact(&mut metadata_buf[..metadata_size])?;
     size += metadata_size;
 
-    let message = root_as_message(&message).map_err(|err| {
+    let message = root_as_message(&metadata_buf[..metadata_size]).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Invalid Arrow IPC message: {err}"),
@@ -4292,9 +4332,44 @@ mod tests {
 
         // Truncated backing file must fail closed with InvalidData (never EOF).
         let truncated = &data[..220];
-        let mut trunc_reader = MessageRangeReader::new(Cursor::new(truncated), ranges);
+        let mut trunc_reader = MessageRangeReader::new(Cursor::new(truncated), ranges.clone());
         let err = trunc_reader.read(&mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Exercise the upper-half single-copy path (`2 * total <= buf.len()`).
+        let counting_half = CountingReader {
+            inner: Cursor::new(data.as_slice()),
+            reads: 0,
+            seeks: 0,
+        };
+        let mut half_reader = MessageRangeReader::new(counting_half, ranges.clone());
+        let mut big_out = vec![0xAAu8; expected.len() * 2];
+        let n = half_reader.read(&mut big_out).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(&big_out[..n], expected.as_slice());
+        assert_eq!(half_reader.read(&mut big_out).unwrap(), 0);
+        assert_eq!(half_reader.reader.reads, 1);
+        assert_eq!(half_reader.reader.seeks, 1);
+
+        // Exercise the 2-block `rotate_left` path (`count == 2` and `2 * total > buf.len()`),
+        // including an intervening empty range.
+        let two_ranges = vec![(150, 100), (150, 0), (0, 150)];
+        let mut expected_two = Vec::new();
+        expected_two.extend_from_slice(&data[150..250]);
+        expected_two.extend_from_slice(&data[0..150]);
+        let counting_two = CountingReader {
+            inner: Cursor::new(data.as_slice()),
+            reads: 0,
+            seeks: 0,
+        };
+        let mut two_reader = MessageRangeReader::new(counting_two, two_ranges);
+        let mut tight_out = vec![0u8; 260];
+        let n = two_reader.read(&mut tight_out).unwrap();
+        assert_eq!(n, expected_two.len());
+        assert_eq!(&tight_out[..n], expected_two.as_slice());
+        assert_eq!(two_reader.read(&mut tight_out).unwrap(), 0);
+        assert_eq!(two_reader.reader.reads, 1);
+        assert_eq!(two_reader.reader.seeks, 1);
     }
 
     #[test]

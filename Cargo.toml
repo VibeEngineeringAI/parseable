@@ -86,6 +86,7 @@ erased-serde = "=0.3.16"
 serde = { version = "1.0.228", features = ["rc", "derive"] }
 serde_json = "1.0.150"
 serde_repr = "0.1.20"
+zmij = "1.0"
 
 # Async and Runtime
 async-trait = "0.1.92"
