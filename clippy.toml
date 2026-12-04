@@ -1,0 +1,15 @@
+# Clippy configuration; lint levels live in Cargo.toml's [lints.clippy].
+msrv = "1.94.0"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+# Largest future today is ~10 KiB (all features); 8192 would flag 12 sites.
+future-size-threshold = 16384
+# Largest variant-size gap today is under 104 bytes (clippy default: 200).
+enum-variant-size-threshold = 128
+# Only applies where a module opts into clippy::too_many_lines.
+too-many-lines-threshold = 150
+disallowed-methods = [
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "unbounded channels hide backpressure; use tokio::sync::mpsc::channel(capacity) and handle a full queue explicitly" },
+    { path = "std::sync::mpsc::channel", reason = "unbounded channels hide backpressure; use std::sync::mpsc::sync_channel(capacity) and handle a full queue explicitly" },
+]

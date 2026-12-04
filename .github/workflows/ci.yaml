@@ -48,6 +48,8 @@ jobs:
               - 'tools/**'
               - 'Cargo.*'
               - 'rust-toolchain.toml'
+              - 'clippy.toml'
+              - 'rustfmt.toml'
               - '.cargo/**'
               - 'build.rs'
               - 'build_support/**'
@@ -71,6 +73,36 @@ jobs:
               - '.dockerignore'
               - 'docker-compose*'
               - '.github/workflows/integration-test.yaml'
+
+  # Seconds-long repo lints (docs, perf patterns) with no Rust build, so
+  # Markdown-only changes are checked without starting the clippy runner.
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # On pull requests HEAD is GitHub's merge commit and HEAD^1 the base
+          # it merged into, so depth 2 is enough to diff exactly the PR.
+          fetch-depth: 2
+      - name: Lint script unit tests
+        run: python3 -B -m unittest scripts/ci/test_perf_lint.py scripts/ci/test_doc_lint.py
+      - name: Perf lint
+        run: python3 -B scripts/ci/perf_lint.py
+      - name: Doc lint
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="HEAD^1"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"
+            BASE="$PUSH_BEFORE"
+          else
+            BASE="HEAD^1"
+          fi
+          python3 -B scripts/ci/doc_lint.py --base "$BASE" --require-base
 
   frontend:
     needs: changes
@@ -97,7 +129,7 @@ jobs:
   ci-ok:
     name: CI passed
     if: always()
-    needs: [changes, frontend, rust, integration]
+    needs: [changes, hygiene, frontend, rust, integration]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

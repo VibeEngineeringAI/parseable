@@ -222,7 +222,8 @@ pub fn compute_series_hash(dp: &Map<String, Value>) -> u64 {
             Value::Number(n) => {
                 // `Value` prints a number as this `Display` does
                 number.clear();
-                std::fmt::Write::write_fmt(&mut number, format_args!("{n}")).unwrap();
+                // Writing to a `String` cannot fail.
+                let _ = std::fmt::Write::write_fmt(&mut number, format_args!("{n}"));
                 hasher.write(number.as_bytes());
             }
             // An array or object, as `Value` prints it

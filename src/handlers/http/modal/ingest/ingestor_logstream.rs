@@ -16,8 +16,6 @@
  *
  */
 
-use std::fs;
-
 use actix_web::http::StatusCode;
 use actix_web::{
     HttpRequest, Responder,
@@ -109,7 +107,7 @@ pub async fn delete(
     // delete staging only for ingest server or standalone server
     // else skip
     if (PARSEABLE.options.mode == Mode::Ingest || PARSEABLE.options.mode == Mode::All)
-        && let Err(err) = fs::remove_dir_all(&stream_dir.data_path)
+        && let Err(err) = crate::utils::disk::remove_dir_all_fenced(&stream_dir.data_path).await
         && err.kind() != std::io::ErrorKind::NotFound
     {
         warn!(

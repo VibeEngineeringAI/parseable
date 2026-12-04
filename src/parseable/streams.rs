@@ -3654,7 +3654,7 @@ impl Stream {
 
     fn spawn_metric_row_group_encode(
         row_group_factory: Arc<ArrowRowGroupWriterFactory>,
-        column_paths: Arc<Vec<String>>,
+        column_paths: Arc<[String]>,
         batch: RecordBatch,
         row_group_index: usize,
     ) -> std::sync::mpsc::Receiver<Result<EncodedMetricRowGroup, StagingError>> {
@@ -4666,14 +4666,12 @@ impl Stream {
             ArrowWriter::try_new(&mut *part_file, schema.clone(), Some(props.clone()))?;
         let (mut writer, row_group_factory) = arrow_writer.into_serialized_writer()?;
         let row_group_factory = Arc::new(row_group_factory);
-        let column_paths = Arc::new(
-            writer
-                .schema_descr()
-                .columns()
-                .iter()
-                .map(|column| column.path().string())
-                .collect::<Vec<_>>(),
-        );
+        let column_paths: Arc<[String]> = writer
+            .schema_descr()
+            .columns()
+            .iter()
+            .map(|column| column.path().string())
+            .collect();
         let target = self.options.row_group_size;
         if target == 0 {
             return Err(ParquetError::General(
@@ -9179,14 +9177,12 @@ mod tests {
         let arrow_writer = ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
         let (mut writer, row_group_factory) = arrow_writer.into_serialized_writer().unwrap();
         let row_group_factory = Arc::new(row_group_factory);
-        let column_paths = Arc::new(
-            writer
-                .schema_descr()
-                .columns()
-                .iter()
-                .map(|column| column.path().string())
-                .collect::<Vec<_>>(),
-        );
+        let column_paths: Arc<[String]> = writer
+            .schema_descr()
+            .columns()
+            .iter()
+            .map(|column| column.path().string())
+            .collect();
         let mut encodings = [(0, 2), (2, 2), (4, 1)]
             .into_iter()
             .enumerate()

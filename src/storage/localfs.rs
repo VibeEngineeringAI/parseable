@@ -433,6 +433,7 @@ impl ObjectStorage for LocalFS {
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError> {
         self.upload_multipart_with_link(key, path, tenant_id, |src, dst| {
+            // PERF-ALLOW(blocking-io-in-async): executed inside spawn_blocking by upload_multipart_with_link
             std::fs::hard_link(src, dst)
         })
         .await
@@ -545,6 +546,7 @@ impl ObjectStorage for LocalFS {
                 return Err(ConditionalMetadataError::Conflict);
             }
             rotate_metadata_generation(lock)?;
+            // PERF-ALLOW(blocking-io-in-async): executed inside spawn_blocking by metadata_with_lock
             std::fs::remove_file(path).map_err(ObjectStorageError::from)?;
             sync_metadata_parent(path)?;
             Ok(())
@@ -900,6 +902,7 @@ impl ObjectStorage for LocalFS {
         let result = if is_dashboard_metadata(path) {
             self.metadata_with_lock(path, |path, lock| {
                 rotate_metadata_generation(lock)?;
+                // PERF-ALLOW(blocking-io-in-async): executed inside spawn_blocking by metadata_with_lock
                 std::fs::remove_file(path).map_err(ObjectStorageError::from)?;
                 sync_metadata_parent(path)?;
                 Ok(())
@@ -1294,42 +1297,47 @@ impl ObjectStorage for LocalFS {
     async fn metadata_inventory(
         &self,
     ) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>, ObjectStorageError> {
-        let mut dirs = vec![self.root.clone()];
-        let mut keys = Vec::new();
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                // A private file of a write in flight, or one a crash left
-                // behind, is no object. It may also be gone before it can be
-                // examined.
-                if is_upload_temp(&entry.path()) || is_legacy_metadata_temp(&entry.path()) {
-                    continue;
-                }
-                let meta = entry.metadata()?;
-                if entry.file_type()?.is_symlink() {
-                    continue;
-                }
-                if meta.is_dir() {
-                    if !entry.file_name().to_string_lossy().starts_with("hour=")
-                        && !entry.file_name().to_string_lossy().starts_with("minute=")
-                    {
-                        dirs.push(entry.path());
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || -> Result<_, ObjectStorageError> {
+            let mut dirs = vec![root.clone()];
+            let mut keys = Vec::new();
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    // A private file of a write in flight, or one a crash left
+                    // behind, is no object. It may also be gone before it can be
+                    // examined.
+                    if is_upload_temp(&entry.path()) || is_legacy_metadata_temp(&entry.path()) {
+                        continue;
                     }
-                } else if !entry.file_name().to_string_lossy().ends_with(".parquet") {
-                    keys.push((
-                        entry
-                            .path()
-                            .strip_prefix(&self.root)
-                            .unwrap()
-                            .to_string_lossy()
-                            .into_owned(),
-                        meta.modified()?.into(),
-                    ));
+                    let meta = entry.metadata()?;
+                    if entry.file_type()?.is_symlink() {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        if !entry.file_name().to_string_lossy().starts_with("hour=")
+                            && !entry.file_name().to_string_lossy().starts_with("minute=")
+                        {
+                            dirs.push(entry.path());
+                        }
+                    } else if !entry.file_name().to_string_lossy().ends_with(".parquet") {
+                        keys.push((
+                            entry
+                                .path()
+                                .strip_prefix(&root)
+                                .unwrap()
+                                .to_string_lossy()
+                                .into_owned(),
+                            meta.modified()?.into(),
+                        ));
+                    }
                 }
             }
-        }
-        keys.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(keys)
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(keys)
+        })
+        .await
+        .map_err(ObjectStorageError::from)?
     }
 
     async fn list_with_delimiter(
@@ -1530,6 +1538,7 @@ async fn copy_into_new_file(
         source,
         to_path,
         copy_file_buffered,
+        // PERF-ALLOW(blocking-io-in-async): executed inside spawn_blocking by copy_into_new_file_with
         |temp, final_path| std::fs::hard_link(temp, final_path),
         |_, _| {},
     )

@@ -181,6 +181,10 @@ impl KafkaStreams {
     /// A `ReceiverStream` that produces `PartitionStreamReceiver` for each active partition.
     pub fn partitioned(&self) -> ReceiverStream<PartitionStreamReceiver> {
         let (stream_tx, stream_rx) = mpsc::channel(100);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "legacy: partition streams hold an UnboundedSender for control events"
+        )]
         let (control_tx, mut control_rx) = mpsc::unbounded_channel();
         let consumer = self.consumer();
         let multi_tenant = self.multi_tenant;

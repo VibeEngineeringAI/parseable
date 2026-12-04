@@ -1087,8 +1087,9 @@ fn authenticate_intra_cluster_request(req: &mut ServiceRequest, secret: &str) ->
 /// recorded, so learning one requires the secret, and any other value is
 /// parsed and verified exactly as before. Each peer contributes the hash it
 /// was started with; the cap only bounds memory, evicting the oldest first.
-static VERIFIED_CLUSTER_HASHES: Lazy<parking_lot::RwLock<Vec<(String, String)>>> =
-    Lazy::new(|| parking_lot::RwLock::new(Vec::new()));
+static VERIFIED_CLUSTER_HASHES: Lazy<
+    parking_lot::RwLock<std::collections::VecDeque<(String, String)>>,
+> = Lazy::new(|| parking_lot::RwLock::new(std::collections::VecDeque::new()));
 const VERIFIED_CLUSTER_HASHES_CAPACITY: usize = 64;
 
 /// Byte equality whose time depends only on the lengths, so a caller cannot
@@ -1136,9 +1137,9 @@ fn verify_cluster_secret_hash(secret: &str, incoming_hash: &str) -> Result<(), E
         .any(|(known_secret, known_hash)| known_secret == secret && known_hash == incoming_hash)
     {
         if verified.len() >= VERIFIED_CLUSTER_HASHES_CAPACITY {
-            verified.remove(0);
+            verified.pop_front();
         }
-        verified.push((secret.to_owned(), incoming_hash.to_owned()));
+        verified.push_back((secret.to_owned(), incoming_hash.to_owned()));
     }
     Ok(())
 }

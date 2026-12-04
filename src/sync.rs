@@ -498,15 +498,29 @@ pub async fn sync_start() -> anyhow::Result<()> {
 pub async fn sync_start_and_signal(
     startup_snapshot_complete: std::sync::mpsc::Sender<()>,
 ) -> anyhow::Result<()> {
-    sync_start_inner(Some(startup_snapshot_complete)).await
+    sync_start_inner(Some(Box::new(move || {
+        let _ = startup_snapshot_complete.send(());
+    })))
+    .await
+}
+
+/// Bounded-channel variant of [`sync_start_and_signal`] used by internal server startups.
+#[tokio::main(flavor = "current_thread")]
+pub async fn sync_start_and_signal_bounded(
+    startup_snapshot_complete: std::sync::mpsc::SyncSender<()>,
+) -> anyhow::Result<()> {
+    sync_start_inner(Some(Box::new(move || {
+        let _ = startup_snapshot_complete.send(());
+    })))
+    .await
 }
 
 async fn sync_start_inner(
-    startup_snapshot_complete: Option<std::sync::mpsc::Sender<()>>,
+    startup_snapshot_complete: Option<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<()> {
     let startup_plans = PARSEABLE.streams.prepare_startup_sync();
-    if let Some(startup_snapshot_complete) = startup_snapshot_complete {
-        let _ = startup_snapshot_complete.send(());
+    if let Some(signal) = startup_snapshot_complete {
+        signal();
     }
 
     async {

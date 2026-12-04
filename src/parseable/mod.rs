@@ -1690,7 +1690,7 @@ impl Parseable {
         // Remove `<local_staging>/<tenant>/` on disk so old staged rows cannot
         // resurrect if a tenant with the same ID is recreated later.
         let tenant_staging_dir = self.options.staging_dir().join(tenant_id);
-        if let Err(err) = std::fs::remove_dir_all(&tenant_staging_dir)
+        if let Err(err) = crate::utils::disk::remove_dir_all_fenced(&tenant_staging_dir).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(

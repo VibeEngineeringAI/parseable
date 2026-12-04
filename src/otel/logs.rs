@@ -674,9 +674,8 @@ impl LogEnvelope {
         let mut arrow_data_bytes = 0usize;
         for (k, v) in &fields {
             // Comma, quoted key, colon, and value (every log also has fixed fields).
-            json_fields_len += string_json_len(k).unwrap() as u64
-                + 2
-                + crate::utils::json::flatten::json_compact_len(v);
+            json_fields_len +=
+                string_json_len(k)? as u64 + 2 + crate::utils::json::flatten::json_compact_len(v);
             arrow_data_bytes += value_arrow_data_bytes(v);
         }
         Some(Self {

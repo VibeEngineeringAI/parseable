@@ -823,7 +823,7 @@ pub struct ProgressiveTopKExec {
     schema: SchemaRef,
     sources: Vec<Arc<dyn ExecutionPlan>>,
     /// Unbounded units first (in source order), then bounded units best-first.
-    units: Arc<Vec<Unit>>,
+    units: Arc<[Unit]>,
     /// The `SortExec`'s TopK dynamic filter as pushed into the scans. It is a
     /// template only: every execution rebinds the scans to a fresh copy.
     dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
@@ -921,7 +921,7 @@ impl ProgressiveTopKExec {
             }),
             schema,
             sources,
-            units: Arc::new(units),
+            units: units.into(),
             dynamic_filter,
             max_concurrency: max_concurrency.max(1),
             overlap_delay: OVERLAP_DELAY,
@@ -1353,7 +1353,7 @@ struct ProgressiveRun {
     fetch: usize,
     key: PrimaryKey,
     schema: SchemaRef,
-    units: Arc<Vec<Unit>>,
+    units: Arc<[Unit]>,
     filter: CompleteOnDrop,
     max_concurrency: usize,
     overlap_delay: Duration,

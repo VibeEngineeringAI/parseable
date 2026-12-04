@@ -133,7 +133,7 @@ impl Broadcaster {
             .await
             .clients
             .get(tenant)
-            .map_or(vec![], |v| v.keys().cloned().collect_vec())
+            .map_or(vec![], |v| v.keys().copied().collect_vec())
     }
 
     /// Broadcasts `msg`

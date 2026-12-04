@@ -148,25 +148,21 @@ pub fn convert_static_schema_to_arrow_schema(
 fn add_parseable_fields_to_static_schema(
     parsed_schema: ParsedSchema,
 ) -> Result<Arc<Schema>, StaticSchemaError> {
-    let mut schema: Vec<Arc<Field>> = Vec::new();
+    // Place the p_timestamp field at index 0 up front to avoid shifting the Vec.
+    let mut schema: Vec<Arc<Field>> = Vec::with_capacity(parsed_schema.fields.len() + 1);
+    schema.push(Arc::new(Field::new(
+        DEFAULT_TIMESTAMP_KEY,
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        true,
+    )));
     for field in parsed_schema.fields.iter() {
         let field = Field::new(field.name.clone(), field.data_type.clone(), field.nullable);
         schema.push(Arc::new(field));
     }
 
-    if get_field(&schema, DEFAULT_TIMESTAMP_KEY).is_some() {
+    if get_field(&schema[1..], DEFAULT_TIMESTAMP_KEY).is_some() {
         return Err(StaticSchemaError::ReservedKey(DEFAULT_TIMESTAMP_KEY));
     };
-
-    // add the p_timestamp field to the event schema to the 0th index
-    schema.insert(
-        0,
-        Arc::new(Field::new(
-            DEFAULT_TIMESTAMP_KEY,
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            true,
-        )),
-    );
 
     // prepare the record batch and new fields to be added
     let schema = Arc::new(Schema::new(schema));
