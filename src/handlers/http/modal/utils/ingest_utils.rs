@@ -40,7 +40,8 @@ use tracing::{error, instrument, warn};
 
 use crate::{
     event::{
-        DEFAULT_TIMESTAMP_KEY, FORMAT_KEY, SOURCE_IP_KEY, USER_AGENT_KEY, commit_ingested_schemas,
+        DEFAULT_TIMESTAMP_KEY, EventIngestExt, FORMAT_KEY, PartitionedEventsIngestExt,
+        SOURCE_IP_KEY, USER_AGENT_KEY, commit_ingested_schemas,
         error::EventError,
         format::{EventFormat, LogSource, json},
     },

@@ -37,8 +37,6 @@ use parquet::{
     schema::types::ColumnDescriptor,
 };
 
-use crate::metastore::metastore_traits::MetastoreObject;
-
 use super::column::{Column, ManifestTimeUnit, StatsProvenance, TypedStatistics};
 
 #[derive(
@@ -610,16 +608,6 @@ impl Manifest {
     }
 }
 
-impl MetastoreObject for Manifest {
-    fn get_object_path(&self) -> String {
-        unimplemented!()
-    }
-
-    fn get_object_id(&self) -> String {
-        unimplemented!()
-    }
-}
-
 const MAX_PARQUET_METADATA_CACHE_ENTRIES: usize = 2048;
 /// Bytes of footers kept for staged files, as `ParquetMetaData::memory_size`
 /// estimates them. The footer of a wide file is megabytes, so a count alone
@@ -1174,7 +1162,7 @@ mod codec_tests {
     /// A manifest with every kind of value a manifest holds: strings that
     /// are escaped, numbers with signs and exponents, absent optional fields.
     fn varied_manifest(file_count: usize) -> Manifest {
-        use crate::catalog::column::{BoolType, Float64Type, Int64Type, Utf8Type};
+        use super::super::column::{BoolType, Float64Type, Int64Type, Utf8Type};
 
         let column = |file: usize, index: usize| Column {
             name: format!("col\t{index} \u{1f600}"),
@@ -2146,6 +2134,7 @@ mod handoff_and_batch_tests {
         assert!(col.stats.is_none(), "missing RG2 stats must poison stats");
         let prov = col.stats_provenance.expect("provenance set");
         assert!(!prov.complete_row_groups);
+        #[cfg(feature = "datafusion")]
         assert!(col.certified_min_max_as_scalar(&DataType::Int64).is_none());
     }
 
@@ -2188,11 +2177,12 @@ mod handoff_and_batch_tests {
         assert!(prov.complete_row_groups);
         assert!(prov.exact_min_max);
         assert_eq!(col.null_count, Some(4));
+        #[cfg(feature = "datafusion")]
         assert_eq!(
             col.certified_min_max_as_scalar(&DataType::Int64),
             Some((
-                datafusion::scalar::ScalarValue::Int64(Some(10)),
-                datafusion::scalar::ScalarValue::Int64(Some(50)),
+                datafusion_common::ScalarValue::Int64(Some(10)),
+                datafusion_common::ScalarValue::Int64(Some(50)),
             ))
         );
     }
@@ -2236,6 +2226,7 @@ mod handoff_and_batch_tests {
             !prov.exact_min_max,
             "truncated string stats must not be marked exact"
         );
+        #[cfg(feature = "datafusion")]
         assert!(col.certified_min_max_as_scalar(&DataType::Utf8).is_none());
     }
 
@@ -2323,6 +2314,7 @@ mod handoff_and_batch_tests {
         let prov = ts_col.stats_provenance.unwrap();
         assert_eq!(prov.timestamp_unit, Some(ManifestTimeUnit::Nanosecond));
         assert!(!prov.exact_min_max);
+        #[cfg(feature = "datafusion")]
         assert!(
             ts_col
                 .certified_min_max_as_scalar(&DataType::Timestamp(TimeUnit::Millisecond, None))

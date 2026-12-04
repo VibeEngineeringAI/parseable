@@ -49,6 +49,9 @@ COPY crates/parseable-promql/Cargo.toml ./crates/parseable-promql/
 COPY crates/parseable-json/Cargo.toml ./crates/parseable-json/
 COPY crates/parseable-staging/Cargo.toml ./crates/parseable-staging/
 COPY crates/parseable-otel/Cargo.toml ./crates/parseable-otel/
+COPY crates/parseable-catalog/Cargo.toml ./crates/parseable-catalog/
+COPY crates/parseable-hottier/Cargo.toml ./crates/parseable-hottier/
+COPY crates/parseable-event-format/Cargo.toml ./crates/parseable-event-format/
 COPY scripts/build-release.sh ./scripts/
 
 # The build script requires native assets, including during dependency warmup.

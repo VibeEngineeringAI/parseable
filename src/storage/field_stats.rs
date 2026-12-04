@@ -16,11 +16,11 @@
  *
  */
 
-use crate::event::USER_AGENT_KEY;
 use crate::event::format::EventFormat;
 use crate::event::format::LogSource;
 use crate::event::format::LogSourceEntry;
 use crate::event::format::json;
+use crate::event::{EventIngestExt, USER_AGENT_KEY};
 use crate::handlers::TelemetryType;
 use crate::handlers::http::cluster::send_query_request;
 use crate::handlers::http::ingest::PostError;

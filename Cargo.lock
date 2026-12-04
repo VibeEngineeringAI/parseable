@@ -4783,7 +4783,10 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "parquet",
+ "parseable-catalog",
  "parseable-common",
+ "parseable-event-format",
+ "parseable-hottier",
  "parseable-json",
  "parseable-otel",
  "parseable-promql",
@@ -4844,6 +4847,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "parseable-catalog"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "chrono",
+ "datafusion-common",
+ "parquet",
+ "parseable-common",
+ "rayon",
+ "relative-path 2.0.1",
+ "serde",
+ "serde_json",
+ "serde_repr",
+ "tempfile",
+ "thiserror 2.0.17",
+ "tokio",
+ "tracing",
+ "ulid",
+ "zstd",
+]
+
+[[package]]
 name = "parseable-common"
 version = "3.2.5"
 dependencies = [
@@ -4852,6 +4880,55 @@ dependencies = [
  "rstest",
  "serde",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "parseable-event-format"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "arrow-array",
+ "arrow-json",
+ "arrow-schema",
+ "chrono",
+ "hex",
+ "hotpath",
+ "itertools 0.15.0",
+ "once_cell",
+ "parseable-common",
+ "parseable-json",
+ "parseable-otel",
+ "parseable-staging",
+ "parseable-test-util",
+ "proptest",
+ "rayon",
+ "regex",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+ "tracing",
+ "xxhash-rust",
+ "zmij",
+]
+
+[[package]]
+name = "parseable-hottier"
+version = "3.2.5"
+dependencies = [
+ "chrono",
+ "futures",
+ "human-size",
+ "indexmap",
+ "parseable-catalog",
+ "parseable-common",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.17",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

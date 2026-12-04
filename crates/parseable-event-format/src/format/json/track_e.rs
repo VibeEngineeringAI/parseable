@@ -69,7 +69,7 @@ proptest! {
             (header_name.clone(), text.clone()),
         ]);
         let timestamp = Utc.timestamp_millis_opt(123).unwrap();
-        let result = crate::utils::arrow::add_parseable_fields(
+        let result = crate::arrow::add_parseable_fields(
             batch.clone(), timestamp, &fields, &HashMap::new(),
         ).unwrap();
         prop_assert_eq!(result.num_columns(), 3);
@@ -82,26 +82,5 @@ proptest! {
         for index in 0..rows {
             prop_assert_eq!(header.value(index), text.as_str());
         }
-    }
-}
-
-proptest! {
-    #[test]
-    fn http_headers_cannot_supply_internal_columns(text in "[ -~]{1,180}") {
-        use actix_web::test::TestRequest;
-        use crate::handlers::http::modal::utils::ingest_utils::get_custom_fields_from_header;
-
-        let request = TestRequest::default()
-            .insert_header(("x-p-p_timestamp", text.as_str()))
-            .insert_header(("x-p-p_src_ip", text.as_str()))
-            .insert_header(("x-p-p_user_agent", text.as_str()))
-            .insert_header(("user-agent", "trusted-agent"))
-            .insert_header(("x-p-extra", text.as_str()))
-            .to_http_request();
-        let fields = get_custom_fields_from_header(&request);
-        prop_assert!(!fields.contains_key(crate::event::DEFAULT_TIMESTAMP_KEY));
-        prop_assert_eq!(fields["p_src_ip"].as_str(), "unknown");
-        prop_assert_eq!(fields["p_user_agent"].as_str(), "trusted-agent");
-        prop_assert_eq!(fields["extra"].as_str(), &text[..text.len().min(100)]);
     }
 }

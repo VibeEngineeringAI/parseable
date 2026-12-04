@@ -20,7 +20,7 @@ use std::ops::Bound;
 
 use chrono::{DateTime, Utc};
 
-use crate::query::PartialTimeFilter;
+use parseable_common::time::PartialTimeFilter;
 
 pub const CURRENT_SNAPSHOT_VERSION: &str = "v2";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

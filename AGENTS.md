@@ -1,7 +1,7 @@
 # Parseable Engineering Rules
 
 ## Guardrails
-- **Hot modules** (dirs and root `.rs` files): `crates/parseable-otel/src/`, `crates/parseable-json/src/`, `crates/parseable-staging/src/`, `src/event/`, `src/parseable/streams/`, `src/query/`, `src/storage/`, `src/metastore/`, `src/connectors/kafka/` (plus `src/parseable/streams.rs`, etc.).
+- **Hot modules** (dirs and root `.rs` files): `crates/parseable-otel/src/`, `crates/parseable-json/src/`, `crates/parseable-staging/src/`, `crates/parseable-event-format/src/`, `src/event/`, `src/parseable/streams/`, `src/query/`, `src/storage/`, `src/metastore/`, `src/connectors/kafka/` (plus `src/parseable/streams.rs`, etc.).
 - **Lint suppressions**: `// PERF-ALLOW(<rule>): <non-empty reason>` on the finding line or immediately preceding line (`scripts/ci/perf_lint.py`).
 - **Perf PR reporting**: always report all 4 together: `p50`, `p99`, peak RSS (`VmHWM`), and alloc bytes.
 - **No markdown sprawl**: do not add or edit `.md` files other than root `AGENTS.md` and `README.md` (enforced by `scripts/ci/doc_lint.py`).

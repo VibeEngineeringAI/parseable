@@ -31,15 +31,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::info_span;
 
-use crate::{
-    handlers::TelemetryType,
-    metadata::SchemaVersion,
-    otel::metrics::SERIES_HASH_COLUMN,
-    storage::StreamType,
-    utils::arrow::{add_parseable_fields, get_field},
-};
+use parseable_common::{SchemaVersion, StreamType, TelemetryType};
+use parseable_otel::metrics::SERIES_HASH_COLUMN;
 
-use super::{DEFAULT_TIMESTAMP_KEY, Event};
+use crate::arrow::{add_parseable_fields, get_field};
+use crate::{DEFAULT_TIMESTAMP_KEY, Event};
 
 pub mod json;
 pub mod known_schema;
@@ -67,7 +63,7 @@ fn is_arrow_timestamp(value: &str) -> bool {
     string_to_datetime(&Utc, value).is_ok()
 }
 
-pub(crate) use parseable_otel::parse_compatible_timestamp;
+pub use parseable_otel::parse_compatible_timestamp;
 #[cfg(test)]
 use parseable_otel::timestamp::{chrono_accepts_timestamp, is_canonical_timestamp};
 

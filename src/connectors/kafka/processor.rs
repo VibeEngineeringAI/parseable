@@ -32,7 +32,7 @@ use crate::{
     LOCK_EXPECT,
     connectors::common::{processor::Processor, shutdown::Shutdown},
     event::{
-        DEFAULT_TIMESTAMP_KEY, Event, USER_AGENT_KEY,
+        DEFAULT_TIMESTAMP_KEY, Event, EventIngestExt, USER_AGENT_KEY,
         error::EventError,
         format::{EventFormat, LogSourceEntry, json},
     },

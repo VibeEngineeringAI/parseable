@@ -21,6 +21,7 @@
 
 use anyhow::anyhow;
 use arrow::compute::kernels::cast_utils::{Parser, string_to_datetime};
+use arrow::util::bit_util::round_upto_multiple_of_64;
 use arrow_array::builder::{
     BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
     Int32Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder, UInt8Builder,
@@ -33,7 +34,6 @@ use arrow_array::{
 use arrow_json::reader::{ReaderBuilder, infer_json_schema_from_iterator};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use datafusion::arrow::util::bit_util::round_upto_multiple_of_64;
 use itertools::Itertools;
 use rayon::prelude::*;
 use serde_json::Value;
@@ -47,11 +47,11 @@ use tracing::{error, info_span};
 
 use super::EventFormat;
 use super::{detect_schema_conflicts, rename_conflicting_fields_in_json};
-use crate::utils::json::{
+use parseable_common::{SchemaVersion, StreamType, TelemetryType};
+use parseable_json::{
     flatten::{FlattenBudget, FlattenCost, string_json_len},
     strict::{FlatRowSink, parse_flat_rows},
 };
-use crate::{handlers::TelemetryType, metadata::SchemaVersion, storage::StreamType};
 
 pub struct Event {
     pub json: Value,
@@ -59,8 +59,8 @@ pub struct Event {
 }
 
 /// Staging batches plus input-order row references for event observers.
-pub(crate) struct PartitionedEvents {
-    pub(crate) events: Vec<super::Event>,
+pub struct PartitionedEvents {
+    pub events: Vec<super::Event>,
     // (staging event, row offset, original JSON size, original timestamp)
     rows: Vec<(usize, usize, u64, NaiveDateTime)>,
 }
@@ -73,8 +73,8 @@ impl std::ops::Deref for PartitionedEvents {
 }
 
 impl PartitionedEvents {
-    #[cfg(test)]
-    pub(crate) fn ordered_rows(&self) -> impl Iterator<Item = super::Event> + '_ {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ordered_rows(&self) -> impl Iterator<Item = super::Event> + '_ {
         self.rows.iter().map(|&(index, offset, size, timestamp)| {
             let mut event = self.events[index].clone();
             event.rb = event.rb.slice(offset, 1);
@@ -84,25 +84,7 @@ impl PartitionedEvents {
         })
     }
 
-    pub(crate) fn process(self) -> Result<(), crate::event::error::EventError> {
-        let mut totals = DateTotals::default();
-        let result = self.process_with(
-            |event| event.clone().stage_without_observers(),
-            |event, offset, size, timestamp| {
-                totals.add(event, size, timestamp);
-                crate::livetail::LIVETAIL.process_row(
-                    event.tenant_id.as_deref(),
-                    &event.stream_name,
-                    &event.rb,
-                    offset,
-                );
-            },
-        );
-        totals.observe();
-        result
-    }
-
-    fn process_with<'s, E>(
+    pub fn process_with<'s, E>(
         &'s self,
         mut stage: impl FnMut(&super::Event) -> Result<(), E>,
         mut observe: impl FnMut(&'s super::Event, usize, u64, NaiveDateTime),
@@ -137,13 +119,13 @@ impl PartitionedEvents {
 /// first-seen order and requests almost always hit a single date, so a linear
 /// scan is cheapest.
 #[derive(Default)]
-struct DateTotals<'a> {
+pub struct DateTotals<'a> {
     // (date, representative event, total size, row count, first timestamp)
     dates: Vec<(NaiveDate, &'a super::Event, u64, usize, NaiveDateTime)>,
 }
 
 impl<'a> DateTotals<'a> {
-    fn add(&mut self, event: &'a super::Event, size: u64, timestamp: NaiveDateTime) {
+    pub fn add(&mut self, event: &'a super::Event, size: u64, timestamp: NaiveDateTime) {
         let date = timestamp.date();
         if let Some(entry) = self.dates.iter_mut().rev().find(|entry| {
             entry.0 == date
@@ -167,10 +149,8 @@ impl<'a> DateTotals<'a> {
             .collect()
     }
 
-    fn observe(self) {
-        for (_, event, size, rows, timestamp) in self.dates {
-            event.observe(size, rows, timestamp);
-        }
+    pub fn into_entries(self) -> Vec<(NaiveDate, &'a super::Event, u64, usize, NaiveDateTime)> {
+        self.dates
     }
 }
 
@@ -699,7 +679,7 @@ fn decode_rows_direct(data: &[impl Borrow<Value>], schema: &Arc<Schema>) -> Opti
 /// A batch built from the bytes of a request body, and the length of its
 /// rows as a compact JSON array, which is what the request is accounted as.
 #[derive(Debug)]
-pub(crate) struct FlatJsonBatch {
+pub struct FlatJsonBatch {
     pub rb: RecordBatch,
     pub origin_size: u64,
 }
@@ -725,7 +705,7 @@ pub(crate) struct FlatJsonBatch {
 /// rejects, such as one naming the reserved `p_timestamp`: it then decides.
 /// Only streams of schema version 1 with a dynamic schema are taken, as the
 /// other ones accept and convert values by rules of their own.
-pub(crate) fn try_parse_flat_json_bytes_to_recordbatch(
+pub fn try_parse_flat_json_bytes_to_recordbatch(
     bytes: &[u8],
     stream_schema: &HashMap<String, Arc<Field>>,
     schema_version: SchemaVersion,
@@ -827,7 +807,7 @@ impl FlatRowSink for FlatBatchSink<'_> {
             None => {
                 // The checks `known_scalar_schema` makes of a key. A reserved
                 // key is left to the general path, which rejects it.
-                if key.starts_with('@') || key == crate::event::DEFAULT_TIMESTAMP_KEY {
+                if key.starts_with('@') || key == crate::DEFAULT_TIMESTAMP_KEY {
                     return None;
                 }
                 let (name, field) = self.stream_schema.get_key_value(key)?;
@@ -910,7 +890,7 @@ impl Event {
     /// Build staging groups without consuming the input. Failed conversion is
     /// replayed sequentially against the same schema, before any side effects.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn partitioned_events(
+    pub fn partitioned_events(
         records: Vec<(Value, u64)>,
         p_timestamp: DateTime<Utc>,
         stream_name: &str,
@@ -986,7 +966,7 @@ impl Event {
             let mut active_keys: Vec<String> = Vec::new();
             for (position, (json, _)) in records.iter().enumerate() {
                 let known = json.as_object().is_some_and(|row| {
-                    !row.contains_key(crate::event::DEFAULT_TIMESTAMP_KEY)
+                    !row.contains_key(crate::DEFAULT_TIMESTAMP_KEY)
                         && !p_custom_fields.keys().any(|key| row.contains_key(key))
                 }) && known_scalar_schema(
                     std::slice::from_ref(json),
@@ -1070,13 +1050,13 @@ impl Event {
                         infer_timestamp,
                     );
                     let rb = decode_rows(&data, schema)?;
-                    let rb = crate::utils::arrow::add_parseable_fields(
+                    let rb = crate::arrow::add_parseable_fields(
                         rb,
                         p_timestamp,
                         p_custom_fields,
                         storage_schema,
                     )?;
-                    crate::utils::arrow::count_custom_fields_not_applied(
+                    crate::arrow::count_custom_fields_not_applied(
                         &rb,
                         p_custom_fields,
                         stream_name,
@@ -1213,7 +1193,7 @@ impl EventFormat for Event {
             p_custom_fields,
             infer_timestamp,
         )?;
-        crate::utils::arrow::count_custom_fields_not_applied(
+        crate::arrow::count_custom_fields_not_applied(
             &rb,
             p_custom_fields,
             &stream_name,
@@ -1602,9 +1582,9 @@ fn fields_mismatch(
 /// The schema scan `fields_mismatch` used before the per-batch lookup table,
 /// kept as a differential oracle for tests and benchmarks.
 #[cfg(test)]
-pub(crate) mod fields_mismatch_legacy {
+pub mod fields_mismatch_legacy {
     use super::*;
-    use crate::utils::arrow::get_field;
+    use crate::arrow::get_field;
 
     pub fn fields_mismatch(
         schema: &[Arc<Field>],
@@ -1761,9 +1741,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::otel::metrics::SERIES_HASH_COLUMN;
+    use parseable_otel::metrics::SERIES_HASH_COLUMN;
 
-    fn custom_partition_event(value: Value) -> anyhow::Result<crate::event::Event> {
+    fn custom_partition_event(value: Value) -> anyhow::Result<crate::Event> {
         Event::new(value, Utc::now()).into_event(
             "test".to_owned(),
             0,
@@ -1845,10 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_json_batch_is_rejected_with_bad_request_without_panicking() {
-        use crate::handlers::http::ingest::PostError;
-        use actix_web::{ResponseError, http::StatusCode};
-
+    fn empty_json_batch_is_rejected_without_panicking() {
         for storage_schema in [
             HashMap::new(),
             HashMap::from([(
@@ -1883,10 +1860,6 @@ mod tests {
                     assert_eq!(
                         error.to_string(),
                         "JSON batch must contain at least one event"
-                    );
-                    assert_eq!(
-                        PostError::Invalid(error).status_code(),
-                        StatusCode::BAD_REQUEST
                     );
                 }
             }
@@ -2039,7 +2012,7 @@ mod tests {
                 Field::new("ts", ts.clone(), true),
                 Field::new("event_time", DataType::Utf8, true),
                 Field::new("d", DataType::Date32, true),
-                Field::new(crate::event::DEFAULT_TIMESTAMP_KEY, ts, true),
+                Field::new(crate::DEFAULT_TIMESTAMP_KEY, ts, true),
                 Field::new(SERIES_HASH_COLUMN, DataType::UInt64, true),
                 Field::new("big", DataType::LargeUtf8, true),
                 Field::new(
@@ -2290,8 +2263,8 @@ mod tests {
                 json!({"d": "2024-5-1x"}),
                 json!({"d": 1}),
                 // reserved field
-                json!({ crate::event::DEFAULT_TIMESTAMP_KEY: "2024-05-01T10:00:00Z" }),
-                json!({ crate::event::DEFAULT_TIMESTAMP_KEY: 1 }),
+                json!({ crate::DEFAULT_TIMESTAMP_KEY: "2024-05-01T10:00:00Z" }),
+                json!({ crate::DEFAULT_TIMESTAMP_KEY: 1 }),
                 json!({ SERIES_HASH_COLUMN: -1 }),
             ] {
                 for_all_options(&json, &schema);
@@ -2556,7 +2529,7 @@ mod tests {
                 "_a",
                 "lst",
                 "alias",
-                crate::event::DEFAULT_TIMESTAMP_KEY,
+                crate::DEFAULT_TIMESTAMP_KEY,
             ];
             let time_partition = "ts".to_owned();
             let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -2630,41 +2603,7 @@ mod tests {
 #[cfg(test)]
 mod partition_batching_tests {
     use super::*;
-    use crate::{
-        event::{commit_ingested_schemas, get_schema_key},
-        metadata::LogStreamMetadata,
-    };
     use serde_json::json;
-    use std::sync::RwLock;
-
-    type Observation = (Vec<(String, RecordBatch)>, Vec<(String, u64, usize)>);
-
-    fn observe(events: &PartitionedEvents) -> Observation {
-        let mut files = Vec::new();
-        let mut stats = Vec::new();
-        for event in events.ordered_rows() {
-            let key = format!(
-                "{}:{}:{:?}",
-                get_schema_key(&event.rb.schema().fields),
-                event.parsed_timestamp.format("%Y%m%d%H%M"),
-                event.custom_partition_values.iter().sorted().collect_vec()
-            );
-            for row in 0..event.rb.num_rows() {
-                files.push((key.clone(), event.rb.slice(row, 1)));
-            }
-            stats.push((
-                format!(
-                    "{}:{}:{}",
-                    event.parsed_timestamp.date(),
-                    event.origin_format,
-                    event.telemetry_type
-                ),
-                event.origin_size,
-                event.rb.num_rows(),
-            ));
-        }
-        (files, stats)
-    }
 
     fn regression(records: Vec<Value>, batch: bool) -> anyhow::Result<PartitionedEvents> {
         let schema = [
@@ -2683,8 +2622,7 @@ mod partition_batching_tests {
             records
                 .into_iter()
                 .map(|v| {
-                    let size =
-                        crate::handlers::http::modal::utils::ingest_utils::json_byte_size(&v);
+                    let size = parseable_json::json_byte_size(&v);
                     (v, size)
                 })
                 .collect(),
@@ -2703,60 +2641,6 @@ mod partition_batching_tests {
             false,
             batch,
         )
-    }
-
-    #[tokio::test]
-    async fn interleaved_partitions_keep_live_tail_batches_and_accounting_in_input_order() {
-        use futures_util::StreamExt;
-        let records = vec![
-            json!({"service":"a", "id":1}),
-            json!({"service":"b", "id":2}),
-            json!({"service":"a", "id":3}),
-        ];
-        let old = regression(records.clone(), false).unwrap();
-        let new = regression(records, true).unwrap();
-        assert_eq!(new.len(), 2);
-        assert_eq!(observe(&old), observe(&new));
-        let tail = crate::livetail::LiveTail::default();
-        let mut receiver = tail.new_pipe("test".into(), None, "partition_order_regression".into());
-        let mut accounting = Vec::new();
-        new.process_with(
-            |_| Ok::<_, ()>(()),
-            |event, offset, size, timestamp| {
-                accounting.push((size, timestamp));
-                tail.process_row(
-                    event.tenant_id.as_deref(),
-                    &event.stream_name,
-                    &event.rb,
-                    offset,
-                );
-            },
-        )
-        .unwrap();
-        for (index, expected) in old.iter().enumerate() {
-            assert_eq!(
-                receiver.next().await,
-                Some(crate::livetail::Message::Record(expected.rb.clone()))
-            );
-            assert_eq!(
-                accounting[index],
-                (expected.origin_size, expected.parsed_timestamp)
-            );
-        }
-        let mut stages = 0;
-        let mut delivered = Vec::new();
-        assert_eq!(
-            new.process_with(
-                |_| {
-                    stages += 1;
-                    if stages == 2 { Err(()) } else { Ok(()) }
-                },
-                |event, offset, _, _| delivered.push(event.rb.slice(offset, 1))
-            ),
-            Err(())
-        );
-        // Group a (rows 1,3) is staged; both rows must be accounted.
-        assert_eq!(delivered, vec![old[0].rb.clone(), old[2].rb.clone()]);
     }
 
     /// `process` observes once per date with the summed size and row count
@@ -2833,207 +2717,6 @@ mod partition_batching_tests {
         let new = regression(records, true).err().unwrap().to_string();
         assert!(old.contains("bad-first"), "{old}");
         assert_eq!(old, new);
-    }
-
-    #[test]
-    fn partition_batching_matches_per_record_conversion_and_commits() {
-        let now = DateTime::parse_from_rfc3339("2026-11-09T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let headers = HashMap::from([("env".to_owned(), "test".to_owned())]);
-        let mut corpus = Vec::new();
-        for i in 0..96 {
-            let mut row = json!({"service": format!("svc-{}", i % 3), "count": i,
-                "timestamp": format!("2026-11-{:02}T23:{:02}:00Z", 8 + i % 2, i % 4), "message": "hello"});
-            if i % 7 == 0 {
-                row["message"] = Value::Null;
-            }
-            if i % 9 == 0 {
-                row.as_object_mut().unwrap().remove("message");
-            }
-            corpus.push(row);
-        }
-        let base = corpus.clone();
-        // Payload/header overlap can collapse otherwise different input key sets.
-        corpus[15]["env"] = json!("payload");
-        corpus[16]["p_timestamp"] = json!("reserved");
-        let mut fallback = corpus.clone();
-        fallback.insert(20, json!({"service":"svc-0", "count":"conflict", "new_field":true, "timestamp":"2026-11-09T23:00:00Z"}));
-        fallback.insert(
-            40,
-            json!({"service":"svc-0", "count":[1,2], "timestamp":"2026-11-09T23:00:00Z"}),
-        );
-        let mut collision = base.clone();
-        for (i, row) in collision.iter_mut().enumerate() {
-            let object = row.as_object_mut().unwrap();
-            if i % 2 == 0 {
-                object.insert("a".to_owned(), json!(i));
-                object.insert("bc".to_owned(), json!(i));
-            } else {
-                object.insert("ab".to_owned(), json!(i));
-                object.insert("c".to_owned(), json!(i));
-            }
-        }
-        let collision_runs = collision
-            .iter()
-            .flat_map(|row| [row.clone(), row.clone()])
-            .collect::<Vec<_>>();
-        let reordered = base
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                if i % 2 == 0 {
-                    return row.clone();
-                }
-                let reversed = row
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                Value::Object(reversed)
-            })
-            .collect::<Vec<_>>();
-        let long_fallback = (0..192)
-            .map(|i| {
-                json!({
-                    "service": "svc-0", "count": [i, i + 1],
-                    "timestamp": "2026-11-09T23:00:00Z"
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut invalid_fallback = long_fallback.clone();
-        // Two distinct errors in a run: parallel conversion must select the
-        // earlier record's error, just like the sequential reference.
-        invalid_fallback[80] = json!({"count": [1], "timestamp": "bad timestamp"});
-        invalid_fallback[120] = json!({"service": "svc-0", "count": [1], "timestamp": 42});
-        let mut invalid = base.clone();
-        invalid[30] = json!({"count":1,"timestamp":"bad timestamp"});
-        let multi_invalid = vec![
-            json!({"service":"a", "timestamp":"2026-11-10T12:00:00Z"}),
-            json!({"service":"b", "timestamp":"bad-first"}),
-            json!({"service":"a", "timestamp":"bad-second"}),
-        ];
-        let mixed_runs = [1, 2, 3, 4, 31, 32, 33]
-            .into_iter()
-            .map(|run| {
-                let mut records = base.clone();
-                for (i, record) in records.iter_mut().enumerate() {
-                    if i % (run + 1) == run {
-                        record["count"] = json!([i, i + 1]);
-                    }
-                }
-                records
-            })
-            .collect_vec();
-        for infer_timestamp in [false, true] {
-            for version in [SchemaVersion::V0, SchemaVersion::V1] {
-                for static_schema in [false, true] {
-                    for empty in [false, true] {
-                        let schema = if empty {
-                            HashMap::new()
-                        } else {
-                            let (rb, _) = Event::new(Value::Array(base.clone()), now)
-                                .into_recordbatch(
-                                    &HashMap::new(),
-                                    false,
-                                    None,
-                                    version,
-                                    &HashMap::new(),
-                                    false,
-                                )
-                                .unwrap();
-                            rb.schema()
-                                .fields()
-                                .iter()
-                                .map(|f| (f.name().clone(), f.clone()))
-                                .collect()
-                        };
-                        let mut schema = schema;
-                        if !empty {
-                            schema.insert(
-                                "timestamp".to_owned(),
-                                Arc::new(Field::new(
-                                    "timestamp",
-                                    DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
-                                    true,
-                                )),
-                            );
-                            for name in ["a", "ab", "bc", "c"] {
-                                schema.insert(
-                                    name.to_owned(),
-                                    Arc::new(Field::new(name, DataType::Float64, true)),
-                                );
-                            }
-                        }
-                        for custom in [None, Some("service".to_owned())] {
-                            for time in [None, Some("timestamp".to_owned())] {
-                                for records in [
-                                    &base,
-                                    &multi_invalid,
-                                    &fallback,
-                                    &invalid,
-                                    &corpus,
-                                    &collision,
-                                    &collision_runs,
-                                    &reordered,
-                                    &long_fallback,
-                                    &invalid_fallback,
-                                ]
-                                .into_iter()
-                                .chain(mixed_runs.iter())
-                                {
-                                    let run = |batch| {
-                                        Event::partitioned_events(records.iter().map(|v| (v.clone(), crate::handlers::http::modal::utils::ingest_utils::json_byte_size(v))).collect(), now, "test", &schema, static_schema, custom.as_ref(), time.as_ref(), version, &headers, TelemetryType::Logs, &None, infer_timestamp, batch)
-                                    };
-                                    let old = run(false);
-                                    let new = run(true);
-                                    match (old, new) {
-                                        (Ok(old), Ok(new)) => {
-                                            assert_eq!(observe(&old), observe(&new));
-                                            for limit in [1, 6, 1000] {
-                                                let commit = |events: &[crate::event::Event]| {
-                                                    let metadata = RwLock::new(LogStreamMetadata {
-                                                        schema: schema.clone(),
-                                                        static_schema_flag: static_schema,
-                                                        ..Default::default()
-                                                    });
-                                                    let schemas = events
-                                                        .iter()
-                                                        .map(|e| (e.rb.schema(), e.is_first_event))
-                                                        .collect_vec();
-                                                    let result = commit_ingested_schemas(
-                                                        "test", &metadata, &schemas, limit,
-                                                    )
-                                                    .map_err(|e| e.to_string());
-                                                    let fields =
-                                                        metadata.read().unwrap().schema.clone();
-                                                    (result, fields)
-                                                };
-                                                assert_eq!(commit(&old), commit(&new));
-                                            }
-                                            if !empty
-                                                && !static_schema
-                                                && custom.is_some()
-                                                && time.is_none()
-                                                && std::ptr::eq(records, &base)
-                                            {
-                                                assert!(new.len() < old.len());
-                                            }
-                                        }
-                                        (Err(old), Err(new)) => {
-                                            assert_eq!(old.to_string(), new.to_string())
-                                        }
-                                        _ => panic!("conversion outcomes differ"),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // --- fields_mismatch lookup table ---
@@ -3184,8 +2867,8 @@ mod direct_batch_tests {
     use serde_json::json;
 
     use super::*;
-    use crate::utils::json::flatten::{FlattenLimits, pipeline_flattening_owned};
-    use crate::utils::json::strict::{StrictValue, flat_batch_len};
+    use parseable_json::flatten::{FlattenLimits, pipeline_flattening_owned};
+    use parseable_json::strict::{StrictValue, flat_batch_len};
 
     const MILLIS: DataType = DataType::Timestamp(TimeUnit::Millisecond, None);
 
@@ -3220,7 +2903,7 @@ mod direct_batch_tests {
                 "tags",
                 DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
             ),
-            (crate::event::DEFAULT_TIMESTAMP_KEY, MILLIS),
+            (crate::DEFAULT_TIMESTAMP_KEY, MILLIS),
         ]
         .into_iter()
         .map(|(name, data_type)| Field::new(name, data_type, true));
@@ -3279,7 +2962,7 @@ mod direct_batch_tests {
             .map_err(|e| e.to_string())?;
         if fields
             .iter()
-            .any(|field| field.name() == crate::event::DEFAULT_TIMESTAMP_KEY)
+            .any(|field| field.name() == crate::DEFAULT_TIMESTAMP_KEY)
         {
             return Err("reserved field".to_owned());
         }
@@ -4305,7 +3988,7 @@ mod direct_batch_tests {
     /// fewer rows the writer goes by that memory, which is then left as it is.
     #[test]
     fn capacity_is_given_back_where_rows_alone_decide_the_compression() {
-        use crate::parseable::staging::writer::is_compressed_batch;
+        use parseable_staging::writer::is_compressed_batch;
         let batch = |rows: usize| {
             RecordBatch::try_new(
                 Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false)])),

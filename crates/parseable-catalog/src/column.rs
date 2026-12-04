@@ -18,8 +18,10 @@
 
 use std::cmp::{max, min};
 
+#[cfg(feature = "datafusion")]
 use arrow_schema::DataType;
-use datafusion::scalar::ScalarValue;
+#[cfg(feature = "datafusion")]
+use datafusion_common::ScalarValue;
 use parquet::file::statistics::Statistics;
 use tracing::warn;
 
@@ -134,6 +136,7 @@ impl TypedStatistics {
         }
     }
 
+    #[cfg(feature = "datafusion")]
     pub fn min_max_as_scalar(self, datatype: &DataType) -> Option<(ScalarValue, ScalarValue)> {
         let (min, max) = match (self, datatype) {
             (TypedStatistics::Bool(stats), DataType::Boolean) => (
@@ -356,6 +359,7 @@ impl Column {
     /// opener substitutes a constant literal when `min == max && null_count == 0`
     /// are `Precision::Exact`, which would silently turn `[7.0, NaN]` into
     /// `[7.0, 7.0]`.
+    #[cfg(feature = "datafusion")]
     pub fn certified_min_max_as_scalar(
         &self,
         data_type: &DataType,
@@ -672,6 +676,7 @@ mod tests {
         assert!(!is_valid_float_range(f64::NAN, f64::NAN));
     }
 
+    #[cfg(feature = "datafusion")]
     #[test]
     fn min_max_as_scalar_returns_none_for_inverted_float_stats() {
         // Same shape as the user-reported panic: min slightly larger than max
@@ -683,6 +688,7 @@ mod tests {
         assert!(stats.min_max_as_scalar(&DataType::Float64).is_none());
     }
 
+    #[cfg(feature = "datafusion")]
     #[test]
     fn min_max_as_scalar_returns_none_for_nan_float_stats() {
         let stats = TypedStatistics::Float(Float64Type {
@@ -692,6 +698,7 @@ mod tests {
         assert!(stats.min_max_as_scalar(&DataType::Float64).is_none());
     }
 
+    #[cfg(feature = "datafusion")]
     #[test]
     fn min_max_as_scalar_returns_some_for_valid_float_stats() {
         let stats = TypedStatistics::Float(Float64Type { min: 0.5, max: 1.5 });
@@ -699,6 +706,7 @@ mod tests {
         assert!(result.is_some());
     }
 
+    #[cfg(feature = "datafusion")]
     #[test]
     fn min_max_as_scalar_supports_timestamps_and_rejects_invalid_int_ranges() {
         use arrow_schema::TimeUnit;
@@ -755,6 +763,7 @@ mod tests {
         let legacy: Column = serde_json::from_str(legacy_json).unwrap();
         assert!(legacy.stats_provenance.is_none());
         assert!(legacy.null_count.is_none());
+        #[cfg(feature = "datafusion")]
         assert!(
             legacy
                 .certified_min_max_as_scalar(&DataType::Timestamp(
@@ -787,6 +796,7 @@ mod tests {
         assert_eq!(decoded.stats_provenance, certified.stats_provenance);
     }
 
+    #[cfg(feature = "datafusion")]
     #[test]
     fn certified_min_max_withholds_floats_and_enforces_provenance_and_timestamp_units() {
         use arrow_schema::TimeUnit;

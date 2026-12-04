@@ -5,24 +5,25 @@ use std::{
 
 use chrono::{DateTime, Utc};
 
-use crate::{catalog::manifest::Manifest, utils::extract_datetime};
+use parseable_catalog::manifest::Manifest;
+use parseable_common::time::extract_datetime;
 
 #[derive(Debug)]
-pub(super) struct WorkItem {
+pub struct WorkItem {
     pub timestamp: DateTime<Utc>,
     pub path: String,
     pub size: u64,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct WorkPlan {
+pub struct WorkPlan {
     pub source_watermark: Option<DateTime<Utc>>,
     pub inventory_files: usize,
     pub active_minute_paths: BTreeSet<PathBuf>,
     pub items: Vec<WorkItem>,
 }
 
-pub(super) fn build_work(
+pub fn build_work(
     manifests: &BTreeMap<String, Vec<Manifest>>,
     latest_minutes: u64,
     cache_root: &Path,
@@ -82,7 +83,7 @@ pub(super) fn build_work(
     }
 }
 
-pub(super) fn minute_ancestor(path: &Path) -> Option<&Path> {
+pub fn minute_ancestor(path: &Path) -> Option<&Path> {
     for ancestor in path.ancestors() {
         let name = ancestor.file_name()?.to_string_lossy();
         if name.starts_with("minute=") {
@@ -105,7 +106,7 @@ pub(super) fn minute_ancestor(path: &Path) -> Option<&Path> {
     None
 }
 
-pub(super) fn local_file_matches_expected_size(path: &Path, expected_size: u64) -> bool {
+pub fn local_file_matches_expected_size(path: &Path, expected_size: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == expected_size)
 }
 
@@ -115,7 +116,7 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
 
-    use crate::catalog::manifest::{File, Manifest};
+    use parseable_catalog::manifest::{File, Manifest};
 
     use super::{build_work, local_file_matches_expected_size, minute_ancestor};
 

@@ -250,14 +250,21 @@ pub(crate) fn register_staging_memory_limit() {
     );
 }
 
-/// Registers the server's Prometheus counters with `parseable-otel`.
-/// Idempotent; called before OTLP ingest runs.
+/// Registers the server's Prometheus counters with `parseable-otel` and
+/// `parseable-event-format`. Idempotent; called before ingest runs.
 pub fn register_otel_metrics_hooks() {
     parseable_otel::set_metrics_hooks(parseable_otel::OtelMetricsHooks {
         on_logs: crate::metrics::increment_logs_collected_by_date,
         on_metrics: crate::metrics::increment_metrics_collected_by_date,
         on_traces: crate::metrics::increment_traces_collected_by_date,
     });
+    parseable_event_format::arrow::set_header_fields_not_applied_hook(
+        |stream_name, tenant_id, count| {
+            crate::metrics::HEADER_FIELDS_NOT_APPLIED
+                .with_label_values(&[stream_name, tenant_id])
+                .inc_by(count);
+        },
+    );
 }
 
 pub static PARSEABLE: Lazy<Parseable> = Lazy::new(|| {

@@ -67,12 +67,12 @@ use tracing::Instrument;
 
 use self::error::ExecuteError;
 pub use self::read_only::ReadOnlySql;
-pub use self::stream_schema_provider::{PartialTimeFilter, PartialTimeFilterExt};
 use self::stream_schema_provider::{
     GlobalSchemaProvider, HotTierStreamKey, MANIFEST_FETCH_CONCURRENCY,
     guarded_hot_tier_table_source as default_guarded_hot_tier_table_source,
     hot_tier_stream_key as default_hot_tier_stream_key,
 };
+pub use self::stream_schema_provider::{PartialTimeFilter, PartialTimeFilterExt};
 use crate::alerts::alert_structs::Conditions;
 use crate::alerts::alerts_utils::get_filter_string;
 use crate::catalog::Snapshot as CatalogSnapshot;

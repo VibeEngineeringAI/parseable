@@ -11,12 +11,12 @@ use chrono::{DateTime, Utc};
 
 use super::planner::minute_ancestor;
 
-pub(super) const INDEX_FILENAME: &str = ".hot_tier.index.v1.json";
+pub const INDEX_FILENAME: &str = ".hot_tier.index.v1.json";
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub(super) struct Checkpoint {
+pub struct Checkpoint {
     #[serde(default)]
     source_watermark: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -24,7 +24,7 @@ pub(super) struct Checkpoint {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub(super) struct MinuteTotals {
+pub struct MinuteTotals {
     pub bytes: u64,
     pub files: u64,
     #[serde(default)]
@@ -32,7 +32,7 @@ pub(super) struct MinuteTotals {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct RuntimeState {
+pub struct RuntimeState {
     checkpoint: Checkpoint,
     scans: HashMap<String, BucketScan>,
     used_bytes: u128,
@@ -249,7 +249,7 @@ impl RuntimeState {
     }
 }
 
-pub(super) async fn load_or_rebuild(stream_root: &Path) -> io::Result<RuntimeState> {
+pub async fn load_or_rebuild(stream_root: &Path) -> io::Result<RuntimeState> {
     tokio::fs::create_dir_all(stream_root).await?;
     let checkpoint_path = stream_root.join(INDEX_FILENAME);
     let previous = match tokio::fs::read(&checkpoint_path).await {
@@ -294,7 +294,7 @@ fn stage_checkpoint(root: &Path, snapshot: &Checkpoint) -> io::Result<tempfile::
     Ok(temp)
 }
 
-pub(super) async fn persist_checkpoint(stream_root: &Path, snapshot: Checkpoint) -> io::Result<()> {
+pub async fn persist_checkpoint(stream_root: &Path, snapshot: Checkpoint) -> io::Result<()> {
     let root = stream_root.to_owned();
     let temp = tokio::task::spawn_blocking(move || stage_checkpoint(&root, &snapshot))
         .await
@@ -392,7 +392,7 @@ impl DirectoryStamp {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct BucketScan {
+pub struct BucketScan {
     pub totals: MinuteTotals,
     directories: Vec<(PathBuf, DirectoryStamp)>,
     manifest: BTreeMap<PathBuf, u64>,
@@ -467,14 +467,14 @@ impl BucketScan {
     }
 }
 
-pub(super) async fn verify_bucket(stream_root: &Path, minute: &str) -> io::Result<MinuteTotals> {
+pub async fn verify_bucket(stream_root: &Path, minute: &str) -> io::Result<MinuteTotals> {
     let bucket = stream_root.join(minute);
     tokio::task::spawn_blocking(move || Ok(BucketScan::read(&bucket, None)?.totals))
         .await
         .map_err(io::Error::other)?
 }
 
-pub(super) async fn cleanup_stale_partials(stream_root: PathBuf) -> io::Result<usize> {
+pub async fn cleanup_stale_partials(stream_root: PathBuf) -> io::Result<usize> {
     let mut removed = 0;
     let mut pending = vec![stream_root];
     while let Some(directory) = pending.pop() {
@@ -505,7 +505,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use crate::catalog::manifest::{File, Manifest};
+    use parseable_catalog::manifest::{File, Manifest};
 
     use super::{
         INDEX_FILENAME, MinuteTotals, RuntimeState, cleanup_stale_partials, load_or_rebuild,

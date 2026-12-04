@@ -47,6 +47,9 @@ COPY crates/parseable-promql/Cargo.toml ./crates/parseable-promql/
 COPY crates/parseable-json/Cargo.toml ./crates/parseable-json/
 COPY crates/parseable-staging/Cargo.toml ./crates/parseable-staging/
 COPY crates/parseable-otel/Cargo.toml ./crates/parseable-otel/
+COPY crates/parseable-catalog/Cargo.toml ./crates/parseable-catalog/
+COPY crates/parseable-hottier/Cargo.toml ./crates/parseable-hottier/
+COPY crates/parseable-event-format/Cargo.toml ./crates/parseable-event-format/
 
 # Warm dependencies without UI assets so a frontend-only change does not
 # invalidate this layer. P_BUILD_NO_UI is scoped to this RUN on purpose:

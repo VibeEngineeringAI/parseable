@@ -40,9 +40,9 @@ pub fn extract_datetime(path: &str) -> Option<NaiveDateTime> {
     let bytes = path.as_bytes();
     let mut pos = 0;
     while pos + SEG_LEN <= bytes.len() {
-        let Some(rel) = bytes[pos..].windows(NEEDLE.len()).position(|w| w == NEEDLE) else {
-            return None;
-        };
+        let rel = bytes[pos..]
+            .windows(NEEDLE.len())
+            .position(|w| w == NEEDLE)?;
         let start = pos + rel;
         if start + SEG_LEN > bytes.len() {
             return None;
@@ -1434,8 +1434,7 @@ mod tests {
 
     #[test]
     fn extract_datetime_matches_partition_paths_and_handles_edge_cases() {
-        let dt =
-            extract_datetime("stream/date=2025-03-14/hour=09/minute=05/file.parquet").unwrap();
+        let dt = extract_datetime("stream/date=2025-03-14/hour=09/minute=05/file.parquet").unwrap();
         assert_eq!(
             dt,
             NaiveDate::from_ymd_opt(2025, 3, 14)

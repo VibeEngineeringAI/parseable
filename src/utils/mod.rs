@@ -23,7 +23,7 @@ pub mod cpu_pool;
 pub mod disk;
 pub mod error;
 pub mod header_parsing;
-pub mod human_size;
+pub use parseable_hottier::human_size;
 pub use parseable_json as json;
 #[cfg(test)]
 mod json_extractor_tests;

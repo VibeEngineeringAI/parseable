@@ -38,7 +38,7 @@ use crate::event::error::EventError;
 use crate::event::format::json::{FlatJsonBatch, try_parse_flat_json_bytes_to_recordbatch};
 use crate::event::format::known_schema::{self, KNOWN_SCHEMA_LIST};
 use crate::event::format::{self, EventFormat, LogSource, LogSourceEntry};
-use crate::event::{self, FORMAT_KEY, USER_AGENT_KEY};
+use crate::event::{self, EventIngestExt, FORMAT_KEY, USER_AGENT_KEY};
 #[cfg(test)]
 use crate::handlers::http::modal::utils::ingest_utils::ingest_helper;
 use crate::handlers::http::modal::utils::ingest_utils::{
