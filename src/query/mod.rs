@@ -350,14 +350,13 @@ pub(crate) fn ensure_small_file_cache_wired() {
         // Server tests run with `Options::default()` and keep the cache's own
         // default budget, as before the cache moved out of this crate.
         #[cfg(not(test))]
-        if let Some(parseable) = Lazy::get(&PARSEABLE) {
-            small_file_cache::set_pinned_metadata_cache_budget(
-                parseable.options.parquet_metadata_cache_size,
-            );
-        }
+        small_file_cache::set_pinned_metadata_cache_budget(
+            PARSEABLE.options.parquet_metadata_cache_size,
+        );
         crate::storage::FSConfig::register_local_cache_invalidator(
             small_file_cache::invalidate_local,
         );
+        small_file_cache::mark_local_invalidator_wired();
     });
 }
 

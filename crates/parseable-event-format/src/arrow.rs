@@ -63,6 +63,17 @@ pub fn get_timestamp_array(p_timestamp: DateTime<Utc>, size: usize) -> Timestamp
 
 /// Adds the ingestion timestamp and the custom fields of a request (the
 /// `x-p-<name>` headers and the generated `p_` fields) to an event's batch.
+///
+/// A custom field is a text column, and is skipped when the body already has
+/// a field of that name. `stream_schema` is the stream's schema: where it
+/// already has a field of that name with a type text does not merge into
+/// (`level: Float64` and a header `x-p-level`), the batch must not carry the
+/// name as text. A staged column that contradicts the stream's schema cannot
+/// be converted with the rest of the stream's data. So the value is stored in
+/// the stream's type when it can be represented in it (`x-p-level: 30`), and
+/// otherwise the custom field is left out of this event (the caller counts
+/// it with `count_custom_fields_not_applied`). The body's data is unaffected
+/// either way, and the request is not rejected.
 pub fn add_parseable_fields(
     rb: RecordBatch,
     p_timestamp: DateTime<Utc>,
@@ -122,6 +133,12 @@ pub fn add_parseable_fields(
 }
 
 /// A text column of `rows` copies of `value`, none of them null.
+///
+/// Both buffers are allocated once, at their final size. Collecting an
+/// iterator of the repeated value instead starts the value buffer empty and
+/// doubles it as it fills, which moves the bytes written so far at every
+/// growth and can leave up to twice the bytes the column holds allocated.
+/// Every request with a custom field builds one such column per field.
 fn repeated_utf8(value: &str, rows: usize) -> Result<StringArray, ArrowError> {
     rows.checked_add(1)
         .and_then(|n| n.checked_mul(std::mem::size_of::<i32>()))

@@ -24,7 +24,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     future::Future,
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
@@ -273,48 +273,33 @@ pub async fn local_file_size(path: PathBuf) -> io::Result<u64> {
     fs::metadata(path).await.map(|metadata| metadata.len())
 }
 
-/// Validates that `manifest_path` is a safe relative path (no absolute root,
-/// no `.` or `..` traversal components, no NUL bytes or backslashes) and joins
-/// it beneath `root`.
+/// Validates that `manifest_path` is a safe relative object-store path
+/// (matching `object_store::path::Path::parse` semantics: relative, no empty
+/// segments, no `.` or `..` segments, and no ASCII control characters, while
+/// permitting backslashes that may appear in custom-partition values) and
+/// joins it beneath `root`.
 pub fn hot_tier_disk_path(root: &Path, manifest_path: &str) -> io::Result<PathBuf> {
-    if manifest_path.is_empty() || manifest_path.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "hot-tier manifest path must be non-empty",
-        ));
-    }
-    let path = Path::new(manifest_path);
-    if path.is_absolute() {
+    if Path::new(manifest_path).is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "hot-tier manifest path must be relative",
         ));
     }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(seg) => {
-                if seg.to_str().is_some_and(|s| s.contains('\\')) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "hot-tier manifest path contains invalid separator",
-                    ));
-                }
-                normalized.push(seg);
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "hot-tier manifest path must not contain root or traversal components",
-                ));
-            }
-        }
-    }
-    if normalized.as_os_str().is_empty() {
+    let normalized = manifest_path.strip_suffix('/').unwrap_or(manifest_path);
+    if normalized.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "hot-tier manifest path must be non-empty",
         ));
+    }
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hot-tier manifest path contains invalid or traversal segment",
+            ));
+        }
     }
     Ok(root.join(normalized))
 }
@@ -632,6 +617,37 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
 
         assert!(hot_tier_disk_path(root.path(), "../outside.parquet").is_err());
+    }
+
+    #[test]
+    fn hot_tier_disk_path_matches_object_store_edge_cases() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Backslashes inside custom-partition values are valid object keys.
+        assert_eq!(
+            hot_tier_disk_path(root.path(), r"a/user=DOM\alice/f.parquet").unwrap(),
+            root.path().join(r"a/user=DOM\alice/f.parquet")
+        );
+        // Single trailing slash is normalized cleanly.
+        assert_eq!(
+            hot_tier_disk_path(root.path(), "a/b/").unwrap(),
+            root.path().join("a/b")
+        );
+        // Percent-encoded and non-ASCII segments are permitted literally.
+        assert_eq!(
+            hot_tier_disk_path(root.path(), "a/%2E%2E/café.parquet").unwrap(),
+            root.path().join("a/%2E%2E/café.parquet")
+        );
+
+        for bad in [
+            "", "/", "a//b", "a/b//", "./a", "a/./b", "a/.", "..", "a/../b", "a/b\nc", "a/b\tc",
+            "a/b\0c",
+        ] {
+            assert!(
+                hot_tier_disk_path(root.path(), bad).is_err(),
+                "expected hot_tier_disk_path to reject {bad:?}"
+            );
+        }
     }
 
     #[test]

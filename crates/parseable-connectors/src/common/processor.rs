@@ -24,9 +24,7 @@ pub trait Processor<IN, OUT>: Send + Sync + Sized + 'static {
 
     /// Distinguishes deterministic permanent errors (which can never succeed on
     /// retry) from transient failures that should be retried in place.
-    fn is_permanent_error(&self, _err: &anyhow::Error) -> bool {
-        false
-    }
+    fn is_permanent_error(&self, err: &anyhow::Error) -> bool;
 
     #[allow(unused_variables)]
     async fn post_stream(&self) -> anyhow::Result<()> {

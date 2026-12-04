@@ -46,16 +46,39 @@ use crate::{
 
 /// Server-side ingestion methods on [`Event`] (staging, schema commit, stats, live tail).
 pub trait EventIngestExt: Sized {
+    /// Processes the event, holding user-defined streams to the configured
+    /// dataset field limit.
     fn process(self) -> Result<(), EventError>;
+    /// Processes the event on an already-resolved stream handle, holding
+    /// user-defined streams to the configured dataset field limit without
+    /// re-looking up the stream in `PARSEABLE.streams`.
     fn process_on_stream(self, stream: &StreamRef) -> Result<(), EventError>;
+    /// Processes the event without enforcing the dataset field limit.
+    ///
+    /// For connector ingestion (such as Kafka), which commits source offsets
+    /// regardless of the outcome and cannot report a rejection back to the
+    /// producer; enforcing the limit there would silently drop data.
+    ///
+    /// Also used for events whose schemas were already checked and committed
+    /// together with `commit_ingested_schemas`, so that a request yielding
+    /// several events cannot fail on the limit after some were staged.
     fn process_without_field_limit(self) -> Result<(), EventError>;
+    /// Like `process_without_field_limit`, using an already-resolved stream
+    /// handle instead of re-looking up `PARSEABLE.streams`.
     fn process_without_field_limit_on_stream(self, stream: &StreamRef) -> Result<(), EventError>;
     fn stage_without_observers(self) -> Result<(), EventError>;
+    /// Prepares `self` on a CPU thread for `PreparedEventPush::push_async`:
+    /// computes the push key, checks and commits schema updates, and
+    /// pre-encodes the IPC batch so the caller can release its Rayon worker
+    /// before entering the stream's `PushQueue`.
     fn prepare_for_async_push_on_stream(
         self,
         stream: &StreamRef,
         field_limit: usize,
     ) -> Result<PreparedEventPush, EventError>;
+    /// Prepares an event whose schema key and IPC bytes were already computed
+    /// on a CPU thread, performing only in-memory schema checks on the caller
+    /// and deferring any rare `stage_schema_file` disk write to `push_async`.
     fn prepare_preencoded_for_async_push_on_stream(
         self,
         stream: &StreamRef,
@@ -987,7 +1010,7 @@ mod tests {
     fn header_fields_left_out_are_counted_per_stream() {
         use crate::{handlers::TelemetryType, parseable::DEFAULT_TENANT, storage::StreamType};
 
-        crate::parseable::register_otel_metrics_hooks();
+        crate::parseable::register_ingest_metrics_hooks();
         let name = "header-fields-counted";
         let schema = metadata(vec![
             p_timestamp(),

@@ -299,6 +299,10 @@ mod offset_marker_tests {
             }
             Ok(())
         }
+
+        fn is_permanent_error(&self, _err: &anyhow::Error) -> bool {
+            false
+        }
     }
 
     #[tokio::test]
@@ -357,6 +361,10 @@ mod offset_marker_tests {
             );
             Ok(())
         }
+
+        fn is_permanent_error(&self, _err: &anyhow::Error) -> bool {
+            false
+        }
     }
 
     #[tokio::test]
@@ -414,6 +422,10 @@ mod offset_marker_tests {
                 wait.await?;
             }
             Ok(())
+        }
+
+        fn is_permanent_error(&self, _err: &anyhow::Error) -> bool {
+            false
         }
     }
 

@@ -21,7 +21,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
     path::PathBuf,
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, RwLock},
 };
 
 use actix_web::http::{StatusCode, header::HeaderMap};
@@ -30,7 +30,6 @@ use bytes::Bytes;
 use chrono::Utc;
 use clap::{Parser, error::ErrorKind};
 use once_cell::sync::{Lazy, OnceCell};
-use regex::Regex;
 pub use staging::{
     StagingCapture, StagingDiskSource, StagingError, StagingMemoryBudget,
     configure_memory_staging_budget, memory_staging_budget_bytes,
@@ -103,13 +102,6 @@ pub const STREAM_EXISTS: &str = "Stream exists";
 
 /// OnceCell to return metastore
 pub static METASTORE: OnceCell<Arc<dyn Metastore>> = OnceCell::new();
-
-/// LazyLock for tenant id regex
-pub static TENANT_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    regex::RegexBuilder::new(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,35}$")
-        .build()
-        .expect("Unable to create tenant id validation regex")
-});
 
 pub use parseable_common::validate_tenant_id;
 
@@ -252,7 +244,7 @@ pub(crate) fn register_staging_memory_limit() {
 
 /// Registers the server's Prometheus counters with `parseable-otel` and
 /// `parseable-event-format`. Idempotent; called before ingest runs.
-pub fn register_otel_metrics_hooks() {
+pub fn register_ingest_metrics_hooks() {
     parseable_otel::set_metrics_hooks(parseable_otel::OtelMetricsHooks {
         on_logs: crate::metrics::increment_logs_collected_by_date,
         on_metrics: crate::metrics::increment_metrics_collected_by_date,
@@ -269,7 +261,7 @@ pub fn register_otel_metrics_hooks() {
 
 pub static PARSEABLE: Lazy<Parseable> = Lazy::new(|| {
     register_staging_memory_limit();
-    register_otel_metrics_hooks();
+    register_ingest_metrics_hooks();
     let parseable = build_parseable();
     // JSON and OTLP flattening/validation read their settings from their crates;
     // like this singleton, the first installation wins.

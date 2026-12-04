@@ -1429,11 +1429,30 @@ impl PinnedMetadataCache {
     }
 }
 
+mod globals {
+    use super::{LazyLock, PinnedMetadataCache, ShardedCache};
+
+    pub static CACHE: LazyLock<ShardedCache> = LazyLock::new(ShardedCache::new);
+    pub static PINNED_METADATA_CACHE: LazyLock<PinnedMetadataCache> =
+        LazyLock::new(PinnedMetadataCache::new);
+}
+
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub static CACHE: LazyLock<ShardedCache> = LazyLock::new(ShardedCache::new);
-#[doc(hidden)]
-pub static PINNED_METADATA_CACHE: LazyLock<PinnedMetadataCache> =
-    LazyLock::new(PinnedMetadataCache::new);
+pub use globals::{CACHE, PINNED_METADATA_CACHE};
+#[cfg(not(any(test, feature = "test-support")))]
+use globals::{CACHE, PINNED_METADATA_CACHE};
+
+static LOCAL_INVALIDATOR_WIRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Marks that the host process has registered [`invalidate_local`] with its
+/// local storage layer. Until this is called, [`install_with_policy`] safely
+/// downgrades [`LocalValidationMode::InProcessInvalidation`] to
+/// [`LocalValidationMode::Stat`] so stale reads cannot occur silently.
+pub fn mark_local_invalidator_wired() {
+    LOCAL_INVALIDATOR_WIRED.store(true, Ordering::Release);
+}
 
 /// Synchronous `LocalFS` / `HotTier` invalidation callback: evicts the cached
 /// body and pinned metadata of `path` (or, with `is_prefix`, of every file
@@ -2916,6 +2935,14 @@ pub fn install_with_policy(
             if !has_any_cacheable_local_file {
                 return Ok(plan);
             }
+            let validate = match validate {
+                LocalValidationMode::InProcessInvalidation
+                    if !LOCAL_INVALIDATOR_WIRED.load(Ordering::Acquire) =>
+                {
+                    LocalValidationMode::Stat
+                }
+                other => other,
+            };
             let admitted_to_cache = budget > 0
                 && !files.is_empty()
                 && view.admit_with_max_file(files, budget, effective_max_file);

@@ -53,8 +53,17 @@ pub struct Event {
     pub tenant_id: Option<String>,
 }
 
-/// Deterministic 64-bit hex key for a batch schema (field names + data types).
+/// Key of the staging writer, and so of the Arrow file, a batch is appended to.
 ///
+/// An Arrow IPC file declares one schema, so the key covers field names *and*
+/// types: a batch whose field has another type must not be appended to a file
+/// whose header declares the old one. Every name and type is framed, so
+/// `["ab", "c"]` and `["a", "bc"]` differ: `0xFF` never occurs in a UTF-8 name,
+/// and `DataType`'s hash is length-prefixed where it is variable.
+///
+/// The key is the first dot-separated component of a staged file name and is
+/// opaque everywhere else: discovery goes by extension and grouping by the
+/// rest of the name, so files named by an older key are still converted.
 /// Nullability, metadata and field order are not part of the key; the writer
 /// compares the exact schema before reusing a file (`Writer::push_disk_ref`).
 pub fn get_schema_key(fields: &[Arc<Field>]) -> String {
