@@ -37,15 +37,24 @@ WORKDIR /parseable
 # use CARGO_PROFILE_DEV_DEBUG=2 for a local build that needs it.
 ENV CARGO_PROFILE_DEV_DEBUG=line-tables-only
 
-# Cache dependencies
+# Cache dependencies (copy only manifests + dummy crate stubs so edits inside
+# crates/*/src do not invalidate the dependency warmup layer).
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY build_support ./build_support
+COPY crates/parseable-common/Cargo.toml ./crates/parseable-common/
+COPY crates/parseable-test-util/Cargo.toml ./crates/parseable-test-util/
+COPY crates/parseable-promql/Cargo.toml ./crates/parseable-promql/
+COPY crates/parseable-json/Cargo.toml ./crates/parseable-json/
+COPY crates/parseable-staging/Cargo.toml ./crates/parseable-staging/
+COPY crates/parseable-otel/Cargo.toml ./crates/parseable-otel/
 
 # Warm dependencies without UI assets so a frontend-only change does not
 # invalidate this layer. P_BUILD_NO_UI is scoped to this RUN on purpose:
 # build_support/native_ui.rs rejects it together with NEXT_ASSETS_PATH.
-RUN mkdir src && echo "fn main() {}" > src/main.rs \
-    && P_BUILD_NO_UI=1 cargo build && rm -rf src
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
+    && for d in crates/*; do mkdir -p "$d/src" && echo "" > "$d/src/lib.rs"; done \
+    && P_BUILD_NO_UI=1 cargo build \
+    && rm -rf src crates/*/src
 
 # The real build embeds the native UI. build.rs reruns on the env change;
 # the warmed dependencies are reused.
@@ -53,13 +62,14 @@ COPY --from=frontend /frontend/dist /parseable/frontend/dist
 ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
 
 # Build the actual binary
+COPY crates ./crates
 COPY src ./src
 COPY resources ./resources
-# Invalidate the dummy crate even when COPY preserves older source timestamps.
+# Invalidate the dummy crates even when COPY preserves older source timestamps.
 # Pass VERGEN_GIT_SHA via --build-arg so /api/v1/about reports the real commit
 # even though .git is intentionally excluded from this build stage.
 ARG VERGEN_GIT_SHA
-RUN touch src/main.rs src/lib.rs && cargo build
+RUN touch src/main.rs src/lib.rs crates/*/src/lib.rs && cargo build
 
 # final stage
 FROM docker.io/debian:bookworm-slim

@@ -23,6 +23,9 @@ HOT_MODULE_PREFIXES: Tuple[str, ...] = (
     "src/storage/",
     "src/metastore/",
     "src/connectors/kafka/",
+    "crates/parseable-otel/src/",
+    "crates/parseable-json/src/",
+    "crates/parseable-staging/src/",
 )
 
 HOT_MODULE_ROOT_FILES: Set[str] = {
@@ -31,6 +34,7 @@ HOT_MODULE_ROOT_FILES: Set[str] = {
 SKIP_EXACT_PATHS: Set[str] = {
     "src/test_alloc.rs",
     "src/test_http.rs",
+    "crates/parseable-test-util/src/lib.rs",
 }
 
 SKIP_EXACT_NAMES: Set[str] = {
@@ -2109,6 +2113,9 @@ def collect_rust_files(root: Path, paths: Optional[Sequence[str]]) -> List[Path]
         if not default_src.is_dir():
             raise RuntimeError(f"default source directory does not exist: {default_src}")
         targets.append(default_src)
+        default_crates = root / "crates"
+        if default_crates.is_dir():
+            targets.append(default_crates)
 
     files: List[Path] = []
     for t in targets:

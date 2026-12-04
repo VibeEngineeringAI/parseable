@@ -1,0 +1,32 @@
+[package]
+name = "parseable-json"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+parseable-common = { path = "../parseable-common" }
+anyhow = "1.0"
+chrono = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+# The server always builds serde_json with `preserve_order` (via its other
+# dependencies); strict decoding and flattening rely on insertion order.
+serde_json = { version = "1.0.150", features = ["preserve_order"] }
+simdutf8 = "0.1.5"
+thiserror = "2.0"
+tracing = "0.1.44"
+hotpath = { version = "0.16.0", optional = true, default-features = false }
+
+[dev-dependencies]
+parseable-test-util = { path = "../parseable-test-util" }
+proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
+
+[features]
+hotpath = ["dep:hotpath", "hotpath/hotpath"]
+# Test helpers (time-partition test state, generous limits, the strict-value
+# oracle) for the server's own unit tests.
+test-support = []

@@ -80,6 +80,21 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
 
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure sccache
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
+      - name: Install mold linker on Linux
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+
       - name: Install GCC 11 on Linux
         if: runner.os == 'Linux'
         run: |
@@ -95,8 +110,14 @@ jobs:
         env:
           CC: ${{ runner.os == 'Linux' && 'gcc-11' || '' }}
           CXX: ${{ runner.os == 'Linux' && 'g++-11' || '' }}
+          PARSEABLE_LINKER: ${{ runner.os == 'Linux' && 'auto' || '' }}
         shell: bash
         run: ./scripts/build-release.sh
+
+      - name: Show sccache stats
+        if: always()
+        shell: bash
+        run: sccache --show-stats || true
 
   # Kafka build for x86_64 Linux only
   build-kafka:
@@ -168,6 +189,20 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-gnu
 
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure sccache
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
+      - name: Install mold linker on Linux
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
@@ -195,7 +230,12 @@ jobs:
           CC: gcc-11
           CXX: g++-11
           LIBRDKAFKA_SSL_VENDORED: "1"
+          PARSEABLE_LINKER: auto
         run: ./scripts/build-release.sh --features kafka
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
 
   # Kafka build for aarch64 macOS
   build-kafka-mac:
@@ -242,6 +282,15 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: aarch64-apple-darwin
 
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure sccache
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
@@ -268,3 +317,7 @@ jobs:
         env:
           LIBRDKAFKA_SSL_VENDORED: "1"
         run: ./scripts/build-release.sh --features kafka
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true

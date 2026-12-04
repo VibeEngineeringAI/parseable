@@ -82,6 +82,8 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "parseable-common",
+ "parseable-json",
  "serde",
  "serde_json",
  "simdutf8",
@@ -94,6 +96,12 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+
+[[package]]
+name = "humantime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "iana-time-zone"
@@ -177,6 +185,30 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "parseable-common"
+version = "3.2.5"
+dependencies = [
+ "chrono",
+ "humantime",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "parseable-json"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "parseable-common",
+ "serde",
+ "serde_json",
+ "simdutf8",
+ "thiserror",
+ "tracing",
+]
 
 [[package]]
 name = "pin-project-lite"

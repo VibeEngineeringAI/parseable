@@ -100,8 +100,8 @@ pub fn current_convert_with(
         None,
         None,
         custom_partition,
-        SchemaVersion::V1,
-        &LogSource::Json,
+        parseable_common::SchemaVersion::V1,
+        &parseable_common::LogSource::Json,
         budget,
     )
 }

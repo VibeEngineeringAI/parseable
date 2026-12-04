@@ -63,6 +63,9 @@ jobs:
           cargo build --locked
           strip --strip-debug target/debug/parseable
           ls -lh target/debug/parseable
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
       - name: Package integration image
         run: |
           ctx="$RUNNER_TEMP/parseable-img"

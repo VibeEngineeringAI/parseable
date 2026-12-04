@@ -16,42 +16,49 @@
  *
  */
 
-use anyhow::Result;
-use vergen_gitcl::{
-    BuildBuilder, CargoBuilder, Emitter, GitclBuilder, RustcBuilder, SysinfoBuilder,
-};
+use std::{env, io};
 
-pub fn main() -> Result<()> {
-    ui::setup()?;
-
-    // Init vergen
-    println!("cargo:rerun-if-env-changed=VERGEN_GIT_SHA");
-    Emitter::default()
-        .add_instructions(&BuildBuilder::all_build()?)?
-        .add_instructions(&CargoBuilder::all_cargo()?)?
-        .add_instructions(&GitclBuilder::default().all().sha(true).build()?)?
-        .add_instructions(&RustcBuilder::all_rustc()?)?
-        .add_instructions(&SysinfoBuilder::all_sysinfo()?)?
-        .emit()?;
-
-    Ok(())
-}
+#[path = "build_support/git_sha.rs"]
+mod git_sha;
 
 #[path = "build_support/native_ui.rs"]
 mod native_ui;
 
+pub fn main() -> io::Result<()> {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/native_ui.rs");
+    println!("cargo:rerun-if-changed=build_support/git_sha.rs");
+
+    ui::setup()?;
+    emit_git_sha();
+
+    Ok(())
+}
+
+fn emit_git_sha() {
+    println!("cargo:rerun-if-env-changed=VERGEN_GIT_SHA");
+    let resolved = git_sha::resolve(
+        env::var("VERGEN_GIT_SHA").ok().as_deref(),
+        env::var("PROFILE").as_deref() == Ok("debug"),
+    );
+    for path in resolved.rerun_paths {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    println!("cargo:rustc-env=VERGEN_GIT_SHA={}", resolved.sha);
+}
+
 mod ui {
     use static_files::resource_dir;
-    use std::{env, fs, io, path::PathBuf};
+    use std::{env, io, path::PathBuf};
 
     use crate::native_ui;
+
+    const NO_UI_STUB: &str = "pub fn generate() -> ::std::collections::HashMap<&'static str, ::static_files::Resource> { ::std::collections::HashMap::new() }\n";
 
     pub fn setup() -> io::Result<()> {
         for name in ["NEXT_ASSETS_PATH", "P_BUILD_NO_UI", "LOCAL_ASSETS_PATH"] {
             println!("cargo:rerun-if-env-changed={name}");
         }
-        println!("cargo:rerun-if-changed=build.rs");
-        println!("cargo:rerun-if-changed=build_support/native_ui.rs");
         if env::var_os("LOCAL_ASSETS_PATH").is_some() {
             return Err(io::Error::other(
                 "LOCAL_ASSETS_PATH was removed with the classic UI; build frontend/ and set NEXT_ASSETS_PATH to its dist directory",
@@ -68,10 +75,8 @@ mod ui {
                 "cargo:warning=Building without a UI for backend development (P_BUILD_NO_UI=1)"
             );
             println!("cargo:rustc-env=UI_VERSION=disabled");
-            return fs::write(
-                PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("generated.rs"),
-                "pub fn generate() -> ::std::collections::HashMap<&'static str, ::static_files::Resource> { ::std::collections::HashMap::new() }\n",
-            );
+            let generated = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("generated.rs");
+            return native_ui::write_if_changed(&generated, NO_UI_STUB);
         }
         let path = assets.ok_or_else(|| io::Error::other(
             "Native UI assets are required. Run `cd frontend && npm ci && npm run build`, then set NEXT_ASSETS_PATH to frontend/dist. For backend-only debug development, set P_BUILD_NO_UI=1.",

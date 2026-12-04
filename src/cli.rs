@@ -36,9 +36,10 @@ pub const DEFAULT_USERNAME: &str = "admin";
 pub const DEFAULT_PASSWORD: &str = "admin";
 
 pub const DATASET_FIELD_COUNT_LIMIT: usize = 1000;
-pub const DEFAULT_MAX_FLATTEN_ROWS_PER_EVENT: usize = 1000;
-pub const DEFAULT_MAX_FLATTEN_ROWS_PER_REQUEST: usize = 10_000;
-pub const DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
+pub use parseable_json::config::{
+    DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST, DEFAULT_MAX_FLATTEN_ROWS_PER_EVENT,
+    DEFAULT_MAX_FLATTEN_ROWS_PER_REQUEST,
+};
 // The upload default equals the number of uploads a single stream ran at once
 // before these caps existed, so one stream syncs as it did then. The stream default
 // lets a 100-stream sync wave through without queueing
@@ -917,6 +918,24 @@ pub struct OidcConfig {
 }
 
 impl Options {
+    /// Flattening limits from these options; an unset (0) limit takes its default.
+    pub fn flatten_limits(&self) -> parseable_json::flatten::FlattenLimits {
+        parseable_json::flatten::FlattenLimits::from_configured(
+            self.max_flatten_rows_per_event,
+            self.max_flatten_rows_per_request,
+            self.max_flatten_bytes_per_request,
+        )
+    }
+
+    /// The settings JSON flattening and validation read from these options.
+    pub fn json_config(&self) -> parseable_json::JsonConfig {
+        parseable_json::JsonConfig {
+            event_flatten_level: self.event_flatten_level,
+            event_max_chunk_age: self.event_max_chunk_age,
+            flatten_limits: self.flatten_limits(),
+        }
+    }
+
     pub fn local_stream_data_path(&self, stream_name: &str, tenant_id: &Option<String>) -> PathBuf {
         if let Some(tenant_id) = tenant_id.as_ref() {
             self.local_staging_path.join(tenant_id).join(stream_name)
@@ -1266,5 +1285,17 @@ mod track_e {
                 String::from_utf8_lossy(&result.stderr)
             );
         }
+    }
+
+    #[test]
+    fn json_config_defaults_match_cli_defaults() {
+        let cli = Cli::try_parse_from(["parseable", "local-store"]).expect("default CLI parses");
+        let StorageOptions::Local(local) = cli.storage else {
+            panic!("expected local-store");
+        };
+        assert_eq!(
+            local.options.json_config(),
+            parseable_json::config::JsonConfig::default()
+        );
     }
 }

@@ -1,12 +1,14 @@
-//! Compiles the production JSON flattening sources twice, unmodified:
+//! Compiles the current `parseable-json` crate alongside the git-extracted
+//! baseline copy of `src/utils/json`:
 //!
-//! - `current_json`: the working tree's `src/utils/json/mod.rs` (and its `flatten`/`strict`
-//!   children), included by path.
-//! - `baseline_json`: the same files at the baseline revision, extracted by `build.rs`.
+//! - `current_json`: the working tree's `parseable-json` workspace crate.
+//! - `baseline_json`: the legacy `src/utils/json` files at the baseline
+//!   revision, extracted by `build.rs`.
 //!
-//! Both resolve `crate::parseable::PARSEABLE`, `crate::event::format::LogSource` and
-//! `crate::metadata::SchemaVersion` to the stubs below, which mirror the server's types
-//! and CLI defaults closely enough for the flattening paths and nothing more.
+//! `baseline_json` resolves `crate::parseable::PARSEABLE`,
+//! `crate::event::format::LogSource` and `crate::metadata::SchemaVersion` to
+//! the stubs below, which mirror the server's types and CLI defaults closely
+//! enough for the flattening paths and nothing more.
 
 #![allow(dead_code, unused_imports, clippy::all)]
 
@@ -14,8 +16,7 @@ pub mod alloc_counter;
 pub mod api;
 pub mod fixtures;
 
-#[path = "../../../src/utils/json/mod.rs"]
-pub mod current_json;
+pub use parseable_json as current_json;
 
 include!(concat!(env!("OUT_DIR"), "/baseline_modules.rs"));
 

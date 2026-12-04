@@ -468,13 +468,16 @@ fn allocation_cap_child() {
 /// approved ones.
 #[test]
 fn stub_defaults_match_server() {
-    let cli = include_str!("../../../src/cli.rs");
+    let config = include_str!("../../../crates/parseable-json/src/config.rs");
     for line in [
         "pub const DEFAULT_MAX_FLATTEN_ROWS_PER_EVENT: usize = 1000;",
         "pub const DEFAULT_MAX_FLATTEN_ROWS_PER_REQUEST: usize = 10_000;",
         "pub const DEFAULT_MAX_FLATTEN_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;",
     ] {
-        assert!(cli.contains(line), "src/cli.rs no longer has `{line}`");
+        assert!(
+            config.contains(line),
+            "crates/parseable-json/src/config.rs no longer has `{line}`"
+        );
     }
     assert_eq!(
         FlattenLimits::DEFAULT,

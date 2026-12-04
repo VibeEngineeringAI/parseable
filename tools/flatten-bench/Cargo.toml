@@ -18,6 +18,8 @@ doctest = false
 [dependencies]
 anyhow = "1.0"
 chrono = "0.4"
+parseable-common = { path = "../../crates/parseable-common" }
+parseable-json = { path = "../../crates/parseable-json" }
 serde = { version = "1.0.228", features = ["derive"] }
 # The server binary gets `preserve_order` through feature unification (serde_json
 # depends on indexmap in the root Cargo.lock), so Map behaves the same here.

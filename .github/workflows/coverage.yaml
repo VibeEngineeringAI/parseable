@@ -50,12 +50,17 @@ jobs:
       # `hotpath`, and `jemalloc-profiling` only adds `tikv-jemallocator/profiling`.
       # `hotpath` and `kafka` share no cfg, so the feature-free build plus the
       # all-features build reach every feature-gated branch.
-      - name: Check release and PGO shell scripts
-        run: bash -n scripts/build-release.sh scripts/pgo-train.sh
+      - name: Check build and helper shell scripts
+        run: |
+          for script in scripts/build-release.sh scripts/pgo-train.sh scripts/cargo-fast.sh; do
+            bash -n "$script"
+          done
       - name: Clippy without optional features
-        run: cargo clippy --locked --no-default-features -- -D warnings
+        run: cargo clippy --workspace --locked --no-default-features -- -D warnings
+      - name: Clippy parseable-staging without parquet feature
+        run: cargo clippy --locked -p parseable-staging --no-default-features -- -D warnings
       - name: Clippy with all features
-        run: cargo clippy --locked --all-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-features -- -D warnings
       - name: Check benchmark tool crates
         run: |
           cargo check --locked --manifest-path tools/compression-bench/Cargo.toml
@@ -64,15 +69,13 @@ jobs:
             git fetch --no-tags --depth=1 origin 547c5118583b8e3884a2b6920c3b5a0ffa675f87
           fi
           cargo check --locked --manifest-path tools/flatten-bench/Cargo.toml
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
 
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      # Coverage comes from -C instrument-coverage, not DWARF; line tables keep
-      # panic backtraces readable while shrinking objects, link time and cache.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Prepare Linux build resources
@@ -103,7 +106,7 @@ jobs:
       # `not(feature = "kafka")`, so it runs every default-feature test too.
       - name: Test with Kafka feature
         if: ${{ !inputs.coverage }}
-        run: cargo nextest run --locked --features kafka
+        run: cargo nextest run --workspace --locked --features parseable/kafka
       - name: Clear stale workspace coverage
         if: inputs.coverage
         run: cargo llvm-cov clean --workspace
@@ -112,7 +115,7 @@ jobs:
         env:
           # Exercise full 10 MiB OTLP payload tests on nightly/manual full runs.
           P_FULL_OTEL_TESTS: '1'
-        run: cargo llvm-cov nextest --locked --features kafka --no-report
+        run: cargo llvm-cov nextest --workspace --locked --features parseable/kafka --no-report
       - name: Generate coverage report
         if: inputs.coverage
         run: cargo llvm-cov report --lcov --output-path coverage.lcov
@@ -123,3 +126,6 @@ jobs:
           name: rust-coverage
           path: coverage.lcov
           if-no-files-found: error
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true

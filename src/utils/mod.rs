@@ -24,9 +24,11 @@ pub mod disk;
 pub mod error;
 pub mod header_parsing;
 pub mod human_size;
-pub mod json;
+pub use parseable_json as json;
+#[cfg(test)]
+mod json_extractor_tests;
 pub mod keyed_lock;
-pub mod time;
+pub use parseable_common::time;
 pub mod uid;
 pub mod update;
 

@@ -1,5 +1,5 @@
 name: Set up Rust CI
-description: Prepare the pinned Rust toolchain and, on request, frontend assets, Cargo tools and Kafka dependencies.
+description: Prepare the pinned Rust toolchain and, on request, frontend assets, Cargo tools, sccache, fast linker, and Kafka dependencies.
 inputs:
   cache-key:
     description: Separate compiler artifacts by CI workload.
@@ -18,6 +18,14 @@ inputs:
     default: 'false'
   install-kafka-deps:
     description: Install librdkafka build dependencies and patch its CMake minimum version.
+    required: false
+    default: 'true'
+  use-sccache:
+    description: Enable sccache backed by the GitHub Actions cache across Rust CI jobs.
+    required: false
+    default: 'true'
+  use-fast-linker:
+    description: Install and enable mold on Linux runners for faster linking.
     required: false
     default: 'true'
 runs:
@@ -49,6 +57,45 @@ runs:
       with:
         toolchain: ${{ steps.toolchain.outputs.channel }}
         components: ${{ inputs.components }}
+    - name: Set up sccache
+      if: inputs.use-sccache == 'true'
+      uses: mozilla-actions/sccache-action@v0.0.11
+    - name: Configure sccache environment
+      if: inputs.use-sccache == 'true'
+      shell: bash
+      run: |
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+        # sccache cannot cache rustc invocations with incremental compilation enabled.
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+    # Install and export the fast linker flags before Swatinem/rust-cache so
+    # rust-cache keys on the effective CARGO_TARGET_*_RUSTFLAGS.
+    - name: Install mold linker on Linux
+      if: inputs.use-fast-linker == 'true' && runner.os == 'Linux'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: mold
+    - name: Configure mold linker on Linux
+      if: inputs.use-fast-linker == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v mold >/dev/null 2>&1; then
+          echo "::warning title=Linker::mold not found on PATH; using default linker"
+          exit 0
+        fi
+        if ! printf 'int main(void) { return 0; }\n' | cc -fuse-ld=mold -x c - -o /dev/null >/dev/null 2>&1; then
+          echo "::warning title=Linker::cc rejected -fuse-ld=mold; using default linker"
+          exit 0
+        fi
+        host=$(rustc --print host-tuple)
+        target_key=$(printf '%s' "$host" | tr '[:lower:]-' '[:upper:]_')
+        var="CARGO_TARGET_${target_key}_RUSTFLAGS"
+        existing=${!var:-}
+        flag="-C link-arg=-fuse-ld=mold"
+        case " $existing " in
+          *"$flag"*) ;;
+          *) echo "$var=${existing:+$existing }$flag" >> "$GITHUB_ENV" ;;
+        esac
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.cache-key }}

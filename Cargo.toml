@@ -1,19 +1,32 @@
-[package]
-name = "parseable"
+[workspace]
+members = [
+    ".",
+    "crates/parseable-common",
+    "crates/parseable-test-util",
+    "crates/parseable-promql",
+    "crates/parseable-staging",
+    "crates/parseable-json",
+    "crates/parseable-otel",
+]
+exclude = [
+    "tools/compression-bench",
+    "tools/flatten-bench",
+    "tools/s3-wire-bench",
+]
+
+[workspace.package]
 version = "3.2.5"
 authors = ["Parseable Team <hi@parseable.com>"]
 edition = "2024"
 rust-version = "1.94.0"
-categories = ["logs", "observability", "metrics", "traces"]
-build = "build.rs"
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
 # Thresholds and disallowed methods are in clippy.toml. `needless_collect` is
 # left off: most of its hits here are false positives (collecting into a
 # HashSet to dedupe, or to release a borrow before mutating).
-[lints.clippy]
+[workspace.lints.clippy]
 perf = { level = "deny", priority = -1 }
 large_futures = "deny"
 large_stack_arrays = "deny"
@@ -34,7 +47,24 @@ zero_sized_map_values = "deny"
 format_push_string = "deny"
 format_collect = "deny"
 
+[package]
+name = "parseable"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+categories = ["logs", "observability", "metrics", "traces"]
+build = "build.rs"
+
+[lints]
+workspace = true
+
 [dependencies]
+parseable-common = { path = "crates/parseable-common" }
+parseable-promql = { path = "crates/parseable-promql" }
+parseable-json = { path = "crates/parseable-json" }
+parseable-otel = { path = "crates/parseable-otel" }
+parseable-staging = { path = "crates/parseable-staging", features = ["parquet"] }
 tokio-postgres = "0.7"
 deadpool-postgres = "0.14"
 tokio-postgres-rustls = "0.14"
@@ -246,19 +276,16 @@ tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats"] }
 
 [build-dependencies]
 static-files = "0.2"
-vergen-gitcl = { version = "9.1.0", features = [
-    "build",
-    "cargo",
-    "rustc",
-    "si",
-] }
-anyhow = "1.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 procfs = { version = "0.18.0", default-features = false }
 
 [dev-dependencies]
+parseable-test-util = { path = "crates/parseable-test-util" }
+parseable-json = { path = "crates/parseable-json", features = ["test-support"] }
+parseable-otel = { path = "crates/parseable-otel", features = ["test-support"] }
+parseable-staging = { path = "crates/parseable-staging", features = ["test-support"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 rstest = "0.26.1"
 arrow = "59.2.0"
@@ -269,6 +296,9 @@ debug = []
 jemalloc-profiling = ["tikv-jemallocator/profiling"]
 hotpath = [
     "dep:hotpath",
+    "parseable-staging/hotpath",
+    "parseable-json/hotpath",
+    "parseable-otel/hotpath",
     "hotpath/hotpath",
     "hotpath/hotpath-cpu",
     "hotpath/hotpath-alloc",
@@ -291,8 +321,32 @@ kafka = [
     "aws-config",
 ]
 
-# Optimize hot parsing/serialization dependencies in dev & test profiles (kept
-# identical across dev and test so cargo test + cargo build reuse one dep graph).
+# Line tables keep file:line in panic backtraces while shrinking dev/test
+# binaries, link time, and target/ disk usage (inherited by [profile.test]).
+# Override locally with CARGO_PROFILE_DEV_DEBUG=2 when inspecting locals in gdb/lldb.
+[profile.dev]
+debug = "line-tables-only"
+
+# Skip DWARF on build scripts/proc-macros and third-party crates, and apply
+# light optimization to dependencies so DataFusion/Arrow/Parquet/OTLP/Argon2
+# tests run much faster without slowing down incremental parseable rebuilds.
+# Kept identical across dev and test so cargo build + cargo test share one graph.
+[profile.dev.build-override]
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# Heavy C/parser deps that add >140s to cold dev builds when optimized but have
+# negligible impact on unit-test runtime.
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 0
+
+[profile.dev.package.sqlparser]
+opt-level = 0
+
+# Fast-compiling hot crypto/serialization/compression/regex crates in tests.
 [profile.dev.package.prost]
 opt-level = 2
 
@@ -300,6 +354,24 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.arrow-json]
+opt-level = 2
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.zstd]
+opt-level = 2
+
+[profile.dev.package.zstd-safe]
+opt-level = 2
+
+[profile.dev.package.brotli]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
 opt-level = 2
 
 [profile.release-lto]

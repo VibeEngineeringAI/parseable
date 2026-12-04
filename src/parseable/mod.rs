@@ -41,7 +41,7 @@ pub use streams::{Stream, StreamNotFound, StreamRef, Streams};
 use tokio::try_join;
 use tracing::error;
 
-pub const DEFAULT_TENANT: &str = "DEFAULT_TENANT";
+pub use parseable_common::DEFAULT_TENANT;
 
 #[cfg(feature = "kafka")]
 use crate::connectors::kafka::config::KafkaConfig;
@@ -82,14 +82,10 @@ use crate::{
 };
 
 mod schema_refresh;
-pub(crate) mod staging;
+pub(crate) use parseable_staging as staging;
 mod streams;
 
-/// File extension for arrow files in staging
-const ARROW_FILE_EXTENSION: &str = "arrows";
-
-/// Final extension segment for temporary staging files.
-const PART_FILE_EXTENSION: &str = "part";
+use parseable_staging::{ARROW_FILE_EXTENSION, PART_FILE_EXTENSION};
 
 /// Filename suffix for incomplete Arrow IPC files.
 const ARROW_PART_FILE_SUFFIX: &str = ".arrows.part";
@@ -254,7 +250,38 @@ pub(crate) async fn hold_stream_creation(
 }
 
 /// Shared state of the Parseable server.
+/// Sizes the automatic memory staging budget from this process's cgroup/host
+/// memory limit. Idempotent; called before staging is first used.
+pub(crate) fn register_staging_memory_limit() {
+    staging::memory_budget::set_memory_limit_provider(
+        crate::handlers::http::resource_check::effective_memory_limit_bytes,
+    );
+}
+
+/// Registers the server's Prometheus counters with `parseable-otel`.
+/// Idempotent; called before OTLP ingest runs.
+pub fn register_otel_metrics_hooks() {
+    parseable_otel::set_metrics_hooks(parseable_otel::OtelMetricsHooks {
+        on_logs: crate::metrics::increment_logs_collected_by_date,
+        on_metrics: crate::metrics::increment_metrics_collected_by_date,
+        on_traces: crate::metrics::increment_traces_collected_by_date,
+    });
+}
+
 pub static PARSEABLE: Lazy<Parseable> = Lazy::new(|| {
+    register_staging_memory_limit();
+    register_otel_metrics_hooks();
+    let parseable = build_parseable();
+    // JSON and OTLP flattening/validation read their settings from their crates;
+    // like this singleton, the first installation wins.
+    let _ = parseable_json::init_config(parseable.options.json_config());
+    let _ = parseable_otel::init_config(parseable_otel::OtelConfig {
+        flatten_exemplars: parseable.options.otel_flatten_exemplars,
+    });
+    parseable
+});
+
+fn build_parseable() -> Parseable {
     #[cfg(test)]
     if let Some(factory) = CONTRACT_PARSEABLE_FACTORY.get() {
         return factory();
@@ -387,7 +414,7 @@ pub static PARSEABLE: Lazy<Parseable> = Lazy::new(|| {
             )
         }
     }
-});
+}
 
 /// All state related to parseable, in one place.
 pub struct Parseable {

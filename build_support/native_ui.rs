@@ -39,6 +39,17 @@ pub fn validate(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Write `content` to `path` only when the file does not already contain identical bytes,
+/// avoiding unnecessary mtime bumps on generated files in `OUT_DIR`.
+pub fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    fs::write(path, content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +77,25 @@ mod tests {
         fs::write(root.join("assets/index-abc123.js"), "export {};").unwrap();
         validate(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn write_if_changed_preserves_file_when_identical_and_updates_on_change() {
+        let path = std::env::temp_dir().join(format!(
+            "parseable-write-if-changed-{}.rs",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        write_if_changed(&path, "const A: u8 = 1;\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "const A: u8 = 1;\n");
+        let mtime1 = fs::metadata(&path).unwrap().modified().unwrap();
+
+        write_if_changed(&path, "const A: u8 = 1;\n").unwrap();
+        let mtime2 = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2);
+
+        write_if_changed(&path, "const A: u8 = 2;\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "const A: u8 = 2;\n");
+        fs::remove_file(&path).unwrap();
     }
 }
