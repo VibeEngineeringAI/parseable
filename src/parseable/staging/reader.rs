@@ -3451,7 +3451,16 @@ fn scan_message_with_rows<R: Read>(
         ));
     }
 
-    metadata_buf.resize(metadata_size, 0);
+    if metadata_buf.len() < metadata_size {
+        if metadata_buf.capacity() < metadata_size {
+            let target_cap = metadata_size
+                .max(metadata_buf.capacity().saturating_mul(2))
+                .min(MAX_IPC_METADATA_BYTES);
+            metadata_buf.clear();
+            metadata_buf.reserve_exact(target_cap);
+        }
+        metadata_buf.resize(metadata_size, 0);
+    }
     reader.read_exact(&mut metadata_buf[..metadata_size])?;
     size += metadata_size;
 

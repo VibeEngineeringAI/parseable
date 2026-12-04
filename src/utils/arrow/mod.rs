@@ -483,6 +483,9 @@ fn is_constant_by<T: Copy>(slice: &[T], eq: impl Fn(T, T) -> bool) -> bool {
     if !eq(first, slice[1]) || !eq(first, slice[slice.len() - 1]) {
         return false;
     }
+    if slice.len() <= 3 {
+        return true;
+    }
     slice[2..slice.len() - 1].iter().all(|&v| eq(first, v))
 }
 
@@ -533,7 +536,15 @@ fn reverse_byte_array<T: ByteArrayType>(array: &ArrayRef, typed: &GenericByteArr
         }
     }
 
-    let total_bytes = offsets[len].as_usize() - offsets[0].as_usize();
+    let total_bytes = if null_count == 0 {
+        offsets[len].as_usize() - offsets[0].as_usize()
+    } else {
+        let nulls = typed.nulls().expect("null_count > 0 implies nulls buffer");
+        (0..len)
+            .filter(|&i| nulls.is_valid(i))
+            .map(|i| offsets[i + 1].as_usize() - offsets[i].as_usize())
+            .sum()
+    };
     let mut new_offsets: Vec<T::Offset> = Vec::with_capacity(len + 1);
     let mut new_values: Vec<u8> = Vec::with_capacity(total_bytes);
     let mut cur_offset = 0usize;
@@ -1425,5 +1436,66 @@ mod tests {
         let rev_f64 = reversed.column(5).as_primitive::<Float64Type>();
         assert_eq!(rev_f64.value(0).to_bits(), 0.0f64.to_bits());
         assert_eq!(rev_f64.value(rows - 1).to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
+    fn reverse_two_and_three_equal_non_null_values_does_not_panic() {
+        use arrow_array::{Float64Array, Int64Array};
+
+        for len in [2usize, 3usize, 4usize] {
+            let i64_col = Arc::new(Int64Array::from(vec![7_i64; len])) as ArrayRef;
+            let f64_col = Arc::new(Float64Array::from(vec![1.5_f64; len])) as ArrayRef;
+            let utf8_col = Arc::new(StringArray::from(vec!["same"; len])) as ArrayRef;
+            let bool_col = Arc::new(BooleanArray::from(vec![true; len])) as ArrayRef;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("i", DataType::Int64, false),
+                Field::new("f", DataType::Float64, false),
+                Field::new("s", DataType::Utf8, false),
+                Field::new("b", DataType::Boolean, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    i64_col.clone(),
+                    f64_col.clone(),
+                    utf8_col.clone(),
+                    bool_col.clone(),
+                ],
+            )
+            .unwrap();
+
+            let reversed = reverse(&batch);
+            assert_eq!(reversed, reverse_reference(&batch));
+            assert!(Arc::ptr_eq(reversed.column(0), &i64_col));
+            assert!(Arc::ptr_eq(reversed.column(1), &f64_col));
+            assert!(Arc::ptr_eq(reversed.column(2), &utf8_col));
+            assert!(Arc::ptr_eq(reversed.column(3), &bool_col));
+        }
+    }
+
+    #[test]
+    fn reverse_nullable_byte_array_does_not_reserve_discarded_null_payload() {
+        use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+
+        // Slot 0 is null with a 64 KiB backing payload; slot 1 is valid "x" (1 byte).
+        let mut backing = vec![b'a'; 64 * 1024];
+        backing.push(b'x');
+        let offsets = OffsetBuffer::new(vec![0_i32, 64 * 1024, 64 * 1024 + 1].into());
+        let nulls = NullBuffer::from(vec![false, true]);
+        let arr = Arc::new(
+            StringArray::try_new(offsets, Buffer::from_vec(backing), Some(nulls)).unwrap(),
+        ) as ArrayRef;
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema, vec![arr]).unwrap();
+
+        let reversed = reverse(&batch);
+        assert_eq!(reversed, reverse_reference(&batch));
+        let rev_str = reversed.column(0).as_string::<i32>();
+        assert_eq!(rev_str.values().len(), 1);
+        assert!(
+            rev_str.values().capacity() < 1024,
+            "reversed values buffer retained discarded null payload capacity: {}",
+            rev_str.values().capacity()
+        );
     }
 }
