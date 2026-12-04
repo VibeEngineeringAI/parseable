@@ -99,6 +99,7 @@ static GLOBAL_IDLE_PINNED_FDS: LazyLock<
 > = LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
 
 fn pinned_metadata_cache_budget() -> usize {
+    #[cfg(not(test))]
     if let Some(parseable) = once_cell::sync::Lazy::get(&crate::parseable::PARSEABLE) {
         return parseable.options.parquet_metadata_cache_size;
     }
