@@ -23,7 +23,7 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -79,7 +79,7 @@ const MESSAGE_READ_BUFFER_BYTES: usize = 256 * 1024;
 const MERGED_REVERSE_READ_BUFFER_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MIN_MESSAGE_READ_BUFFER_BYTES: usize = 8 * 1024;
 
-fn reverse_reader_buffer_bytes(file_count: usize) -> usize {
+pub(crate) fn reverse_reader_buffer_bytes(file_count: usize) -> usize {
     if file_count <= 1 {
         MESSAGE_READ_BUFFER_BYTES
     } else {
@@ -94,6 +94,124 @@ pub struct MergedReverseRecordReader {
     pub readers: Vec<StreamReader<BufReader<MessageRangeReader<File>>>>,
     pub readable_files: Vec<PathBuf>,
     pub invalid_files: Vec<PathBuf>,
+    /// Where the messages of each reader's file are, as the header scan that
+    /// opened it found them, in reader order.
+    pub(crate) layouts: Vec<StagedFileLayout>,
+}
+
+/// The complete messages of one staged Arrow file, found by the header scan
+/// that opened it, without reading any message body. A crash-truncated tail
+/// is not part of it. The log conversion plans its row groups from this.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedFileLayout {
+    pub(crate) path: PathBuf,
+    pub(crate) schema: Arc<Schema>,
+    /// The schema message.
+    pub(crate) schema_range: (u64, usize),
+    /// Every record batch message in file order: offset, size and the row
+    /// count its header declares.
+    pub(crate) batches: Vec<(u64, usize, usize)>,
+    /// Whether the file has dictionary batches. Their record batches can only
+    /// be decoded after them, in file order.
+    pub(crate) has_dictionaries: bool,
+}
+
+impl StagedFileLayout {
+    /// A decoder of the record batches `batches` (indexes into
+    /// [`Self::batches`]) of this file, yielding them in the given order.
+    /// Only valid for a file without dictionaries.
+    pub(crate) fn batch_reader(
+        &self,
+        batches: impl IntoIterator<Item = usize>,
+        buffer_bytes: usize,
+    ) -> io::Result<StreamReader<BufReader<MessageRangeReader<File>>>> {
+        debug_assert!(!self.has_dictionaries);
+        let mut ranges = vec![self.schema_range];
+        ranges.extend(batches.into_iter().map(|batch| {
+            let (offset, size, _) = self.batches[batch];
+            (offset, size)
+        }));
+        stream_reader_for_ranges(
+            File::open(&self.path)?,
+            Arc::from(ranges),
+            None,
+            buffer_bytes,
+        )
+    }
+
+    /// The key `MergedReverseRecordReader::merged_decoded_iter` orders each
+    /// record batch of this file by, in file order: the first timestamp of
+    /// the batch as decoded, `None` for a batch without rows or without a
+    /// millisecond timestamp column. Only that one column is decoded.
+    pub(crate) fn batch_order_keys(
+        &self,
+        time_partition: Option<&str>,
+    ) -> Result<Vec<Option<i64>>, ArrowError> {
+        let Some(column) = order_key_column(&self.schema, time_partition) else {
+            return Ok(vec![None; self.batches.len()]);
+        };
+        let mut ranges = vec![self.schema_range];
+        ranges.extend(self.batches.iter().map(|&(offset, size, _)| (offset, size)));
+        let mut reader = RangeBatchReader::try_new(
+            File::open(&self.path)?,
+            Arc::from(ranges),
+            Some(vec![column]),
+            MESSAGE_READ_BUFFER_BYTES,
+            Some(self.schema.clone()),
+        )?;
+        let mut keys = Vec::with_capacity(self.batches.len());
+        for &(_, _, rows) in &self.batches {
+            let batch = reader.next().ok_or_else(|| {
+                ArrowError::IpcError("Arrow IPC record batch missing from its range".to_owned())
+            })??;
+            if batch.num_rows() != rows {
+                return Err(ArrowError::IpcError(format!(
+                    "Arrow IPC record batch has {} rows, its header declares {rows}",
+                    batch.num_rows()
+                )));
+            }
+            keys.push(if rows == 0 {
+                None
+            } else {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .map(|array| array.value(0))
+            });
+        }
+        Ok(keys)
+    }
+}
+
+/// The column of `schema` that `get_timestamp_millis` reads a batch's order
+/// key from, if any.
+fn order_key_column(schema: &Schema, time_partition: Option<&str>) -> Option<usize> {
+    let is_millis = |index: usize| {
+        matches!(
+            schema.field(index).data_type(),
+            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, _)
+        )
+    };
+    let by_name = |name: &str| {
+        schema
+            .fields()
+            .iter()
+            .position(|field| field.name() == name)
+    };
+    if let Some(time_partition) = time_partition
+        && let Some(index) = by_name(time_partition)
+        && is_millis(index)
+    {
+        return Some(index);
+    }
+    if schema.fields().is_empty() {
+        return None;
+    }
+    if is_millis(0) {
+        return Some(0);
+    }
+    by_name(DEFAULT_TIMESTAMP_KEY).filter(|&index| is_millis(index))
 }
 
 #[derive(Debug)]
@@ -300,6 +418,7 @@ impl MergedReverseRecordReader {
         let _span = info_span!("open_arrow_files", file_count = file_paths.len()).entered();
         let mut readers = Vec::with_capacity(file_paths.len());
         let mut readable_files = Vec::with_capacity(file_paths.len());
+        let mut layouts = Vec::with_capacity(file_paths.len());
         let mut invalid_files = Vec::new();
         let read_buffer_bytes = reverse_reader_buffer_bytes(file_paths.len());
         for path in file_paths {
@@ -309,8 +428,8 @@ impl MergedReverseRecordReader {
                     continue;
                 }
                 Ok(file) => {
-                    let reader =
-                        match get_reverse_reader_with_buffer_capacity(file, read_buffer_bytes) {
+                    let (reader, layout) =
+                        match reverse_reader_with_layout(file, read_buffer_bytes, path) {
                             Ok(r) => r,
                             Err(err) => {
                                 error!(
@@ -321,6 +440,7 @@ impl MergedReverseRecordReader {
                             }
                         };
                     readers.push(reader);
+                    layouts.push(layout);
                     readable_files.push(path.clone());
                 }
             }
@@ -330,6 +450,7 @@ impl MergedReverseRecordReader {
             readers,
             readable_files,
             invalid_files,
+            layouts,
         }
     }
 
@@ -3360,28 +3481,46 @@ pub(crate) fn validated_complete_prefix_len<T: Read + Seek>(mut reader: T) -> io
 }
 
 fn get_reverse_reader_with_buffer_capacity<T: Read + Seek>(
-    mut reader: T,
+    reader: T,
     buffer_bytes: usize,
 ) -> Result<StreamReader<BufReader<MessageRangeReader<T>>>, io::Error> {
-    let mut messages = complete_messages(&mut reader)?;
+    reverse_reader_with_layout(reader, buffer_bytes, Path::new("")).map(|(reader, _)| reader)
+}
+
+type RangeStreamReader<T> = StreamReader<BufReader<MessageRangeReader<T>>>;
+
+/// A reverse reader over the complete messages of `reader`, and where those
+/// messages are: see [`StagedFileLayout`] (whose path is `path`).
+fn reverse_reader_with_layout<T: Read + Seek>(
+    mut reader: T,
+    buffer_bytes: usize,
+    path: &Path,
+) -> Result<(RangeStreamReader<T>, StagedFileLayout), io::Error> {
+    let (scanned, _, _) = scan_complete_messages(&mut reader, 0)?;
+    let has_dictionaries = scanned
+        .iter()
+        .any(|msg| msg.header == MessageHeader::DictionaryBatch);
+    let schema_range = (scanned[0].offset as u64, scanned[0].size);
+    let batches = scanned
+        .iter()
+        .filter(|msg| msg.header == MessageHeader::RecordBatch)
+        .map(|msg| (msg.offset as u64, msg.size, msg.rows.unwrap_or_default()))
+        .collect();
+    let mut messages: Vec<(u64, usize)> = scanned
+        .into_iter()
+        .map(|msg| (msg.offset as u64, msg.size))
+        .collect();
 
     // Reverse everything leaving the first because it has schema message,
     // unless dictionary messages require original IPC order.
-    if !messages
-        .iter()
-        .any(|(header, _, _)| *header == MessageHeader::DictionaryBatch)
-    {
+    if !has_dictionaries {
         messages[1..].reverse();
     }
-    let messages = messages
-        .into_iter()
-        .map(|(_, offset, size)| (offset as u64, size))
-        .collect();
 
     // reset reader
     reader.rewind()?;
 
-    StreamReader::try_new(
+    let reader = StreamReader::try_new(
         BufReader::with_capacity(buffer_bytes, MessageRangeReader::new(reader, messages)),
         None,
     )
@@ -3390,7 +3529,15 @@ fn get_reverse_reader_with_buffer_capacity<T: Read + Seek>(
             io::ErrorKind::InvalidData,
             format!("Invalid arrow stream: {e}"),
         )
-    })
+    })?;
+    let layout = StagedFileLayout {
+        path: path.to_path_buf(),
+        schema: reader.schema(),
+        schema_range,
+        batches,
+        has_dictionaries,
+    };
+    Ok((reader, layout))
 }
 
 /// Hard upper bound on a single IPC FlatBuffer metadata payload to prevent
