@@ -94,9 +94,10 @@ const DEFAULT_PINNED_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024;
 static PINNED_FD_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PINNED_FDS)));
 static NEXT_REQUEST_VIEW_ID: AtomicU64 = AtomicU64::new(1);
-static GLOBAL_IDLE_PINNED_FDS: LazyLock<
-    Mutex<std::collections::VecDeque<(u64, Arc<SharedPinnedLocalFile>)>>,
-> = LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
+/// Idle pinned local FDs as `(request_view_id, file)`, oldest first.
+type IdlePinnedFds = std::collections::VecDeque<(u64, Arc<SharedPinnedLocalFile>)>;
+static GLOBAL_IDLE_PINNED_FDS: LazyLock<Mutex<IdlePinnedFds>> =
+    LazyLock::new(|| Mutex::new(IdlePinnedFds::new()));
 
 fn pinned_metadata_cache_budget() -> usize {
     #[cfg(not(test))]
