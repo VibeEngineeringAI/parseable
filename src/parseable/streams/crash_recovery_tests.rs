@@ -1210,6 +1210,70 @@ fn snapshots_preserve_failed_group_retry_and_deferred_startup_state() {
 }
 
 #[test]
+fn mixed_codec_staging_sources_convert_to_parquet_exactly_once() {
+    use crate::parseable::staging::writer::{DiskWriter, PreEncodedBatch, StagingIpcCompression};
+
+    // A restart may find `.arrows` written by releases that only wrote
+    // uncompressed or LZ4 frames, or a file that mixed every codec. Rewrite
+    // the fixture's two sources that way and convert them through the real
+    // group path, exactly once.
+    let dir = TempDir::new().unwrap();
+    let stream = fixture(&dir, Case::default());
+    let sources = stream.arrow_files();
+    assert_eq!(sources.len(), 2);
+    let encodings = [
+        (StagingIpcCompression::None, None),
+        (StagingIpcCompression::Lz4, None),
+        (StagingIpcCompression::Zstd, Some(1)),
+        (StagingIpcCompression::Zstd, Some(-1)),
+        (StagingIpcCompression::Zstd, Some(-3)),
+    ];
+    for (file_index, source) in sources.iter().enumerate() {
+        let batches = arrow_ipc::reader::StreamReader::try_new(File::open(source).unwrap(), None)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!batches.is_empty());
+        let schema = batches[0].schema();
+        let base = dir.path().join(format!(
+            "rewritten-{file_index}.date=2020-01-02.data.arrows"
+        ));
+        let mut writer = DiskWriter::try_new_with_compression(
+            &base,
+            schema,
+            TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY),
+            StagingIpcCompression::Lz4,
+        )
+        .unwrap();
+        for (index, batch) in batches.iter().enumerate() {
+            let (compression, level) = encodings[(file_index + index) % encodings.len()];
+            let encoded = match level {
+                Some(level) => PreEncodedBatch::encode_with_zstd_level(batch, level),
+                None => PreEncodedBatch::encode_with(batch, compression),
+            }
+            .unwrap()
+            .unwrap();
+            writer.write_preencoded(batch, Some(&encoded)).unwrap();
+        }
+        let sealed = writer.seal().unwrap_or_else(|(_, err)| panic!("{err}"));
+        fs::rename(&sealed.part, source).unwrap();
+    }
+
+    let now = SystemTime::now();
+    let (claim, mut groups) =
+        stream.claim_conversion_groups(now, minute_from_system_time(now) - 1, false, true);
+    assert_eq!(groups.len(), 1);
+    let (output, sources) = groups.pop().unwrap();
+    assert_eq!(sources.len(), 2);
+    stream
+        .convert_arrow_group(output.clone(), sources, None, None, &None)
+        .unwrap();
+    drop(claim);
+    assert_eq!(read_all(&[output]).pairs, expected_pairs(false));
+    assert_clean_residue(&stream);
+}
+
+#[test]
 fn journal_removal_collects_processing_directory_without_an_extra_sync() {
     let dir = TempDir::new().unwrap();
     let stream = fixture(&dir, Case::default());

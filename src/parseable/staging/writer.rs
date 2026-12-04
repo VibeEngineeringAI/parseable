@@ -99,26 +99,47 @@ fn staging_options() -> IpcWriteOptions {
     IpcWriteOptions::try_new(8, false, MetadataVersion::V5).expect("valid staging IPC alignment")
 }
 
-static ZSTD_OPTIONS: Lazy<IpcWriteOptions> = Lazy::new(|| {
-    const VAR: &str = "P_STAGING_IPC_ZSTD_LEVEL";
-    let options = staging_options()
+const DEFAULT_ZSTD_LEVEL: i32 = -1;
+
+fn zstd_options(level: i32) -> IpcWriteOptions {
+    staging_options()
         .try_with_compression(Some(CompressionType::ZSTD))
-        .expect("V5 supports compression");
-    if let Ok(value) = std::env::var(VAR) {
-        if let Some(options) = value
-            .trim()
-            .parse::<i32>()
-            .ok()
-            .and_then(|level| options.clone().try_with_compression_level(Some(level)).ok())
-        {
-            return options;
+        .expect("V5 supports compression")
+        .try_with_compression_level(Some(level))
+        .expect("validated zstd level")
+}
+
+/// `P_STAGING_IPC_ZSTD_LEVEL`, the level used by the `zstd` codec.
+///
+/// `IpcWriteOptions::try_with_compression_level` validates against
+/// `zstd::compression_level_range()` (`ZSTD_minCLevel()..=ZSTD_maxCLevel()`,
+/// `-131072..=22` with zstd 1.5.7), so negative "fast" levels such as `-1`,
+/// `-3` and `-5` are accepted. The zstd frame carries no level, only the
+/// codec, so every reader (including older ones) decodes fast-level frames
+/// exactly like level-1 frames. An out-of-range or unparsable value keeps the
+/// default rather than failing staging startup.
+static ZSTD_LEVEL: Lazy<i32> = Lazy::new(|| {
+    const VAR: &str = "P_STAGING_IPC_ZSTD_LEVEL";
+    let Ok(value) = std::env::var(VAR) else {
+        return DEFAULT_ZSTD_LEVEL;
+    };
+    let Ok(level) = value.trim().parse::<i32>() else {
+        tracing::warn!("Invalid {VAR}={value:?}; using level {DEFAULT_ZSTD_LEVEL}");
+        return DEFAULT_ZSTD_LEVEL;
+    };
+    match staging_options()
+        .try_with_compression(Some(CompressionType::ZSTD))
+        .and_then(|options| options.try_with_compression_level(Some(level)))
+    {
+        Ok(_) => level,
+        Err(err) => {
+            tracing::warn!("Invalid {VAR}={value:?} ({err}); using level {DEFAULT_ZSTD_LEVEL}");
+            DEFAULT_ZSTD_LEVEL
         }
-        tracing::warn!("Invalid {VAR}={value:?}; using level 1");
     }
-    options
-        .try_with_compression_level(Some(1))
-        .expect("valid zstd level")
 });
+
+static ZSTD_OPTIONS: Lazy<IpcWriteOptions> = Lazy::new(|| zstd_options(*ZSTD_LEVEL));
 
 pub const STAGING_IPC_COMPRESSION_VAR: &str = "P_STAGING_IPC_COMPRESSION";
 
@@ -127,11 +148,22 @@ pub const STAGING_IPC_COMPRESSION_VAR: &str = "P_STAGING_IPC_COMPRESSION";
 /// Every message names its own codec, so files written with any setting, and
 /// files mixing `none`, `lz4`, and `zstd` with uncompressed small batches, are
 /// read by the same readers. Changing the setting needs no migration.
+///
+/// The default is `zstd` at its fast level `-1`. Measured on a 2,000-row,
+/// 12-field synthetic log batch (398 KiB uncompressed), against LZ4:
+/// `zstd(-1)` writes 22% fewer bytes, encodes in 1.5x the CPU (0.11 ms more
+/// per batch, 163 vs 108 ns/row) and decodes in 1.3x the CPU (88 vs 67 ns/row).
+/// `zstd(1)` halves the bytes again but costs 224 ns/row encoding and 1.8x
+/// LZ4's decode CPU. `zstd(-3)` encodes only 3% faster than `-1` while
+/// writing 20% more bytes, and LZ4 stays within 7% of `zstd(-3)` on bytes
+/// while encoding faster. So `-1` is the knee: it keeps staging decodes
+/// close to LZ4 and ingest CPU within a fraction of a millisecond per
+/// request, while materially shrinking staging files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StagingIpcCompression {
     None,
-    #[default]
     Lz4,
+    #[default]
     Zstd,
 }
 
@@ -147,6 +179,14 @@ impl StagingIpcCompression {
             Self::Zstd => ZSTD_OPTIONS.clone(),
         }
     }
+
+    /// The zstd level whose encoder state this codec needs, if any.
+    fn zstd_level(self) -> Option<i32> {
+        match self {
+            Self::Zstd => Some(*ZSTD_LEVEL),
+            Self::None | Self::Lz4 => None,
+        }
+    }
 }
 
 impl FromStr for StagingIpcCompression {
@@ -154,7 +194,8 @@ impl FromStr for StagingIpcCompression {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "" | "lz4" | "lz4_frame" => Ok(Self::Lz4),
+            "" => Ok(Self::default()),
+            "lz4" | "lz4_frame" => Ok(Self::Lz4),
             "zstd" => Ok(Self::Zstd),
             "none" | "uncompressed" => Ok(Self::None),
             other => Err(format!(
@@ -164,11 +205,12 @@ impl FromStr for StagingIpcCompression {
     }
 }
 
-/// `P_STAGING_IPC_COMPRESSION`: `lz4` (default), `zstd`, or `none` (`uncompressed`).
+/// `P_STAGING_IPC_COMPRESSION`: `zstd` (default, level `-1`), `lz4`, or `none`
+/// (`uncompressed`).
 pub static STAGING_IPC_COMPRESSION: Lazy<StagingIpcCompression> =
     Lazy::new(|| match std::env::var(STAGING_IPC_COMPRESSION_VAR) {
         Ok(value) => value.parse().unwrap_or_else(|err| {
-            tracing::warn!("{STAGING_IPC_COMPRESSION_VAR}: {err}; using lz4");
+            tracing::warn!("{STAGING_IPC_COMPRESSION_VAR}: {err}; using zstd");
             StagingIpcCompression::default()
         }),
         Err(_) => StagingIpcCompression::default(),
@@ -189,8 +231,31 @@ fn has_dictionary(schema: &Schema) -> bool {
 
 thread_local! {
     // Reuses the flatbuffer builder and the zstd context between the batches
-    // a thread encodes.
-    static PREENCODE_CONTEXT: RefCell<IpcWriteContext> = RefCell::default();
+    // a thread encodes. `IpcWriteContext` caches its zstd compressor on first
+    // use and arrow-ipc 59.3.2 ignores the level of later encodes, so a
+    // thread that uses two levels needs one context per level; otherwise the
+    // second level would silently compress at the first level's setting.
+    // Production configures one process-wide level, so a thread holds one.
+    static PREENCODE_CONTEXT: RefCell<Vec<(Option<i32>, IpcWriteContext)>> = RefCell::default();
+}
+
+/// Runs `f` with this thread's encoder context for zstd `level` (`None` for
+/// the other codecs, which keep no level-dependent state).
+fn with_preencode_context<T>(
+    level: Option<i32>,
+    f: impl FnOnce(&mut IpcWriteContext) -> Result<T, ArrowError>,
+) -> Result<T, ArrowError> {
+    PREENCODE_CONTEXT.with(|contexts| {
+        let mut contexts = contexts.borrow_mut();
+        let index = match contexts.iter().position(|(key, _)| *key == level) {
+            Some(index) => index,
+            None => {
+                contexts.push((level, IpcWriteContext::default()));
+                contexts.len() - 1
+            }
+        };
+        f(&mut contexts[index].1)
+    })
 }
 
 /// The IPC stream message of one record batch, encoded and compressed ahead
@@ -237,22 +302,41 @@ impl PreEncodedBatch {
         rb: &RecordBatch,
         compression: StagingIpcCompression,
     ) -> Result<Option<Self>, ArrowError> {
-        if has_dictionary(rb.schema_ref()) {
-            return Ok(None);
-        }
         let options = if is_compressed_batch(rb) {
             compression.write_options()
         } else {
             staging_options()
         };
-        let bytes = PREENCODE_CONTEXT.with(|context| {
+        Self::encode_with_options(rb, &options, compression.zstd_level())
+    }
+
+    /// `encode_with` at an explicit zstd level, used by tests and benchmarks
+    /// to compare levels and to build files mixing them.
+    #[cfg(test)]
+    pub(crate) fn encode_with_zstd_level(
+        rb: &RecordBatch,
+        level: i32,
+    ) -> Result<Option<Self>, ArrowError> {
+        let options = if is_compressed_batch(rb) {
+            zstd_options(level)
+        } else {
+            staging_options()
+        };
+        Self::encode_with_options(rb, &options, Some(level))
+    }
+
+    fn encode_with_options(
+        rb: &RecordBatch,
+        options: &IpcWriteOptions,
+        zstd_level: Option<i32>,
+    ) -> Result<Option<Self>, ArrowError> {
+        if has_dictionary(rb.schema_ref()) {
+            return Ok(None);
+        }
+        let bytes = with_preencode_context(zstd_level, |context| {
             let mut dictionaries = DictionaryTracker::new(false);
-            let (dictionary_messages, message) = IpcDataGenerator::default().encode(
-                rb,
-                &mut dictionaries,
-                &options,
-                &mut context.borrow_mut(),
-            )?;
+            let (dictionary_messages, message) =
+                IpcDataGenerator::default().encode(rb, &mut dictionaries, options, context)?;
             if !dictionary_messages.is_empty() {
                 return Err(ArrowError::IpcError(
                     "unexpected dictionary in a pre-encoded staging batch".to_owned(),
@@ -260,7 +344,7 @@ impl PreEncodedBatch {
             }
             let mut bytes =
                 Vec::with_capacity(message.ipc_message.len() + message.arrow_data.len() + 128);
-            write_message(&mut bytes, message, &options)?;
+            write_message(&mut bytes, message, options)?;
             Ok(bytes)
         })?;
         Ok(Some(Self {
@@ -1399,12 +1483,15 @@ impl DiskWriter {
             } else {
                 &raw_options
             };
-            PREENCODE_CONTEXT.with(|context| -> Result<(), ArrowError> {
+            let zstd_level = (self.compression == StagingIpcCompression::Zstd
+                && std::ptr::eq(options, &self.compressed_options))
+            .then(|| *ZSTD_LEVEL);
+            with_preencode_context(zstd_level, |context| {
                 let (dictionaries, message) = IpcDataGenerator::default().encode(
                     rb,
                     &mut self.dictionaries,
                     options,
-                    &mut context.borrow_mut(),
+                    context,
                 )?;
                 for dictionary in dictionaries {
                     write_message(self.inner.get_mut(), dictionary, options)?;
@@ -3795,7 +3882,9 @@ mod staged_group_tests {
         time::{Duration, Instant},
     };
 
-    use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
+    use arrow_array::{
+        Array, ArrayRef, Int32Array, RecordBatch, StringArray, TimestampMillisecondArray,
+    };
     use arrow_ipc::reader::StreamReader;
     use arrow_schema::{DataType, Field, Schema};
     use chrono::Utc;
@@ -3935,7 +4024,6 @@ mod staged_group_tests {
             ("lz4", StagingIpcCompression::Lz4),
             (" LZ4 ", StagingIpcCompression::Lz4),
             ("lz4_frame", StagingIpcCompression::Lz4),
-            ("", StagingIpcCompression::Lz4),
             ("zstd", StagingIpcCompression::Zstd),
             ("ZSTD", StagingIpcCompression::Zstd),
             ("none", StagingIpcCompression::None),
@@ -3945,13 +4033,49 @@ mod staged_group_tests {
         ] {
             assert_eq!(value.parse::<StagingIpcCompression>().unwrap(), expected);
         }
+        // An empty value selects the default, which is now zstd at its fast
+        // level: on the measured 12-field log batch it writes 22% fewer bytes
+        // than LZ4 at 1.5x encode CPU and 1.3x decode CPU. LZ4 remains an
+        // explicit choice and reads back the same.
+        assert_eq!(
+            "".parse::<StagingIpcCompression>().unwrap(),
+            StagingIpcCompression::Zstd
+        );
         assert!("snappy".parse::<StagingIpcCompression>().is_err());
-        assert_eq!(StagingIpcCompression::default(), StagingIpcCompression::Lz4);
+        assert_eq!(
+            StagingIpcCompression::default(),
+            StagingIpcCompression::Zstd
+        );
         // Nothing in the test environment selects another codec, and the
         // default remains available independently of explicit-codec tests.
         if std::env::var_os(STAGING_IPC_COMPRESSION_VAR).is_none() {
-            assert_eq!(*STAGING_IPC_COMPRESSION, StagingIpcCompression::Lz4);
+            assert_eq!(*STAGING_IPC_COMPRESSION, StagingIpcCompression::Zstd);
         }
+    }
+
+    #[test]
+    fn zstd_accepts_fast_negative_levels() {
+        // `try_with_compression_level` validates against
+        // `zstd::compression_level_range()`, whose negative end is
+        // `ZSTD_minCLevel()` (-131072 for zstd 1.5.7).
+        let options = staging_options()
+            .try_with_compression(Some(CompressionType::ZSTD))
+            .unwrap();
+        for level in [-1, -2, -3, -5] {
+            assert!(
+                options
+                    .clone()
+                    .try_with_compression_level(Some(level))
+                    .is_ok(),
+                "level {level}"
+            );
+        }
+        let out_of_range = -zstd::compression_level_range().start() - 1;
+        assert!(
+            options
+                .try_with_compression_level(Some(out_of_range))
+                .is_err()
+        );
     }
 
     #[test]
@@ -4115,6 +4239,156 @@ mod staged_group_tests {
         assert!(none.len() > lz4.len());
     }
 
+    /// A 2,000-row, 12-field flat log batch shaped like `fastbench.go`: a
+    /// millisecond timestamp, dictionary-like low-cardinality strings, unique
+    /// text ids, paths and three float metrics.
+    fn log_batch(start: i32, rows: i32) -> RecordBatch {
+        const LEVELS: [&str; 3] = ["info", "warn", "error"];
+        let timestamps = (start..start + rows)
+            .map(|row| 1_735_783_460_000 + i64::from(row))
+            .collect::<Vec<_>>();
+        let strings = |make: &dyn Fn(i32) -> String| {
+            Arc::new(StringArray::from_iter_values(
+                (start..start + rows).map(make),
+            )) as Arc<dyn Array>
+        };
+        RecordBatch::try_from_iter([
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(timestamps)) as Arc<dyn Array>,
+            ),
+            ("level", strings(&|row| LEVELS[row as usize % 3].to_owned())),
+            (
+                "message",
+                strings(&|row| {
+                    format!("request {row} served from the upstream pool without retries")
+                }),
+            ),
+            ("service", strings(&|_| "checkout".to_owned())),
+            (
+                "host",
+                strings(&|row| format!("node-{}.internal", row % 17)),
+            ),
+            (
+                "trace_id",
+                strings(&|row| format!("{:032x}", (row as u128) * 0x9E37_79B9_7F4A_7C15)),
+            ),
+            ("path", strings(&|row| format!("/api/v1/orders/{row}"))),
+            ("method", strings(&|_| "GET".to_owned())),
+            (
+                "status",
+                Arc::new(arrow_array::Float64Array::from_iter_values(
+                    (start..start + rows).map(|row| f64::from(200 + row % 5)),
+                )) as Arc<dyn Array>,
+            ),
+            (
+                "duration_ms",
+                Arc::new(arrow_array::Float64Array::from_iter_values(
+                    (start..start + rows).map(|row| f64::from(row) * 0.37),
+                )) as Arc<dyn Array>,
+            ),
+            (
+                "bytes",
+                Arc::new(arrow_array::Float64Array::from_iter_values(
+                    (start..start + rows).map(|row| f64::from(row) * 13.0),
+                )) as Arc<dyn Array>,
+            ),
+            (
+                "cached",
+                Arc::new(arrow_array::BooleanArray::from_iter(
+                    (start..start + rows).map(|row| Some(row % 2 == 0)),
+                )) as Arc<dyn Array>,
+            ),
+        ])
+        .unwrap()
+    }
+
+    fn encode_log_batch(
+        batch: &RecordBatch,
+        compression: StagingIpcCompression,
+        level: Option<i32>,
+    ) -> PreEncodedBatch {
+        match level {
+            Some(level) => PreEncodedBatch::encode_with_zstd_level(batch, level),
+            None => PreEncodedBatch::encode_with(batch, compression),
+        }
+        .unwrap()
+        .expect("synthetic log schema has no dictionaries")
+    }
+
+    /// Bytes/row, encode ns/row, decode ns/row and the encoder's peak scratch
+    /// buffer for the codecs staging can write. Reproduce with:
+    /// `cargo test --release --lib bench_staging_codec_bytes_and_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn bench_staging_codec_bytes_and_speed() {
+        use std::io::Cursor;
+
+        let batch = log_batch(0, 2000);
+        let rows = batch.num_rows();
+        let options_for = |compression: StagingIpcCompression, level: Option<i32>| match level {
+            Some(level) => zstd_options(level),
+            None => compression.write_options(),
+        };
+        println!("codec,bytes,bytes/row,encode_ns/row,decode_ns/row,scratch_bytes");
+        for (name, compression, level) in [
+            ("none", StagingIpcCompression::None, None),
+            ("lz4", StagingIpcCompression::Lz4, None),
+            ("zstd(1)", StagingIpcCompression::Zstd, Some(1)),
+            ("zstd(-1)", StagingIpcCompression::Zstd, Some(-1)),
+            ("zstd(-3)", StagingIpcCompression::Zstd, Some(-3)),
+        ] {
+            let encoded = encode_log_batch(&batch, compression, level);
+            let bytes = encoded.len();
+            // Encode: reuse the production thread-local context, as ingestion
+            // does across the batches of a stream.
+            for _ in 0..3 {
+                let _ = encode_log_batch(&batch, compression, level);
+            }
+            const ITERS: u32 = 100;
+            let started = std::time::Instant::now();
+            for _ in 0..ITERS {
+                std::hint::black_box(encode_log_batch(&batch, compression, level));
+            }
+            let encode_ns = started.elapsed().as_secs_f64() * 1e9 / f64::from(ITERS * rows as u32);
+
+            // Peak scratch: the Arrow encoder's reusable body buffer.
+            let options = options_for(compression, level);
+            let mut context = IpcWriteContext::default();
+            let mut dictionaries = DictionaryTracker::new(false);
+            let (_, message) = IpcDataGenerator::default()
+                .encode(&batch, &mut dictionaries, &options, &mut context)
+                .unwrap();
+            let scratch = message.arrow_data.capacity();
+            drop(message);
+
+            // Decode: one stream of the schema message and this batch's
+            // message, as a reader sees one message of a staging file.
+            let mut stream = Vec::new();
+            let schema_message = IpcDataGenerator::default()
+                .schema_to_bytes_with_dictionary_tracker(
+                    batch.schema().as_ref(),
+                    &mut DictionaryTracker::new(false),
+                    &options,
+                );
+            write_message(&mut stream, schema_message, &options).unwrap();
+            stream.extend_from_slice(&encoded.bytes);
+            let started = std::time::Instant::now();
+            for _ in 0..ITERS {
+                let decoded = StreamReader::try_new(Cursor::new(stream.as_slice()), None)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                std::hint::black_box(decoded);
+            }
+            let decode_ns = started.elapsed().as_secs_f64() * 1e9 / f64::from(ITERS * rows as u32);
+            println!(
+                "{name},{bytes},{:.1},{encode_ns:.1},{decode_ns:.1},{scratch}",
+                bytes as f64 / f64::from(rows as u32),
+            );
+        }
+    }
+
     #[test]
     fn one_file_may_mix_codecs_and_uncompressed_batches() {
         // A restart with another `P_STAGING_IPC_COMPRESSION` appends to no
@@ -4197,6 +4471,322 @@ mod staged_group_tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
             batches
+        );
+    }
+
+    #[test]
+    fn mixed_codec_file_with_fast_zstd_recovers_through_every_reader() {
+        use crate::parseable::staging::reader::MergedReverseRecordReader;
+        use crate::utils::arrow::reverse;
+
+        // One file carrying uncompressed, LZ4, standard Zstd and two fast
+        // Zstd levels, plus small uncompressed batches in between: every
+        // message names its own codec, so readers must not assume the file's
+        // opening codec.
+        let encodings = [
+            (StagingIpcCompression::None, None),
+            (StagingIpcCompression::Lz4, None),
+            (StagingIpcCompression::Zstd, Some(1)),
+            (StagingIpcCompression::Zstd, Some(-1)),
+            (StagingIpcCompression::Zstd, Some(-3)),
+            (StagingIpcCompression::None, None),
+            (StagingIpcCompression::Zstd, Some(-5)),
+        ];
+        let batches = (0..encodings.len())
+            .map(|index| log_batch(index as i32 * 500, 500))
+            .collect::<Vec<_>>();
+        let schema = batches[0].schema();
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().join("mixed-codecs.data.arrows");
+        let mut writer = DiskWriter::try_new_with_compression(
+            &base,
+            schema.clone(),
+            current(),
+            StagingIpcCompression::Lz4,
+        )
+        .unwrap();
+        for (batch, (compression, level)) in batches.iter().zip(encodings) {
+            let preencoded = encode_log_batch(batch, compression, level);
+            writer.write_preencoded(batch, Some(&preencoded)).unwrap();
+        }
+
+        // Live reads over the acknowledged prefix: forward and reverse.
+        let source =
+            StagingDiskSource::open_first(&[writer.path()], 0, writer.acknowledged_len()).unwrap();
+        assert_eq!(
+            source
+                .reader(false)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches
+        );
+        let mut reversed = batches.clone();
+        reversed.reverse();
+        assert_eq!(
+            source
+                .reader(true)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            reversed
+        );
+
+        let sealed = writer.seal().unwrap_or_else(|(_, err)| panic!("{err}"));
+        let bytes = std::fs::read(&sealed.part).unwrap();
+        assert_eq!(read_all(&bytes), batches);
+        assert_eq!(
+            get_forward_reader(Cursor::new(&bytes))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches
+        );
+        assert_eq!(
+            get_reverse_reader(Cursor::new(&bytes))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            reversed
+        );
+
+        std::fs::rename(&sealed.part, &sealed.arrow).unwrap();
+        // Merged forward (conversion) and merged reverse (query capture).
+        let plan = MergedForwardRecordReader::try_new(std::slice::from_ref(&sealed.arrow))
+            .into_file_plans()
+            .next()
+            .unwrap();
+        assert_eq!(
+            plan.open_lanes(1)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .reader
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches
+        );
+        let merged = MergedReverseRecordReader::try_new(std::slice::from_ref(&sealed.arrow));
+        assert!(merged.invalid_files.is_empty());
+        let expected = batches
+            .iter()
+            .rev()
+            .map(|batch| reverse(batch))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            merged
+                .merged_iter(schema, None)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            MergedForwardRecordReader::try_new(std::slice::from_ref(&sealed.arrow))
+                .invalid_files
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn sigkill_truncated_tail_mid_message_recovers_every_acknowledged_batch() {
+        use crate::parseable::staging::reader::MergedReverseRecordReader;
+        use crate::utils::arrow::reverse;
+
+        // Every codec staging can write, including fast Zstd levels. A kill
+        // after the fourth batch was acknowledged leaves its message only
+        // partly on disk (SIGKILL skips Drop's EOS and rename); the three
+        // complete messages before it must still be readable.
+        for (name, compression, level) in [
+            ("none", StagingIpcCompression::None, None),
+            ("lz4", StagingIpcCompression::Lz4, None),
+            ("zstd(1)", StagingIpcCompression::Zstd, Some(1)),
+            ("zstd(-1)", StagingIpcCompression::Zstd, Some(-1)),
+            ("zstd(-3)", StagingIpcCompression::Zstd, Some(-3)),
+            ("zstd(-5)", StagingIpcCompression::Zstd, Some(-5)),
+        ] {
+            let batches = (0..4)
+                .map(|index| log_batch(index * 500, 500))
+                .collect::<Vec<_>>();
+            let schema = batches[0].schema();
+            let dir = TempDir::new().unwrap();
+            let base = dir.path().join(format!("{name}.data.arrows"));
+            let mut writer =
+                DiskWriter::try_new_with_compression(&base, schema.clone(), current(), compression)
+                    .unwrap();
+            let part = writer.path().to_path_buf();
+            for (index, batch) in batches.iter().enumerate() {
+                writer
+                    .write_preencoded(batch, Some(&encode_log_batch(batch, compression, level)))
+                    .unwrap();
+                // The ACKed length is the flush point: everything before it
+                // reached the OS page cache.
+                let visible = StreamReader::try_new(File::open(writer.path()).unwrap(), None)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(visible.len(), index + 1);
+            }
+            let full = std::fs::read(&part).unwrap();
+            assert_eq!(full.len() as u64, writer.acknowledged_len());
+            let last_start = writer.last_batch_start() as usize;
+            // Do not run Drop: a SIGKILL does not finish or rename the file.
+            std::mem::forget(writer);
+
+            let ends = batch_ends(&full, batches.len());
+            let last_end = ends[batches.len() - 1];
+            assert_eq!(last_start, ends[batches.len() - 2]);
+            let expected = batches[..batches.len() - 1].to_vec();
+            let mut expected_reversed = expected.clone();
+            expected_reversed.reverse();
+            for cut in [
+                last_start,
+                last_start + 6,
+                (last_start + last_end) / 2,
+                last_end - 9,
+            ] {
+                let truncated = &full[..cut];
+                let truncated_dir = TempDir::new().unwrap();
+                let path = truncated_dir.path().join("cut.data.arrows.part");
+                std::fs::write(&path, truncated).unwrap();
+
+                // A restart first validates the complete prefix of the file
+                // left by the kill, then opens the source over exactly that
+                // acknowledged prefix. Reads must return every batch before
+                // the truncated message and no error.
+                let prefix = crate::parseable::staging::reader::validated_complete_prefix_len(
+                    Cursor::new(truncated),
+                )
+                .unwrap();
+                assert_eq!(
+                    prefix,
+                    ends[batches.len() - 2] as u64,
+                    "{name} cut at {cut}"
+                );
+                let source = StagingDiskSource::open_first(&[path.as_path()], 0, prefix).unwrap();
+                assert_eq!(
+                    source
+                        .reader(false)
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    expected,
+                    "{name} cut at {cut}"
+                );
+                assert_eq!(
+                    source
+                        .reader(true)
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    expected_reversed,
+                    "{name} cut at {cut}"
+                );
+                assert_eq!(
+                    get_forward_reader(Cursor::new(truncated))
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    expected,
+                    "{name} cut at {cut}"
+                );
+                assert_eq!(
+                    get_reverse_reader(Cursor::new(truncated))
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    expected_reversed,
+                    "{name} cut at {cut}"
+                );
+                let forward = MergedForwardRecordReader::try_new(std::slice::from_ref(&path));
+                assert!(forward.invalid_files.is_empty(), "{name} cut at {cut}");
+                assert_eq!(
+                    forward
+                        .into_file_plans()
+                        .next()
+                        .unwrap()
+                        .open_lanes(1)
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                        .reader
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    expected,
+                    "{name} cut at {cut}"
+                );
+                let merged = MergedReverseRecordReader::try_new(std::slice::from_ref(&path));
+                assert!(merged.invalid_files.is_empty(), "{name} cut at {cut}");
+                assert_eq!(
+                    merged
+                        .merged_iter(schema.clone(), None)
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    expected
+                        .iter()
+                        .rev()
+                        .map(|batch| reverse(batch))
+                        .collect::<Vec<_>>(),
+                    "{name} cut at {cut}"
+                );
+            }
+        }
+
+        // A file whose complete messages use different codecs recovers the
+        // same way when the killed tail is a fast-Zstd message.
+        let mixed = [
+            (StagingIpcCompression::None, None),
+            (StagingIpcCompression::Lz4, None),
+            (StagingIpcCompression::Zstd, Some(1)),
+            (StagingIpcCompression::Zstd, Some(-3)),
+        ];
+        let batches = (0..mixed.len())
+            .map(|index| log_batch(index as i32 * 500, 500))
+            .collect::<Vec<_>>();
+        let schema = batches[0].schema();
+        let dir = TempDir::new().unwrap();
+        let mut writer = DiskWriter::try_new_with_compression(
+            dir.path().join("mixed.data.arrows"),
+            schema.clone(),
+            current(),
+            StagingIpcCompression::Lz4,
+        )
+        .unwrap();
+        for (batch, (compression, level)) in batches.iter().zip(mixed) {
+            writer
+                .write_preencoded(batch, Some(&encode_log_batch(batch, compression, level)))
+                .unwrap();
+        }
+        let last_start = writer.last_batch_start() as usize;
+        let full = std::fs::read(writer.path()).unwrap();
+        assert_eq!(full.len() as u64, writer.acknowledged_len());
+        std::mem::forget(writer);
+        let ends = batch_ends(&full, batches.len());
+        let cut = (last_start + ends[batches.len() - 1]) / 2;
+        let truncated = &full[..cut];
+        let prefix = crate::parseable::staging::reader::validated_complete_prefix_len(Cursor::new(
+            truncated,
+        ))
+        .unwrap();
+        assert_eq!(prefix, ends[batches.len() - 2] as u64);
+        assert_eq!(
+            get_forward_reader(Cursor::new(truncated))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches[..batches.len() - 1]
+        );
+        let cut_dir = TempDir::new().unwrap();
+        let path = cut_dir.path().join("mixed-cut.data.arrows.part");
+        std::fs::write(&path, truncated).unwrap();
+        let source = StagingDiskSource::open_first(&[path.as_path()], 0, prefix).unwrap();
+        assert_eq!(
+            source
+                .reader(false)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            batches[..batches.len() - 1]
         );
     }
 

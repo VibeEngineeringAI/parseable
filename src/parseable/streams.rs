@@ -10685,6 +10685,22 @@ mod tests {
         staging.flush(true).unwrap();
     }
 
+    /// Offset of the first compressed IPC body in `bytes`, whichever codec
+    /// the default or `P_STAGING_IPC_COMPRESSION` selected. Corrupting a body
+    /// must not depend on a particular default.
+    fn compressed_body_offset(bytes: &[u8]) -> usize {
+        const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4d, 0x18];
+        const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+        [ZSTD_MAGIC, LZ4_FRAME_MAGIC]
+            .into_iter()
+            .find_map(|magic| {
+                bytes
+                    .windows(magic.len())
+                    .position(|window| window == magic)
+            })
+            .expect("compressed Arrow body")
+    }
+
     fn write_compressible_log(staging: &StreamRef, schema: &Schema, mins: i64) {
         let time: NaiveDateTime = Utc::now()
             .checked_sub_signed(TimeDelta::minutes(mins))
@@ -10854,11 +10870,7 @@ mod tests {
         write_compressible_log(&staging, &schema, 2);
         let corrupt_path = staging.arrow_files().pop().unwrap();
         let mut bytes = fs::read(&corrupt_path).unwrap();
-        let lz4_magic = [0x04, 0x22, 0x4d, 0x18];
-        let magic_offset = bytes
-            .windows(lz4_magic.len())
-            .position(|window| window == lz4_magic)
-            .expect("compressed Arrow body");
+        let magic_offset = compressed_body_offset(&bytes);
         bytes[magic_offset] ^= 0xff;
         fs::write(&corrupt_path, bytes).unwrap();
 
@@ -13036,11 +13048,7 @@ mod tests {
 
         let arrow_path = staging.arrow_files().pop().unwrap();
         let mut bytes = fs::read(&arrow_path).unwrap();
-        let lz4_magic = [0x04, 0x22, 0x4d, 0x18];
-        let magic_offset = bytes
-            .windows(lz4_magic.len())
-            .position(|window| window == lz4_magic)
-            .expect("compressed Arrow body");
+        let magic_offset = compressed_body_offset(&bytes);
         bytes[magic_offset] ^= 0xff;
         fs::write(&arrow_path, bytes).unwrap();
         let part_path = arrow_path.with_extension("arrows.part");
