@@ -3062,46 +3062,41 @@ fn arrow_row_group(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
+/// Parquet fixtures and stock-vs-rule differential runner shared by the unit
+/// tests below and the server's scan-builder integration test.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_fixtures {
     use super::*;
 
     use datafusion::arrow::array::{Int64Array, TimestampMillisecondArray};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::util::pretty::pretty_format_batches;
-    use datafusion::catalog::{Session, TableProvider};
-    use datafusion::common::ToDFSchema;
-    use datafusion::config::TableParquetOptions;
-    use datafusion::datasource::TableType;
-    use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::catalog::TableProvider;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::execution::object_store::ObjectStoreUrl;
-    use datafusion::logical_expr::{
-        BinaryExpr as LogicalBinary, Expr, TableProviderFilterPushDown,
-    };
-    use datafusion::physical_plan::filter::FilterExecBuilder;
     use datafusion::physical_plan::{collect, displayable};
-    use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::{WriterProperties, WriterVersion};
     use parquet::schema::types::ColumnPath;
     use tempfile::TempDir;
 
-    const BASE_TS: i64 = 1_704_067_200_000; // 2024-01-01T00:00:00Z
-    const LEVELS: [&str; 4] = ["error", "warn", "info", "debug"];
+    pub const BASE_TS: i64 = 1_704_067_200_000; // 2024-01-01T00:00:00Z
+
+    pub const LEVELS: [&str; 4] = ["error", "warn", "info", "debug"];
 
     #[derive(Clone, Debug)]
-    struct Row {
-        ts: i64,
-        app: Option<String>,
-        level: Option<String>,
-        host: Option<String>,
-        n: Option<i64>,
+    pub struct Row {
+        pub ts: i64,
+        pub app: Option<String>,
+        pub level: Option<String>,
+        pub host: Option<String>,
+        // PERF-ALLOW(layout-niche-or-repr-c): test fixture row, never on a hot path
+        pub n: Option<i64>,
     }
 
     /// Deterministic rows: ~8% NULL `app`, ~9% NULL `level`, unique `host`s.
-    fn rows(seed: u64, count: usize, first: usize) -> Vec<Row> {
+    pub fn rows(seed: u64, count: usize, first: usize) -> Vec<Row> {
         let mut state = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
@@ -3126,7 +3121,7 @@ mod tests {
             .collect()
     }
 
-    fn full_schema(level_nullable: bool) -> SchemaRef {
+    pub fn full_schema(level_nullable: bool) -> SchemaRef {
         Arc::new(Schema::new(vec![
             Field::new(
                 "p_timestamp",
@@ -3141,7 +3136,7 @@ mod tests {
     }
 
     /// The table schema; `view` mirrors `schema_force_view_types`.
-    fn table_schema(view: bool) -> SchemaRef {
+    pub fn table_schema(view: bool) -> SchemaRef {
         let string = if view {
             DataType::Utf8View
         } else {
@@ -3160,7 +3155,7 @@ mod tests {
         ]))
     }
 
-    fn batch(schema: &SchemaRef, rows: &[Row]) -> RecordBatch {
+    pub fn batch(schema: &SchemaRef, rows: &[Row]) -> RecordBatch {
         let columns = schema
             .fields()
             .iter()
@@ -3196,7 +3191,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug)]
-    enum Layout {
+    pub enum Layout {
         /// Dictionary everywhere, 300-row row groups, 70-row pages.
         Default,
         /// Data page V2.
@@ -3218,7 +3213,7 @@ mod tests {
         Parseable,
     }
 
-    fn write_file(dir: &TempDir, name: &str, layout: Layout, rows: &[Row]) -> (String, u64) {
+    pub fn write_file(dir: &TempDir, name: &str, layout: Layout, rows: &[Row]) -> (String, u64) {
         let schema = match layout {
             Layout::RequiredLevel => full_schema(false),
             Layout::Evolved => Arc::new(full_schema(true).project(&[0, 1, 3]).unwrap()),
@@ -3275,6 +3270,164 @@ mod tests {
         let size = std::fs::metadata(&path).unwrap().len();
         (path.to_string_lossy().into_owned(), size)
     }
+
+    /// Mirrors the options `Query::create_session_state` sets.
+    pub fn session_config(target_partitions: usize, view: bool) -> SessionConfig {
+        let mut config = SessionConfig::default()
+            .with_parquet_pruning(true)
+            .with_prefer_existing_sort(true)
+            .with_collect_statistics(true)
+            .with_batch_size(64)
+            .with_target_partitions(target_partitions);
+        let options = config.options_mut();
+        options.execution.parquet.pushdown_filters = true;
+        options.execution.parquet.reorder_filters = true;
+        options.execution.parquet.binary_as_string = true;
+        options.execution.parquet.enable_page_index = true;
+        options.execution.parquet.schema_force_view_types = view;
+        options.execution.enable_file_stream_work_stealing = true;
+        options.optimizer.repartition_file_scans = true;
+        options.optimizer.repartition_file_min_size = 1;
+        options.optimizer.enable_dynamic_filter_pushdown = true;
+        options.optimizer.enable_topk_aggregation = true;
+        config
+    }
+
+    pub fn context(target_partitions: usize, view: bool, rule: bool) -> SessionContext {
+        let mut builder = SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(session_config(target_partitions, view));
+        if rule {
+            builder = builder.with_physical_optimizer_rule(Arc::new(ParquetDictAggRule));
+        }
+        SessionContext::new_with_state(builder.build())
+    }
+
+    /// Sorted result rows (header first) of `sql`, plus the physical plan
+    /// and the summed dict-agg metrics.
+    pub struct Outcome {
+        pub rows: Vec<String>,
+        pub plan: String,
+        pub metrics: FxHashMap<String, usize>,
+    }
+
+    pub async fn execute(ctx: &SessionContext, sql: &str) -> Outcome {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+        let text = pretty_format_batches(&batches).unwrap().to_string();
+        let mut lines = text
+            .lines()
+            .filter(|l| l.starts_with('|'))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        // Keep the header first; sort the rows after it.
+        if let Some((_header, rows)) = lines.split_first_mut() {
+            rows.sort();
+        }
+        let mut metrics = FxHashMap::default();
+        let mut stack = vec![Arc::clone(&plan)];
+        while let Some(node) = stack.pop() {
+            if node.downcast_ref::<ParquetDictAggExec>().is_some() {
+                // PERF-ALLOW(hot-loop-alloc): test fixture metric summary, never on a hot path
+                *metrics.entry("execs".to_string()).or_default() += 1;
+                for metric in node.metrics().unwrap().iter() {
+                    *metrics
+                        // PERF-ALLOW(hot-loop-alloc): test fixture metric summary, never on a hot path
+                        .entry(metric.value().name().to_string())
+                        .or_default() += metric.value().as_usize();
+                }
+            }
+            stack.extend(node.children().into_iter().cloned());
+        }
+        Outcome {
+            rows: lines,
+            plan: displayable(plan.as_ref()).indent(true).to_string(),
+            metrics,
+        }
+    }
+
+    /// Runs `sql` without and with the rule and asserts identical rows.
+    pub async fn differential(
+        register: &dyn Fn(&SessionContext),
+        target_partitions: usize,
+        view: bool,
+        sql: &str,
+    ) -> Outcome {
+        let stock_ctx = context(target_partitions, view, false);
+        register(&stock_ctx);
+        let stock = execute(&stock_ctx, sql).await;
+        let ctx = context(target_partitions, view, true);
+        register(&ctx);
+        let fast = execute(&ctx, sql).await;
+        assert_eq!(
+            stock.rows, fast.rows,
+            "results differ for {sql} (target_partitions={target_partitions}, view={view})\n\
+             stock plan:\n{}\nrewritten plan:\n{}",
+            stock.plan, fast.plan
+        );
+        assert!(
+            !stock.plan.contains("ParquetDictAggExec"),
+            "stock plan must not use the rule"
+        );
+        fast
+    }
+
+    pub fn ts(offset_ms: i64) -> String {
+        let time = chrono::DateTime::from_timestamp_millis(BASE_TS + offset_ms).unwrap();
+        format!("'{}'", time.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f"))
+    }
+
+    pub fn assert_rewritten(sql: &str, outcome: &Outcome) {
+        assert!(
+            outcome.plan.contains("ParquetDictAggExec"),
+            "expected a rewrite for {sql}:\n{}",
+            outcome.plan
+        );
+        assert_eq!(
+            outcome.metrics.get("stock_fallbacks").copied().unwrap_or(0),
+            0,
+            "{sql} fell back to stock:\n{}",
+            outcome.plan
+        );
+    }
+
+    pub fn table_register_dyn(table: Arc<dyn TableProvider>) -> impl Fn(&SessionContext) {
+        move |ctx: &SessionContext| {
+            ctx.register_table("t", Arc::clone(&table)).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    use datafusion::arrow::array::{Int64Array, TimestampMillisecondArray};
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::catalog::{Session, TableProvider};
+    use datafusion::common::ToDFSchema;
+    use datafusion::config::TableParquetOptions;
+    use datafusion::datasource::TableType;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::logical_expr::{
+        BinaryExpr as LogicalBinary, Expr, TableProviderFilterPushDown,
+    };
+    use datafusion::physical_plan::filter::FilterExecBuilder;
+    use datafusion::prelude::{ParquetReadOptions, SessionContext};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::{WriterProperties, WriterVersion};
+    use parquet::schema::types::ColumnPath;
+    use tempfile::TempDir;
 
     /// A Parseable-like table: optional in-memory staging plus Parquet
     /// segments. Time filters are exact (source predicate on Parquet, a
@@ -3392,117 +3545,6 @@ mod tests {
         }
     }
 
-    /// Mirrors the options `Query::create_session_state` sets.
-    fn session_config(target_partitions: usize, view: bool) -> SessionConfig {
-        let mut config = SessionConfig::default()
-            .with_parquet_pruning(true)
-            .with_prefer_existing_sort(true)
-            .with_collect_statistics(true)
-            .with_batch_size(64)
-            .with_target_partitions(target_partitions);
-        let options = config.options_mut();
-        options.execution.parquet.pushdown_filters = true;
-        options.execution.parquet.reorder_filters = true;
-        options.execution.parquet.binary_as_string = true;
-        options.execution.parquet.enable_page_index = true;
-        options.execution.parquet.schema_force_view_types = view;
-        options.execution.enable_file_stream_work_stealing = true;
-        options.optimizer.repartition_file_scans = true;
-        options.optimizer.repartition_file_min_size = 1;
-        options.optimizer.enable_dynamic_filter_pushdown = true;
-        options.optimizer.enable_topk_aggregation = true;
-        config
-    }
-
-    fn context(target_partitions: usize, view: bool, rule: bool) -> SessionContext {
-        let mut builder = SessionStateBuilder::new()
-            .with_default_features()
-            .with_config(session_config(target_partitions, view));
-        if rule {
-            builder = builder.with_physical_optimizer_rule(Arc::new(ParquetDictAggRule));
-        }
-        SessionContext::new_with_state(builder.build())
-    }
-
-    /// Sorted result rows (header first) of `sql`, plus the physical plan
-    /// and the summed dict-agg metrics.
-    struct Outcome {
-        rows: Vec<String>,
-        plan: String,
-        metrics: FxHashMap<String, usize>,
-    }
-
-    async fn execute(ctx: &SessionContext, sql: &str) -> Outcome {
-        let plan = ctx
-            .sql(sql)
-            .await
-            .unwrap()
-            .create_physical_plan()
-            .await
-            .unwrap();
-        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
-        let text = pretty_format_batches(&batches).unwrap().to_string();
-        let mut lines = text
-            .lines()
-            .filter(|l| l.starts_with('|'))
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        if !lines.is_empty() {
-            let header = lines.remove(0);
-            lines.sort();
-            lines.insert(0, header);
-        }
-        let mut metrics = FxHashMap::default();
-        let mut stack = vec![Arc::clone(&plan)];
-        while let Some(node) = stack.pop() {
-            if node.downcast_ref::<ParquetDictAggExec>().is_some() {
-                *metrics.entry("execs".to_string()).or_default() += 1;
-                for metric in node.metrics().unwrap().iter() {
-                    *metrics
-                        .entry(metric.value().name().to_string())
-                        .or_default() += metric.value().as_usize();
-                }
-            }
-            stack.extend(node.children().into_iter().cloned());
-        }
-        Outcome {
-            rows: lines,
-            plan: displayable(plan.as_ref()).indent(true).to_string(),
-            metrics,
-        }
-    }
-
-    /// Runs `sql` without and with the rule and asserts identical rows.
-    async fn differential(
-        register: &dyn Fn(&SessionContext),
-        target_partitions: usize,
-        view: bool,
-        sql: &str,
-    ) -> Outcome {
-        let stock_ctx = context(target_partitions, view, false);
-        register(&stock_ctx);
-        let stock = execute(&stock_ctx, sql).await;
-        let ctx = context(target_partitions, view, true);
-        register(&ctx);
-        let fast = execute(&ctx, sql).await;
-        assert_eq!(
-            stock.rows, fast.rows,
-            "results differ for {sql} (target_partitions={target_partitions}, view={view})\n\
-             stock plan:\n{}\nrewritten plan:\n{}",
-            stock.plan, fast.plan
-        );
-        assert!(
-            !stock.plan.contains("ParquetDictAggExec"),
-            "stock plan must not use the rule"
-        );
-        fast
-    }
-
-    fn ts(offset_ms: i64) -> String {
-        let time = chrono::DateTime::from_timestamp_millis(BASE_TS + offset_ms).unwrap();
-        format!("'{}'", time.naive_utc().format("%Y-%m-%dT%H:%M:%S%.3f"))
-    }
-
     /// Queries the rule must rewrite.
     fn rewritten_queries() -> Vec<String> {
         vec![
@@ -3557,20 +3599,6 @@ mod tests {
             ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
                 .unwrap();
         }
-    }
-
-    fn assert_rewritten(sql: &str, outcome: &Outcome) {
-        assert!(
-            outcome.plan.contains("ParquetDictAggExec"),
-            "expected a rewrite for {sql}:\n{}",
-            outcome.plan
-        );
-        assert_eq!(
-            outcome.metrics.get("stock_fallbacks").copied().unwrap_or(0),
-            0,
-            "{sql} fell back to stock:\n{}",
-            outcome.plan
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3867,162 +3895,6 @@ mod tests {
         .await;
         assert!(outcome.plan.contains("ParquetDictAggExec"));
         assert_eq!(outcome.metrics["stock_fallbacks"], 1);
-    }
-
-    /// Staging plus interior/boundary Parquet branches built by Parseable's
-    /// own scan builder (with or without the small-file cache reader).
-    #[derive(Debug)]
-    struct ParseableLikeTable {
-        schema: SchemaRef,
-        staging: RecordBatch,
-        interior: Vec<(String, u64)>,
-        boundary: Vec<(String, u64)>,
-        cache: (usize, usize, bool),
-    }
-
-    #[async_trait::async_trait]
-    impl TableProvider for ParseableLikeTable {
-        fn schema(&self) -> SchemaRef {
-            Arc::clone(&self.schema)
-        }
-
-        fn table_type(&self) -> TableType {
-            TableType::Base
-        }
-
-        async fn scan(
-            &self,
-            state: &dyn Session,
-            projection: Option<&Vec<usize>>,
-            filters: &[Expr],
-            limit: Option<usize>,
-        ) -> Result<Arc<dyn ExecutionPlan>> {
-            use crate::query::stream_schema_provider::exact_source_filters;
-            let schema = Arc::clone(&self.schema);
-            let mut children: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
-            let memory: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
-                &[vec![self.staging.clone()]],
-                Arc::clone(&schema),
-                None,
-            )?;
-            children.push(
-                match exact_source_filters(filters).into_iter().reduce(Expr::and) {
-                    Some(expr) => Arc::new(
-                        FilterExecBuilder::new(
-                            state.create_physical_expr(expr, &schema.clone().to_dfschema()?)?,
-                            memory,
-                        )
-                        .apply_projection(projection.cloned())?
-                        .build()?,
-                    ),
-                    None => MemorySourceConfig::try_new_exec(
-                        &[vec![self.staging.clone()]],
-                        Arc::clone(&schema),
-                        projection.cloned(),
-                    )?,
-                },
-            );
-            let target = state.config_options().execution.target_partitions;
-            for (files, filters) in [(&self.interior, &[][..]), (&self.boundary, filters)] {
-                let mut groups = vec![Vec::new(); target.min(files.len()).max(1)];
-                for (i, (path, size)) in files.iter().enumerate() {
-                    let n = groups.len();
-                    groups[i % n].push(PartitionedFile::new(path.clone(), *size));
-                }
-                children.push(
-                    crate::query::stream_schema_provider::parquet_scan_plan_with_cache_options(
-                        Arc::clone(&schema),
-                        ObjectStoreUrl::local_filesystem(),
-                        groups,
-                        datafusion::common::Statistics::new_unknown(&schema),
-                        projection,
-                        filters,
-                        limit,
-                        state,
-                        64,
-                        self.cache,
-                    )
-                    .await?,
-                );
-            }
-            UnionExec::try_new(children)
-        }
-
-        fn supports_filters_pushdown(
-            &self,
-            filters: &[&Expr],
-        ) -> Result<Vec<TableProviderFilterPushDown>> {
-            Ok(filters
-                .iter()
-                .map(|f| {
-                    if crate::query::stream_schema_provider::expr_in_boundary(f) {
-                        TableProviderFilterPushDown::Exact
-                    } else {
-                        TableProviderFilterPushDown::Inexact
-                    }
-                })
-                .collect())
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn parseable_scan_builder_plans_are_rewritten() {
-        let dir = TempDir::new().unwrap();
-        // Interior rows lie in [0 s, 20 s); boundary rows in [15 s, 45 s).
-        let interior = vec![
-            write_file(&dir, "i0.parquet", Layout::Default, &rows(31, 1_000, 0)),
-            write_file(&dir, "i1.parquet", Layout::V2, &rows(32, 1_000, 1_000)),
-        ];
-        let boundary = vec![
-            write_file(&dir, "b0.parquet", Layout::Default, &rows(33, 1_500, 1_500)),
-            write_file(
-                &dir,
-                "b1.parquet",
-                Layout::Overflow,
-                &rows(34, 1_500, 3_000),
-            ),
-        ];
-        for view in [false, true] {
-            for cache in [(0, 0, false), (7, 64 << 20, true)] {
-                let table = Arc::new(ParseableLikeTable {
-                    schema: table_schema(view),
-                    staging: batch(&table_schema(view), &rows(35, 400, 4_000)),
-                    interior: interior.clone(),
-                    boundary: boundary.clone(),
-                    cache,
-                });
-                let register = table_register_dyn(table);
-                let window = format!("p_timestamp >= {} AND p_timestamp < {}", ts(0), ts(25_000));
-                for sql in [
-                    format!(
-                        "SELECT app, count(*) AS hits FROM t WHERE level = 'error' AND {window} GROUP BY app"
-                    ),
-                    format!(
-                        "SELECT count(*) AS hits FROM t WHERE app = 'a1' AND level = 'error' AND {window}"
-                    ),
-                    "SELECT app, count(*) AS hits FROM t WHERE level = 'error' GROUP BY app"
-                        .to_string(),
-                    "SELECT count(*) AS hits FROM t WHERE app = 'a1' AND level = 'error'"
-                        .to_string(),
-                ] {
-                    for target_partitions in [1, 4] {
-                        let outcome = differential(&register, target_partitions, view, &sql).await;
-                        assert_rewritten(&sql, &outcome);
-                        assert_eq!(
-                            outcome.metrics["execs"], 2,
-                            "both Parquet branches are rewritten:\n{}",
-                            outcome.plan
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    fn table_register_dyn(table: Arc<dyn TableProvider>) -> impl Fn(&SessionContext) {
-        move |ctx: &SessionContext| {
-            ctx.register_table("t", Arc::clone(&table)).unwrap();
-        }
     }
 
     /// Mirrors `Stream::parquet_writer_props` for an unclustered stream.

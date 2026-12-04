@@ -11,6 +11,7 @@ members = [
     "crates/parseable-hottier",
     "crates/parseable-event-format",
     "crates/parseable-connectors",
+    "crates/parseable-query-core",
 ]
 exclude = [
     "tools/compression-bench",
@@ -73,6 +74,7 @@ parseable-catalog = { path = "crates/parseable-catalog", features = ["datafusion
 parseable-hottier = { path = "crates/parseable-hottier" }
 parseable-event-format = { path = "crates/parseable-event-format" }
 parseable-connectors = { path = "crates/parseable-connectors", optional = true }
+parseable-query-core = { path = "crates/parseable-query-core" }
 tokio-postgres = "0.7"
 deadpool-postgres = "0.14"
 tokio-postgres-rustls = "0.14"
@@ -284,6 +286,7 @@ parseable-otel = { path = "crates/parseable-otel", features = ["test-support"] }
 parseable-staging = { path = "crates/parseable-staging", features = ["test-support"] }
 parseable-event-format = { path = "crates/parseable-event-format", features = ["test-support"] }
 parseable-connectors = { path = "crates/parseable-connectors", features = ["test-support"] }
+parseable-query-core = { path = "crates/parseable-query-core", features = ["test-support"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 rstest = "0.26.1"
 arrow = "59.2.0"

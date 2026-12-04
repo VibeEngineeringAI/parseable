@@ -94,7 +94,7 @@ static REGEX_COMPILE_COUNTS: Lazy<DashMap<String, usize>> = Lazy::new(DashMap::n
 /// Logical optimizer rule that rewrites constant-pattern `ILIKE` / `NOT ILIKE`
 /// expressions into [`CompiledILikeUdf`].
 #[derive(Debug, Default)]
-pub(crate) struct CompiledILikeRule;
+pub struct CompiledILikeRule;
 
 impl OptimizerRule for CompiledILikeRule {
     fn name(&self) -> &str {
@@ -2322,8 +2322,10 @@ mod tests {
                     }
                     #[cfg(target_arch = "x86_64")]
                     if m >= 2 && n_starts >= 16 {
+                        // SAFETY: SSE2 is baseline on x86_64 and `n_starts >= 16`.
                         assert!(unsafe { needle.contains_sse2(&hay, n_starts) });
                         if n_starts >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                            // SAFETY: AVX2 was detected above and `n_starts >= 32`.
                             assert!(unsafe { needle.contains_avx2(&hay, n_starts) });
                         }
                     }

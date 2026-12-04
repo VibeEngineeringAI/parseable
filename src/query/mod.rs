@@ -16,13 +16,23 @@
  *
  */
 
-mod dict_agg;
-mod filter_optimizer;
 mod latest_n;
 mod listing_table_builder;
-mod ordered_topk;
-pub mod read_only;
 pub mod stream_schema_provider;
+
+// Server-independent planner/executor pieces live in `parseable-query-core`;
+// re-exported here so `crate::query::*` paths are unchanged.
+pub use parseable_query_core::read_only;
+pub(crate) use parseable_query_core::{dict_agg, filter_optimizer, ordered_topk, small_file_cache};
+
+#[cfg(test)]
+mod dict_agg_integration_tests;
+#[cfg(test)]
+mod ordered_topk_integration_tests;
+#[cfg(test)]
+mod read_only_integration_tests;
+#[cfg(test)]
+mod small_file_cache_integration_tests;
 
 use actix_web::Either;
 use arrow_schema::SchemaRef;
@@ -328,6 +338,68 @@ async fn enough_available_memory() -> Result<(), ExecuteError> {
 /// returns the number of cached bytes released.
 pub fn clear_small_file_cache() -> usize {
     small_file_cache::clear_cache()
+}
+
+/// Wires server configuration and `LocalFS` invalidation into the extracted
+/// small-file cache. Idempotent; called before any cache reader is installed,
+/// so every cached local body is evicted when `LocalFS` rewrites or deletes it.
+#[inline]
+pub(crate) fn ensure_small_file_cache_wired() {
+    static WIRED: std::sync::Once = std::sync::Once::new();
+    WIRED.call_once(|| {
+        // Server tests run with `Options::default()` and keep the cache's own
+        // default budget, as before the cache moved out of this crate.
+        #[cfg(not(test))]
+        if let Some(parseable) = Lazy::get(&PARSEABLE) {
+            small_file_cache::set_pinned_metadata_cache_budget(
+                parseable.options.parquet_metadata_cache_size,
+            );
+        }
+        crate::storage::FSConfig::register_local_cache_invalidator(
+            small_file_cache::invalidate_local,
+        );
+    });
+}
+
+/// Effective small-file cache budget for this node: `configured` clamped to a
+/// quarter of the memory left after the query pool, unless
+/// `P_SMALL_FILE_CACHE_SIZE` was set explicitly (see
+/// [`small_file_cache::resolve_small_file_cache_budget`]).
+pub(crate) fn effective_small_file_cache_budget(
+    configured: usize,
+    query_memory_pool_size: Option<usize>,
+    mode: Mode,
+) -> usize {
+    let explicitly_configured = configured != small_file_cache::DEFAULT_SMALL_FILE_CACHE_SIZE
+        || std::env::var_os("P_SMALL_FILE_CACHE_SIZE").is_some();
+    let effective_limit = crate::handlers::http::resource_check::effective_memory_limit_bytes();
+    resolve_small_file_cache_budget_for_mode(
+        configured,
+        explicitly_configured,
+        query_memory_pool_size,
+        mode,
+        effective_limit,
+    )
+}
+
+/// [`small_file_cache::resolve_small_file_cache_budget`] with the query pool
+/// resolved for `mode` by [`resolve_query_memory_pool`].
+pub(crate) fn resolve_small_file_cache_budget_for_mode(
+    configured: usize,
+    explicitly_configured: bool,
+    query_memory_pool_size: Option<usize>,
+    mode: Mode,
+    effective_memory_limit_bytes: u64,
+) -> usize {
+    let (pool_base, fraction) =
+        resolve_query_memory_pool(query_memory_pool_size, mode, effective_memory_limit_bytes);
+    let query_pool_bytes = ((pool_base as f64) * fraction).clamp(0.0, usize::MAX as f64) as usize;
+    small_file_cache::resolve_small_file_cache_budget(
+        configured,
+        explicitly_configured,
+        query_pool_bytes,
+        effective_memory_limit_bytes,
+    )
 }
 
 /// Resolves the DataFusion memory pool `(pool_size_bytes, fraction)` for a query
@@ -1461,11 +1533,6 @@ pub struct CountsResponse {
 pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
     Ok(ReadOnlySql::parse(sql)?.stream_names())
 }
-
-/// Catalog every stream table is registered in.
-const STREAM_CATALOG: &str = "datafusion";
-/// Schema of the default tenant.
-const DEFAULT_TENANT_SCHEMA: &str = "public";
 
 /// Table names referenced by `sql`, for a caller confined to one tenant. See
 /// [`ReadOnlySql::stream_names_for_tenant`]; `sql` must be one read-only
@@ -3127,8 +3194,6 @@ mod query_spill_tests {
         assert!(query_disk_manager(Some(below.as_path())).is_none());
     }
 }
-
-mod small_file_cache;
 
 #[cfg(test)]
 mod tenant_table_scope_tests {

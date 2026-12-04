@@ -28,6 +28,7 @@ HOT_MODULE_PREFIXES: Tuple[str, ...] = (
     "crates/parseable-staging/src/",
     "crates/parseable-event-format/src/",
     "crates/parseable-connectors/src/kafka/",
+    "crates/parseable-query-core/src/",
 )
 
 HOT_MODULE_ROOT_FILES: Set[str] = {

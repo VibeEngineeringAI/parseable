@@ -4788,6 +4788,7 @@ dependencies = [
  "parseable-json",
  "parseable-otel",
  "parseable-promql",
+ "parseable-query-core",
  "parseable-staging",
  "parseable-test-util",
  "path-clean",
@@ -5007,6 +5008,37 @@ dependencies = [
  "regex",
  "serde_json",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "parseable-query-core"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "datafusion",
+ "futures",
+ "futures-util",
+ "memchr",
+ "num_cpus",
+ "object_store",
+ "once_cell",
+ "parquet",
+ "parseable-common",
+ "path-clean",
+ "regex",
+ "rustc-hash",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "xxhash-rust",
 ]
 
 [[package]]
