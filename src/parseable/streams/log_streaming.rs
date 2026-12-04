@@ -300,8 +300,8 @@ pub(super) fn plan_streamed_log_row_groups_with_limits(
         let mut offset = 0;
         let mut touched_ranges = 0usize;
         while offset < rows {
-            let ipc_full = max_range_ipc_bytes
-                .is_some_and(|cap| current.rows > 0 && current_ipc_bytes >= cap);
+            let ipc_full =
+                max_range_ipc_bytes.is_some_and(|cap| current.rows > 0 && current_ipc_bytes >= cap);
             if current.rows == max_rows || ipc_full {
                 plans.push(std::mem::take(&mut current));
                 current_ipc_bytes = 0;
@@ -331,8 +331,7 @@ pub(super) fn plan_streamed_log_row_groups_with_limits(
                 offset,
                 rows: taken,
             };
-            current_ipc_bytes =
-                current_ipc_bytes.saturating_add(piece_ipc_bytes(&piece, layouts));
+            current_ipc_bytes = current_ipc_bytes.saturating_add(piece_ipc_bytes(&piece, layouts));
             current.pieces.push(piece);
             current.rows += taken;
             offset += taken;

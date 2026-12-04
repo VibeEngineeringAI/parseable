@@ -103,12 +103,12 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::functions_aggregate::count::Count as BuiltinCountUdaf;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
 };
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion::functions_aggregate::count::Count as BuiltinCountUdaf;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -179,7 +179,10 @@ fn count_parquet_scan_locations(
 ) {
     if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
         && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
-        && config.file_source().downcast_ref::<ParquetSource>().is_some()
+        && config
+            .file_source()
+            .downcast_ref::<ParquetSource>()
+            .is_some()
     {
         let mut seen = rustc_hash::FxHashSet::default();
         for file in config.file_groups.iter().flat_map(|g| g.iter()) {
@@ -1435,8 +1438,8 @@ impl Run {
             let units = Arc::clone(&units);
             let files = Arc::clone(&files);
             move |cursor: &AtomicUsize, cancelled: &AtomicBool| -> KResult<Acc> {
-                let mut reservation = MemoryConsumer::new("ParquetDictAggExec")
-                    .register(&memory_pool);
+                let mut reservation =
+                    MemoryConsumer::new("ParquetDictAggExec").register(&memory_pool);
                 let mut acc = Acc::default();
                 let mut scratch = Scratch::default();
                 let mut cached_reader: Option<(usize, PreadFile)> = None;
@@ -2526,7 +2529,13 @@ struct IntColumn {
 }
 
 impl IntColumn {
-    fn open(file: &FileCtx, reader: &PreadFile, rg: usize, leaf: usize, max_def: i16) -> KResult<Self> {
+    fn open(
+        file: &FileCtx,
+        reader: &PreadFile,
+        rg: usize,
+        leaf: usize,
+        max_def: i16,
+    ) -> KResult<Self> {
         let pages = file.page_reader(reader, rg, leaf)?;
         let descr = file.metadata.file_metadata().schema_descr().column(leaf);
         let reader =
@@ -2705,7 +2714,9 @@ fn process_row_group(
 
     let mut ints = int_filters
         .into_iter()
-        .map(|(index, leaf, max_def)| Ok((index, IntColumn::open(file, reader, rg, leaf, max_def)?)))
+        .map(|(index, leaf, max_def)| {
+            Ok((index, IntColumn::open(file, reader, rg, leaf, max_def)?))
+        })
         .collect::<KResult<Vec<_>>>()?;
 
     // Nothing left to decode: every row passes.

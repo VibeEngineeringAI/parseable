@@ -2436,7 +2436,9 @@ fn sigkill_orphan_part_in_current_minute_is_immediately_queryable_and_converts_o
             // Simulate a crash mid-write of a real ZSTD-compressed unacknowledged
             // batch after the last flushed IPC message boundary (cut inside the
             // compressed body rather than only metadata bytes).
-            use crate::parseable::staging::writer::{DiskWriter, PreEncodedBatch, StagingIpcCompression};
+            use crate::parseable::staging::writer::{
+                DiskWriter, PreEncodedBatch, StagingIpcCompression,
+            };
             use std::io::Write;
 
             let tail_schema = Arc::new(schema(false));
@@ -2466,7 +2468,9 @@ fn sigkill_orphan_part_in_current_minute_is_immediately_queryable_and_converts_o
             tail_writer
                 .write_preencoded(&tail_batch, Some(&encoded))
                 .unwrap();
-            let sealed_tail = tail_writer.seal().unwrap_or_else(|(_, err)| panic!("{err}"));
+            let sealed_tail = tail_writer
+                .seal()
+                .unwrap_or_else(|(_, err)| panic!("{err}"));
             let tail_bytes = fs::read(&sealed_tail.part).unwrap();
             // Skip the schema message so we append ONLY the compressed RecordBatch
             // message, truncated halfway through its compressed body.

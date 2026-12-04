@@ -3075,11 +3075,7 @@ impl Reader {
         );
         let shared = match preopened {
             Some(shared) => shared,
-            None => {
-                self.view
-                    .get_or_open_pinned_local(&key, fs_path)
-                    .await?
-            }
+            None => self.view.get_or_open_pinned_local(&key, fs_path).await?,
         };
         // S5 + P0: ranged scans must fail closed if size changed or a sibling
         // partition observed a different inode across rename-replace.

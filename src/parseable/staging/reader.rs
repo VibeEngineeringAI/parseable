@@ -470,23 +470,24 @@ impl MergedReverseRecordReader {
                     continue;
                 }
                 Ok(file) => {
-                    let (reader, layout) =
-                        match reverse_reader_with_layout(file, read_buffer_bytes, path) {
-                            Ok(r) => r,
-                            Err(err) if is_corrupt_ipc_io_error(&err) => {
-                                error!(
-                                    "Invalid file detected, ignoring it: {path:?}; error = {err}"
-                                );
-                                invalid_files.push(path.clone());
-                                continue;
-                            }
-                            Err(err) => {
-                                error!(
-                                    "Transient I/O error scanning file, retaining for retry: {path:?}; error = {err}"
-                                );
-                                continue;
-                            }
-                        };
+                    let (reader, layout) = match reverse_reader_with_layout(
+                        file,
+                        read_buffer_bytes,
+                        path,
+                    ) {
+                        Ok(r) => r,
+                        Err(err) if is_corrupt_ipc_io_error(&err) => {
+                            error!("Invalid file detected, ignoring it: {path:?}; error = {err}");
+                            invalid_files.push(path.clone());
+                            continue;
+                        }
+                        Err(err) => {
+                            error!(
+                                "Transient I/O error scanning file, retaining for retry: {path:?}; error = {err}"
+                            );
+                            continue;
+                        }
+                    };
                     readers.push(reader);
                     layouts.push(layout);
                     readable_files.push(path.clone());
