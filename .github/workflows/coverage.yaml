@@ -57,8 +57,11 @@ jobs:
           done
       - name: Clippy without optional features
         run: cargo clippy --workspace --locked --no-default-features -- -D warnings
-      - name: Clippy parseable-staging without parquet feature
-        run: cargo clippy --locked -p parseable-staging --no-default-features -- -D warnings
+      - name: Clippy standalone crates without optional features
+        run: |
+          cargo clippy --locked -p parseable-staging --no-default-features -- -D warnings
+          cargo clippy --locked -p parseable-catalog --no-default-features -- -D warnings
+          cargo clippy --locked -p parseable-connectors --no-default-features -- -D warnings
       - name: Clippy with all features
         run: cargo clippy --workspace --locked --all-features -- -D warnings
       - name: Check benchmark tool crates
