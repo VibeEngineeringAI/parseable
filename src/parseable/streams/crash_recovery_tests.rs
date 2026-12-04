@@ -1213,52 +1213,85 @@ fn snapshots_preserve_failed_group_retry_and_deferred_startup_state() {
 fn mixed_codec_staging_sources_convert_to_parquet_exactly_once() {
     use crate::parseable::staging::writer::{DiskWriter, PreEncodedBatch, StagingIpcCompression};
 
-    // A restart may find `.arrows` written by releases that only wrote
-    // uncompressed or LZ4 frames, or a file that mixed every codec. Rewrite
-    // the fixture's two sources that way and convert them through the real
-    // group path, exactly once.
+    const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4d, 0x18];
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+    // A restart may find `.arrows` written by releases that wrote uncompressed,
+    // LZ4, or Zstd frames at positive/negative levels. Rewrite the fixture's
+    // two sources with >= 100-row batches (above the IPC compression threshold)
+    // covering every codec, assert the compressed frames exist on disk, and
+    // convert them through the real group path exactly once.
     let dir = TempDir::new().unwrap();
     let stream = fixture(&dir, Case::default());
     let sources = stream.arrow_files();
     assert_eq!(sources.len(), 2);
-    let encodings = [
-        (StagingIpcCompression::None, None),
-        (StagingIpcCompression::Lz4, None),
-        (StagingIpcCompression::Zstd, Some(1)),
-        (StagingIpcCompression::Zstd, Some(-1)),
-        (StagingIpcCompression::Zstd, Some(-3)),
+
+    let batch_schema = Arc::new(schema(false));
+    let make_batch = |start_id: i32, count: i32| -> RecordBatch {
+        let timestamps: Vec<i64> = (start_id..start_id + count)
+            .map(|id| 1_700_000_000_000 + i64::from(id) * 10)
+            .collect();
+        let ids: Vec<i32> = (start_id..start_id + count).collect();
+        RecordBatch::try_new(
+            Arc::clone(&batch_schema),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(timestamps)),
+                Arc::new(Int32Array::from(ids)),
+            ],
+        )
+        .unwrap()
+    };
+
+    let per_file_specs: [Vec<(StagingIpcCompression, Option<i32>, i32)>; 2] = [
+        vec![
+            (StagingIpcCompression::None, None, 0),
+            (StagingIpcCompression::Lz4, None, 120),
+            (StagingIpcCompression::Zstd, Some(1), 240),
+        ],
+        vec![
+            (StagingIpcCompression::Zstd, Some(-1), 360),
+            (StagingIpcCompression::Zstd, Some(-3), 480),
+        ],
     ];
-    for (file_index, source) in sources.iter().enumerate() {
-        let batches = arrow_ipc::reader::StreamReader::try_new(File::open(source).unwrap(), None)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert!(!batches.is_empty());
-        let schema = batches[0].schema();
+
+    for (file_index, (source, specs)) in sources.iter().zip(&per_file_specs).enumerate() {
         let base = dir.path().join(format!(
             "rewritten-{file_index}.date=2020-01-02.data.arrows"
         ));
         let mut writer = DiskWriter::try_new_with_compression(
             &base,
-            schema,
+            Arc::clone(&batch_schema),
             TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY),
             StagingIpcCompression::Lz4,
         )
         .unwrap();
-        for (index, batch) in batches.iter().enumerate() {
-            let (compression, level) = encodings[(file_index + index) % encodings.len()];
+        for &(compression, level, start_id) in specs {
+            let batch = make_batch(start_id, 120);
             let encoded = match level {
-                Some(level) => PreEncodedBatch::encode_with_zstd_level(batch, level),
-                None => PreEncodedBatch::encode_with(batch, compression),
+                Some(level) => PreEncodedBatch::encode_with_zstd_level(&batch, level),
+                None => PreEncodedBatch::encode_with(&batch, compression),
             }
             .unwrap()
             .unwrap();
-            writer.write_preencoded(batch, Some(&encoded)).unwrap();
+            writer.write_preencoded(&batch, Some(&encoded)).unwrap();
         }
         let sealed = writer.seal().unwrap_or_else(|(_, err)| panic!("{err}"));
+        let raw = fs::read(&sealed.part).unwrap();
+        if file_index == 0 {
+            assert!(
+                raw.windows(LZ4_FRAME_MAGIC.len())
+                    .any(|w| w == LZ4_FRAME_MAGIC),
+                "file 0 must contain a real LZ4-compressed IPC frame on disk"
+            );
+        }
+        assert!(
+            raw.windows(ZSTD_MAGIC.len()).any(|w| w == ZSTD_MAGIC),
+            "file {file_index} must contain a real ZSTD-compressed IPC frame on disk"
+        );
         fs::rename(&sealed.part, source).unwrap();
     }
 
+    let expected: Vec<Pair> = (0..600).map(|id| (id, None)).collect();
     let now = SystemTime::now();
     let (claim, mut groups) =
         stream.claim_conversion_groups(now, minute_from_system_time(now) - 1, false, true);
@@ -1269,7 +1302,7 @@ fn mixed_codec_staging_sources_convert_to_parquet_exactly_once() {
         .convert_arrow_group(output.clone(), sources, None, None, &None)
         .unwrap();
     drop(claim);
-    assert_eq!(read_all(&[output]).pairs, expected_pairs(false));
+    assert_eq!(read_all(&[output]).pairs, expected);
     assert_clean_residue(&stream);
 }
 
@@ -2400,15 +2433,53 @@ fn sigkill_orphan_part_in_current_minute_is_immediately_queryable_and_converts_o
         drop(stream);
 
         if append_truncated_tail {
-            // Simulate a crash mid-write of an unacknowledged batch after the
-            // last flushed IPC message boundary.
+            // Simulate a crash mid-write of a real ZSTD-compressed unacknowledged
+            // batch after the last flushed IPC message boundary (cut inside the
+            // compressed body rather than only metadata bytes).
+            use crate::parseable::staging::writer::{DiskWriter, PreEncodedBatch, StagingIpcCompression};
             use std::io::Write;
+
+            let tail_schema = Arc::new(schema(false));
+            let tail_batch = RecordBatch::try_new(
+                Arc::clone(&tail_schema),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(
+                        (900..1050)
+                            .map(|i| 1_700_000_000_000 + i64::from(i) * 10)
+                            .collect::<Vec<i64>>(),
+                    )),
+                    Arc::new(Int32Array::from((900..1050).collect::<Vec<i32>>())),
+                ],
+            )
+            .unwrap();
+            let encoded = PreEncodedBatch::encode_with_zstd_level(&tail_batch, 1)
+                .unwrap()
+                .unwrap();
+            let tail_base = dir.path().join("tail-zstd.date=2020-01-02.data.arrows");
+            let mut tail_writer = DiskWriter::try_new_with_compression(
+                &tail_base,
+                tail_schema,
+                TimeRange::granularity_range(Utc::now(), OBJECT_STORE_DATA_GRANULARITY),
+                StagingIpcCompression::Zstd,
+            )
+            .unwrap();
+            tail_writer
+                .write_preencoded(&tail_batch, Some(&encoded))
+                .unwrap();
+            let sealed_tail = tail_writer.seal().unwrap_or_else(|(_, err)| panic!("{err}"));
+            let tail_bytes = fs::read(&sealed_tail.part).unwrap();
+            // Skip the schema message so we append ONLY the compressed RecordBatch
+            // message, truncated halfway through its compressed body.
+            let schema_meta_len = u32::from_le_bytes(tail_bytes[4..8].try_into().unwrap()) as usize;
+            let rb_start = 8 + schema_meta_len;
+            let rb_slice = &tail_bytes[rb_start..];
+            assert!(rb_slice.len() > 32);
+            let cut_len = rb_slice.len() / 2;
             let mut f = fs::OpenOptions::new()
                 .append(true)
                 .open(&part_path)
                 .unwrap();
-            f.write_all(&[0xff, 0xff, 0xff, 0xff, 0x40, 0x00, 0x00, 0x00, 0xde, 0xad])
-                .unwrap();
+            f.write_all(&rb_slice[..cut_len]).unwrap();
         }
         assert!(part_path.exists());
 

@@ -10685,20 +10685,44 @@ mod tests {
         staging.flush(true).unwrap();
     }
 
-    /// Offset of the first compressed IPC body in `bytes`, whichever codec
-    /// the default or `P_STAGING_IPC_COMPRESSION` selected. Corrupting a body
-    /// must not depend on a particular default.
+    /// Offset of the first compressed IPC RecordBatch body in `bytes`, located
+    /// by walking IPC message frames rather than scanning arbitrary header bytes.
     fn compressed_body_offset(bytes: &[u8]) -> usize {
+        use arrow_ipc::root_as_message;
+
+        const CONTINUATION: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
         const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4d, 0x18];
         const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
-        [ZSTD_MAGIC, LZ4_FRAME_MAGIC]
-            .into_iter()
-            .find_map(|magic| {
-                bytes
-                    .windows(magic.len())
-                    .position(|window| window == magic)
-            })
-            .expect("compressed Arrow body")
+
+        let mut pos = 0usize;
+        while pos + 8 <= bytes.len() {
+            assert_eq!(
+                &bytes[pos..pos + 4],
+                &CONTINUATION,
+                "expected IPC continuation marker at {pos}"
+            );
+            let meta_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if meta_len == 0 {
+                break;
+            }
+            let meta_start = pos + 8;
+            let meta_end = meta_start + meta_len;
+            let msg = root_as_message(&bytes[meta_start..meta_end]).expect("valid IPC message");
+            let body_len = usize::try_from(msg.bodyLength()).unwrap();
+            let body_start = meta_end;
+            let body_end = body_start + body_len;
+            if msg.header_type() == arrow_ipc::MessageHeader::RecordBatch && body_len >= 12 {
+                let body = &bytes[body_start..body_end];
+                if let Some(rel) = body
+                    .windows(4)
+                    .position(|w| w == ZSTD_MAGIC || w == LZ4_FRAME_MAGIC)
+                {
+                    return body_start + rel;
+                }
+            }
+            pos = body_end;
+        }
+        panic!("compressed Arrow RecordBatch body not found");
     }
 
     fn write_compressible_log(staging: &StreamRef, schema: &Schema, mins: i64) {

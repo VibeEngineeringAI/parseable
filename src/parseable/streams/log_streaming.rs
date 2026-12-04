@@ -70,11 +70,10 @@ const LOG_STREAMED_MAX_ROW_GROUPS_PER_MESSAGE: usize = 4;
 pub(super) const LOG_STREAMED_MAX_RANGE_IPC_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum combined on-disk IPC bytes encoded concurrently in one wave.
-const LOG_STREAMED_WAVE_MAX_IPC_BYTES: usize = 128 * 1024 * 1024;
-
-/// Flush pending encoded row groups before starting the next wave once the
-/// previous wave exceeds this estimated byte threshold.
-const LOG_STREAMED_PENDING_FLUSH_BYTES: usize = 64 * 1024 * 1024;
+/// Each worker decodes one batch at a time (~1-2 MiB) and buffers only
+/// compressed Parquet pages (~10-15 MiB per row group), so 384 MiB of on-disk
+/// LZ4/ZSTD IPC allows 4-8 concurrent ranges without idling pool threads.
+const LOG_STREAMED_WAVE_MAX_IPC_BYTES: usize = 384 * 1024 * 1024;
 
 const LOG_STREAMED_CONVERSION_VAR: &str = "LOG_STREAMED_CONVERSION";
 const LOG_STREAMED_ROW_GROUPS_IN_FLIGHT_VAR: &str = "LOG_STREAMED_ROW_GROUPS_IN_FLIGHT";
@@ -218,13 +217,15 @@ pub(super) fn estimate_streamed_range_max_rows(
             break 'sample;
         }
     }
-    // Bound each range to at most `max(max_bytes, 64 MiB)` estimated adapted
-    // bytes: keeps production 128 MiB row groups uniform (no 189k + 73k tail
-    // splits) and prevents wide-row ranges from accumulating many 128 MiB row
-    // groups per worker, while leaving small byte-limit inputs (< 64 MiB)
-    // single-range so they cut identically to `LogRowGroupSource`.
+    // Bound each range to ~92% of `max(max_bytes, 64 MiB)` estimated adapted
+    // bytes so slight per-batch row-width variance never triggers a tiny tail
+    // row-group split at the end of a range (avoiding 2x row-group counts),
+    // while still keeping wide-row ranges bounded to ~1 row group and small
+    // byte-limit inputs (< 64 MiB) single-range so they cut identically to
+    // `LogRowGroupSource`.
     let range_byte_cap = max_bytes.max(LOG_STREAMED_MAX_RANGE_IPC_BYTES);
-    max_rows.min((range_byte_cap / bytes_per_row.max(1)).max(1))
+    let target_bytes = (range_byte_cap / 100).saturating_mul(92);
+    max_rows.min((target_bytes / bytes_per_row.max(1)).max(1))
 }
 
 /// Proportional on-disk IPC bytes covered by `piece`.
@@ -786,7 +787,7 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
         ..Default::default()
     };
     let mut pending: Vec<EncodedLogRowGroup> = Vec::new();
-    let mut pending_ipc_bytes: usize = 0;
+    let max_pending_row_groups = in_flight.saturating_mul(2).max(2);
     let mut cursor = 0usize;
     while cursor < plans.len() {
         let first_plan = cursor;
@@ -805,10 +806,10 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
         let wave = &plans[cursor..wave_end];
         cursor = wave_end;
 
-        // When the pending wave already carries a large byte footprint, flush
-        // it before encoding the next wave so two oversized waves are never
-        // retained in memory at once.
-        if !pending.is_empty() && pending_ipc_bytes >= LOG_STREAMED_PENDING_FLUSH_BYTES {
+        // If the previous wave produced an unusually large number of byte-cut
+        // row groups, flush them synchronously before starting the next wave
+        // so two oversized waves are never retained in memory at once.
+        if pending.len() >= max_pending_row_groups {
             let previous = std::mem::take(&mut pending);
             timings.append_duration += append(&mut writer, previous)?;
         }
@@ -836,7 +837,6 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
             pending.extend(range.row_groups);
             stats = merge_range_stats(stats, range.stats);
         }
-        pending_ipc_bytes = wave_ipc_bytes;
         if stats.is_none() {
             stats_dropped.store(true, Ordering::Relaxed);
         }

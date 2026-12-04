@@ -121,12 +121,31 @@ pub(crate) struct StagedFileLayout {
     pub(crate) has_non_record_batch_messages: bool,
 }
 
-/// Whether an `io::Error` indicates corrupt/truncated Arrow IPC data rather
-/// than a transient OS/filesystem failure (such as `EMFILE`, `EINTR`, `EIO`).
+/// Whether an `io::Error` indicates corrupt/truncated Arrow IPC or compressed
+/// frame data rather than a transient OS/filesystem failure (`EIO`, `EMFILE`,
+/// `EINTR`, `EACCES`, `ENOMEM`, etc.).
+///
+/// Note that both `lz4_flex` and `zstd` surface corrupt compressed frames as
+/// synthetic `io::Error`s (`ErrorKind::Other`, `raw_os_error() == None`),
+/// whereas real OS/filesystem I/O errors carry a kernel errno.
 pub(crate) fn is_corrupt_ipc_io_error(err: &io::Error) -> bool {
-    matches!(
+    if matches!(
         err.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    if err.raw_os_error().is_some() {
+        return false;
+    }
+    !matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::OutOfMemory
     )
 }
 
