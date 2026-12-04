@@ -597,7 +597,7 @@ fn row_group_bounds(
             StatisticsConverter::try_new(field.name(), &file_schema, file.schema_descr())
                 .ok()?
                 .with_missing_null_counts_as_zero(false);
-        converter.parquet_column_index()?;
+        let parquet_col_idx = converter.parquet_column_index()?;
         let file_type = converter.arrow_field().data_type();
         let strings =
             |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
@@ -606,6 +606,20 @@ fn row_group_bounds(
         if file_type != field.data_type() && !(strings(file_type) && strings(field.data_type())) {
             return None;
         }
+        // Parquet 1.x deprecated `min`/`max` fields use signed physical order,
+        // which disagrees with SQL order for unsigned integers and UTF-8 bytes
+        // (e.g. `u32::MAX` is `-1` as signed `INT32`). Fail closed whenever a
+        // row group relies on deprecated extrema for these types.
+        let reject_deprecated_minmax = matches!(
+            field.data_type(),
+            DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+        );
         let (values, exact) = if key.descending {
             (
                 converter.row_group_maxes(groups).ok()?,
@@ -625,6 +639,14 @@ fn row_group_bounds(
         Some(
             (0..groups.len())
                 .map(|i| {
+                    if reject_deprecated_minmax
+                        && groups[i]
+                            .column(parquet_col_idx)
+                            .statistics()
+                            .is_none_or(|s| s.is_min_max_deprecated())
+                    {
+                        return None;
+                    }
                     if values.is_null(i) || !exact.is_valid(i) || !exact.value(i) {
                         return None;
                     }
@@ -855,6 +877,51 @@ fn piece_size(file: &PartitionedFile) -> u64 {
 
 /// Spreads `pieces` over at most `groups` file groups with similar byte sizes
 /// (largest piece first onto the lightest group).
+/// Coalesces compatible byte-range `PartitionedFile` pieces (as produced by
+/// `EnforceDistribution` splitting a large Parquet file across partitions) back
+/// into one whole-file `PartitionedFile` (`range: None`) iff they prove exact,
+/// gap-free, overlap-free coverage of `[0, file_size)`.
+fn coalesce_full_file_ranges(pieces: &[PartitionedFile]) -> Option<PartitionedFile> {
+    let first = pieces.first()?;
+    if pieces.iter().all(|p| p.range.is_none()) {
+        return None;
+    }
+    let file_size = i64::try_from(first.object_meta.size).ok()?;
+    if file_size <= 0 {
+        return None;
+    }
+    let mut intervals = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        if piece.object_meta != first.object_meta
+            || piece.partition_values != first.partition_values
+            || piece.statistics != first.statistics
+            || piece.metadata_size_hint != first.metadata_size_hint
+            || !piece.extensions.is_empty()
+        {
+            return None;
+        }
+        let range = piece.range.as_ref()?;
+        if range.start < 0 || range.start >= range.end || range.end > file_size {
+            return None;
+        }
+        intervals.push((range.start, range.end));
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut cursor = 0_i64;
+    for (start, end) in intervals {
+        if start != cursor {
+            return None;
+        }
+        cursor = end;
+    }
+    if cursor != file_size {
+        return None;
+    }
+    let mut whole = first.clone();
+    whole.range = None;
+    Some(whole)
+}
+
 fn balanced_groups(mut pieces: Vec<PartitionedFile>, groups: usize) -> Vec<FileGroup> {
     let groups = groups.clamp(1, pieces.len().max(1));
     if groups == 1 {
@@ -993,8 +1060,24 @@ fn analyze_source(
     if locations.len() == 1
         && let Some(bound) = file_bound(&locations[0].1)
     {
+        let plan = if let Some(whole) = coalesce_full_file_ranges(&locations[0].1) {
+            let stats = whole
+                .statistics
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| Statistics::new_unknown(&table_schema));
+            let scan = FileScanConfigBuilder::from(config.clone())
+                .with_file_groups(vec![FileGroup::new(vec![whole])])
+                .with_statistics(stats)
+                .build();
+            let leaf: Arc<dyn ExecutionPlan> =
+                Arc::new(exec.clone().with_data_source(Arc::new(scan)));
+            rebuild_path(&traced.path, leaf)?
+        } else {
+            Arc::clone(source)
+        };
         return Ok(vec![Unit {
-            plan: Arc::clone(source),
+            plan,
             bound: Some(bound),
         }]);
     }
@@ -1027,10 +1110,13 @@ fn analyze_source(
                         .as_deref()
                         .cloned()
                         .unwrap_or_else(|| Statistics::new_unknown(&table_schema));
-                    let groups = pieces
-                        .into_iter()
-                        .map(|piece| FileGroup::new(vec![piece]))
-                        .collect();
+                    let groups = match coalesce_full_file_ranges(&pieces) {
+                        Some(whole) => vec![FileGroup::new(vec![whole])],
+                        None => pieces
+                            .into_iter()
+                            .map(|piece| FileGroup::new(vec![piece]))
+                            .collect(),
+                    };
                     units.push(Unit {
                         plan: file_unit(groups, stats)?,
                         bound: Some(bound),
@@ -1066,10 +1152,24 @@ fn analyze_source(
         value,
         no_nulls: path_no_nulls || exact_no_nulls(column),
     });
-    Ok(vec![Unit {
-        plan: Arc::clone(source),
-        bound,
-    }])
+    let plan = if locations.len() == 1
+        && let Some(whole) = coalesce_full_file_ranges(&locations[0].1)
+    {
+        let stats = whole
+            .statistics
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| Statistics::new_unknown(&table_schema));
+        let scan = FileScanConfigBuilder::from(config.clone())
+            .with_file_groups(vec![FileGroup::new(vec![whole])])
+            .with_statistics(stats)
+            .build();
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(exec.clone().with_data_source(Arc::new(scan)));
+        rebuild_path(&traced.path, leaf)?
+    } else {
+        Arc::clone(source)
+    };
+    Ok(vec![Unit { plan, bound }])
 }
 
 /// Executes a TopK in waves over sources ordered by certified bounds; see the
@@ -4704,7 +4804,14 @@ mod tests {
                 .iter()
                 .find(|unit| unit.bound.as_ref().unwrap().value == ts(99))
                 .unwrap();
-            assert_eq!(split.plan.output_partitioning().partition_count(), 2);
+            // Identical-stats contiguous `[0, file_size)` pieces coalesce to one
+            // whole-file partition for row-group waves and late materialization;
+            // pieces with differing statistics stay separate.
+            let expected_partitions = if first == second { 1 } else { 2 };
+            assert_eq!(
+                split.plan.output_partitioning().partition_count(),
+                expected_partitions
+            );
             let bound = split.bound.as_ref().unwrap();
             assert_eq!(
                 bound.no_nulls, no_nulls,
@@ -6008,5 +6115,112 @@ mod tests {
             RowGroupWaves::new(vec![bound(1, true), bound(1, true)], key(true, false)).is_none()
         );
         assert!(RowGroupWaves::new(vec![None, None], key(true, false)).is_none());
+    }
+
+    #[test]
+    fn row_group_bounds_reject_deprecated_signed_extrema_for_unsigned_keys() {
+        use parquet::basic::{ConvertedType, Repetition, Type as PhysicalType};
+        use parquet::file::metadata::{
+            ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData,
+        };
+        use parquet::file::statistics::{Statistics as ParquetStats, ValueStatistics};
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let col_type = Arc::new(
+            Type::primitive_type_builder("u", PhysicalType::INT32)
+                .with_repetition(Repetition::REQUIRED)
+                .with_converted_type(ConvertedType::UINT_32)
+                .build()
+                .unwrap(),
+        );
+        let group_type = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![col_type])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(group_type));
+
+        // Legacy Parquet 1.x footer using deprecated signed `min`/`max`:
+        // RG 0 holds [100] (signed min=100, max=100);
+        // RG 1 holds [0, u32::MAX] -> physical INT32 [0, -1] (signed min=-1, max=0).
+        let legacy_stats = |min: i32, max: i32| {
+            ParquetStats::Int32(ValueStatistics::new(
+                Some(min),
+                Some(max),
+                None,
+                Some(0),
+                true, // is_min_max_deprecated = true
+            ))
+        };
+        let make_rg = |min: i32, max: i32| {
+            let col = ColumnChunkMetaData::builder(schema_descr.column(0))
+                .set_num_values(2)
+                .set_statistics(legacy_stats(min, max))
+                .build()
+                .unwrap();
+            RowGroupMetaData::builder(Arc::clone(&schema_descr))
+                .set_num_rows(2)
+                .set_total_byte_size(8)
+                .set_column_metadata(vec![col])
+                .build()
+                .unwrap()
+        };
+        let metadata = ParquetMetaData::new(
+            FileMetaData::new(1, 4, None, None, Arc::clone(&schema_descr), None),
+            vec![make_rg(100, 100), make_rg(-1, 0)],
+        );
+        let field = Field::new("u", DataType::UInt32, false);
+        let desc = PrimaryKey {
+            index: 0,
+            descending: true,
+            nulls_first: false,
+        };
+        let bounds = row_group_bounds(&metadata, &field, false, desc, true);
+        assert!(
+            bounds.iter().all(Option::is_none),
+            "deprecated signed min/max on UInt32 must fail closed to unbounded: {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn coalesce_full_file_ranges_requires_exact_contiguous_coverage() {
+        use datafusion::datasource::listing::FileRange;
+
+        let make_piece = |start: i64, end: i64, size: u64| {
+            let mut pf = PartitionedFile::new("part-0.parquet", size);
+            pf.range = Some(FileRange { start, end });
+            pf
+        };
+
+        // Contiguous unsorted 3-piece split covering [0, 300) coalesces cleanly.
+        let valid = vec![
+            make_piece(100, 200, 300),
+            make_piece(0, 100, 300),
+            make_piece(200, 300, 300),
+        ];
+        let coalesced = coalesce_full_file_ranges(&valid).expect("contiguous split must coalesce");
+        assert!(coalesced.range.is_none());
+        assert_eq!(coalesced.object_meta.size, 300);
+
+        // Gap [100..150) fails closed.
+        let gap = vec![make_piece(0, 100, 300), make_piece(150, 300, 300)];
+        assert!(coalesce_full_file_ranges(&gap).is_none());
+
+        // Overlap [0..150) + [100..300) fails closed.
+        let overlap = vec![make_piece(0, 150, 300), make_piece(100, 300, 300)];
+        assert!(coalesce_full_file_ranges(&overlap).is_none());
+
+        // Truncated coverage [0..250) of 300-byte file fails closed.
+        let short = vec![make_piece(0, 100, 300), make_piece(100, 250, 300)];
+        assert!(coalesce_full_file_ranges(&short).is_none());
+
+        // Duplicate piece fails closed.
+        let dup = vec![
+            make_piece(0, 150, 300),
+            make_piece(0, 150, 300),
+            make_piece(150, 300, 300),
+        ];
+        assert!(coalesce_full_file_ranges(&dup).is_none());
     }
 }
