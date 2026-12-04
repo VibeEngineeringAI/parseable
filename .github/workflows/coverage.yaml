@@ -41,7 +41,11 @@ jobs:
       - uses: ./.github/actions/setup-rust-ci
         with:
           cache-key: rust-clippy
-          components: clippy
+          components: clippy, rustfmt
+      # Fails in seconds, before the multi-minute clippy builds below. The
+      # Python hygiene lints run in ci.yaml's `hygiene` job on every change.
+      - name: Check formatting
+        run: cargo fmt -- --check
       # `debug` gates no code, `hotpath-alloc`/`hotpath-cpu` only enable
       # `hotpath`, and `jemalloc-profiling` only adds `tikv-jemallocator/profiling`.
       # `hotpath` and `kafka` share no cfg, so the feature-free build plus the

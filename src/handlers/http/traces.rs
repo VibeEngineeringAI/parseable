@@ -7,6 +7,8 @@
  * License, or (at your option) any later version.
  */
 
+use std::fmt::Write as _;
+
 use actix_web::{
     HttpRequest, HttpResponse,
     http::{
@@ -546,7 +548,7 @@ impl TraceSqlContext {
             self.time_column, self.start_time, self.time_column, self.end_time
         );
         if let Some(service_name) = &self.service_name {
-            filter.push_str(&format!(" AND {prefix}\"service.name\" = '{service_name}'"));
+            let _ = write!(filter, " AND {prefix}\"service.name\" = '{service_name}'");
         }
         filter
     }
@@ -562,7 +564,7 @@ fn build_trace_source_filter(
         context.filter(alias)
     );
     if let Some(conditions) = conditions {
-        filter.push_str(&format!(" AND ({conditions})"));
+        let _ = write!(filter, " AND ({conditions})");
     }
     filter
 }

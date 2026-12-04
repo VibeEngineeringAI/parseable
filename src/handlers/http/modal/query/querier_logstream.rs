@@ -17,7 +17,7 @@
  */
 
 use core::str;
-use std::{collections::HashMap, fs};
+use std::collections::HashMap;
 
 use actix_web::http::StatusCode;
 use actix_web::http::header::{HeaderName, HeaderValue};
@@ -128,7 +128,7 @@ pub async fn delete(
         }
     }
 
-    if let Err(err) = fs::remove_dir_all(&stream.data_path)
+    if let Err(err) = crate::utils::disk::remove_dir_all_fenced(&stream.data_path).await
         && err.kind() != std::io::ErrorKind::NotFound
     {
         warn!(

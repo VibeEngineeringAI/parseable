@@ -1,4 +1,5 @@
 #![allow(clippy::double_must_use)]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 // `async_trait` currently expands async trait methods with a redundant
 // `must_use` marker under Rust 1.99. Keep the compatibility allowance scoped
 // to this lint until the upstream macro/compiler combination stops emitting it.

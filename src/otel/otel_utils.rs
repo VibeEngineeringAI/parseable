@@ -243,7 +243,10 @@ fn collect_json_from_key_value_list(key_value_list: &KeyValueList) -> Map<String
 }
 
 pub fn collect_json_from_anyvalue(key: &str, value: AnyValue) -> Map<String, Value> {
-    collect_json_from_value(key, value.value.unwrap())
+    value
+        .value
+        .map(|value| collect_json_from_value(key, value))
+        .unwrap_or_default()
 }
 
 // traverse through Value by calling function ollect_json_from_any_value

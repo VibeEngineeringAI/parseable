@@ -422,6 +422,7 @@ pub async fn run_migration(
         if !dir.exists() {
             continue;
         }
+        // PERF-ALLOW(blocking-io-in-async): offline one-shot CLI metadata migration preflight
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             if path.is_dir() {

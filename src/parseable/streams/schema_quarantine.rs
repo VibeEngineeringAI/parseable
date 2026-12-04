@@ -28,6 +28,8 @@
 //! do with it. The decision is made per file, so the other files of the same
 //! event minute are converted as usual.
 
+use std::fmt::Write as _;
+
 use super::conversion_journal::{JournalFault, sync_directory};
 use super::*;
 use crate::utils::arrow::widens_losslessly;
@@ -615,14 +617,15 @@ File, schema conflict, staging path it was moved from:
 "
         );
         for (source, destination, conflict) in moved {
-            note.push_str(&format!(
-                "{}\t{conflict}\t{}\n",
+            let _ = writeln!(
+                note,
+                "{}\t{conflict}\t{}",
                 destination
                     .file_name()
                     .map(|name| name.to_string_lossy())
                     .unwrap_or_default(),
                 source.display()
-            ));
+            );
         }
         if let Err(err) = OpenOptions::new()
             .create(true)

@@ -31,6 +31,6 @@ pub struct DetailedError {
 
 impl DetailedError {
     pub fn status_code(&self) -> StatusCode {
-        StatusCode::from_u16(self.status_code).unwrap()
+        StatusCode::from_u16(self.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
 }

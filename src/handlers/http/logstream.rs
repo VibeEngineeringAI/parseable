@@ -49,7 +49,6 @@ use chrono::Utc;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fs;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{Instrument, warn};
@@ -105,7 +104,7 @@ pub async fn delete(
         return Err(e.into());
     }
 
-    if let Err(err) = fs::remove_dir_all(&stream.data_path)
+    if let Err(err) = crate::utils::disk::remove_dir_all_fenced(&stream.data_path).await
         && err.kind() != std::io::ErrorKind::NotFound
     {
         warn!(

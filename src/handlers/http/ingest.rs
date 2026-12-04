@@ -250,6 +250,10 @@ fn read_bounded_reader<R: std::io::Read>(
     capacity_hint: usize,
 ) -> Result<web::Bytes, BoundedBodyError> {
     let mut out = Vec::with_capacity(capacity_hint.min(limit).min(BODY_RESERVE_MAX_BYTES));
+    #[allow(
+        clippy::large_stack_arrays,
+        reason = "32 KiB reused scratch; avoids a heap allocation per request body"
+    )]
     let mut scratch = [0u8; DECOMPRESS_SCRATCH_BYTES];
     loop {
         let remaining = limit.saturating_sub(out.len());

@@ -1073,14 +1073,14 @@ impl FromRequest for Query {
         let fut = async move {
             let mut query = query.await?.into_inner();
             // format output json to include field names
-            query.fields = params.get("fields").cloned().unwrap_or(false);
+            query.fields = params.get("fields").copied().unwrap_or(false);
 
             if !query.send_null {
-                query.send_null = params.get("sendNull").cloned().unwrap_or(false);
+                query.send_null = params.get("sendNull").copied().unwrap_or(false);
             }
 
             if !query.streaming {
-                query.streaming = params.get("streaming").cloned().unwrap_or(false);
+                query.streaming = params.get("streaming").copied().unwrap_or(false);
             }
 
             Ok(query)

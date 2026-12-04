@@ -58,7 +58,7 @@ use relative_path::RelativePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
-use std::fs::{File, remove_file};
+use std::fs::remove_file;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
@@ -2450,11 +2450,11 @@ where
     Fut: std::future::Future<Output = Result<(), ObjectStorageError>>,
 {
     for path in stream.schema_files() {
-        let file = File::open(&path)?;
-        let schema: Schema = serde_json::from_reader(file)?;
+        let raw = tokio::fs::read(&path).await?;
+        let schema: Schema = serde_json::from_slice(&raw)?;
         commit(schema).await?;
 
-        if let Err(e) = remove_file(path) {
+        if let Err(e) = tokio::fs::remove_file(&path).await {
             warn!("Failed to remove staged file: {e}");
         }
     }
@@ -3339,6 +3339,7 @@ mod sync_limit_tests {
     use super::*;
     use crate::storage::s3::MAX_MULTIPART_PARTS;
     use crate::{cli::Options, metadata::LogStreamMetadata, storage::LocalFS};
+    use std::fs::File;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
