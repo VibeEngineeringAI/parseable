@@ -107,6 +107,8 @@ use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
 };
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::functions_aggregate::count::Count as BuiltinCountUdaf;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -156,10 +158,79 @@ const FALLBACK_BATCH_ROWS: usize = 8192;
 /// Read-ahead for Parquet page headers (headers are a few dozen bytes).
 const HEADER_READ_AHEAD: usize = 1024;
 
+/// Upper bound on distinct string groups retained per worker before falling
+/// back cleanly to stock DataFusion (which has full spill-to-disk support).
+const MAX_DICT_AGG_GROUPS: usize = 262_144;
+
+/// Upper bound on power-of-two histogram table entries per row group
+/// (`4 * 1M * 8 B = 32 MiB` max, additionally reserved in the query memory pool).
+const MAX_DICT_AGG_HISTOGRAM_ENTRIES: usize = 1 << 20;
+
 /// Replaces filtered `COUNT(*)` aggregates over local Parquet scans with
 /// [`ParquetDictAggExec`]. See the module documentation.
 #[derive(Debug, Default)]
 pub struct ParquetDictAggRule;
+
+/// Counts how many distinct `DataSourceExec` Parquet scan nodes in `plan`
+/// reference each file location (deduping byte-range splits within one scan).
+fn count_parquet_scan_locations(
+    plan: &Arc<dyn ExecutionPlan>,
+    counts: &mut FxHashMap<String, usize>,
+) {
+    if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
+        && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+        && config.file_source().downcast_ref::<ParquetSource>().is_some()
+    {
+        let mut seen = rustc_hash::FxHashSet::default();
+        for file in config.file_groups.iter().flat_map(|g| g.iter()) {
+            let loc = file.object_meta.location.to_string();
+            if seen.insert(loc.clone()) {
+                *counts.entry(loc).or_insert(0) += 1;
+            }
+        }
+        return;
+    }
+    for child in plan.children() {
+        count_parquet_scan_locations(child, counts);
+    }
+}
+
+/// Checks whether a `ParquetSource`'s configured reader factory is compatible
+/// with direct local positional reads (`None`, DataFusion's standard local
+/// factories, or Parseable's `SmallFileReaderFactory` when no sibling scan in
+/// the query shares the same file).
+fn reader_factory_compatible(
+    source: &ParquetSource,
+    config: &FileScanConfig,
+    scan_loc_counts: &FxHashMap<String, usize>,
+) -> bool {
+    let Some(factory) = source.parquet_file_reader_factory() else {
+        return true;
+    };
+    let name = format!("{factory:?}");
+    if name.starts_with("DefaultParquetFileReaderFactory")
+        || name.starts_with("CachedParquetFileReaderFactory")
+    {
+        return true;
+    }
+    if name.starts_with("SmallFileReaderFactory") {
+        // Decline if another scan in the same query also references any of
+        // these files, so `SmallFileReaderFactory`'s per-request pin remains
+        // the single source of truth across sibling branches (e.g. self-joins).
+        return config
+            .file_groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .all(|file| {
+                scan_loc_counts
+                    .get(file.object_meta.location.as_ref())
+                    .copied()
+                    .unwrap_or(0)
+                    <= 1
+            });
+    }
+    false
+}
 
 impl PhysicalOptimizerRule for ParquetDictAggRule {
     fn optimize(
@@ -168,12 +239,16 @@ impl PhysicalOptimizerRule for ParquetDictAggRule {
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let max_workers = config.execution.target_partitions.max(1);
-        let plan = rewrite_children(plan, max_workers)?;
+        let mut scan_loc_counts = FxHashMap::default();
+        count_parquet_scan_locations(&plan, &mut scan_loc_counts);
+        let plan = rewrite_children(plan, max_workers, &scan_loc_counts)?;
         // A root aggregate keeps its partition count.
-        Ok(match try_rewrite_aggregate(&plan, max_workers)? {
-            Some(rewritten) => keep_single_partition(&plan, rewritten),
-            None => plan,
-        })
+        Ok(
+            match try_rewrite_aggregate(&plan, max_workers, &scan_loc_counts)? {
+                Some(rewritten) => keep_single_partition(&plan, rewritten),
+                None => plan,
+            },
+        )
     }
 
     fn name(&self) -> &str {
@@ -205,6 +280,7 @@ fn keep_single_partition(
 fn rewrite_children(
     plan: Arc<dyn ExecutionPlan>,
     max_workers: usize,
+    scan_loc_counts: &FxHashMap<String, usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let children = plan.children();
     if children.is_empty() {
@@ -215,9 +291,11 @@ fn rewrite_children(
     let mut changed = false;
     let mut new_children = Vec::with_capacity(children.len());
     for (index, child) in children.into_iter().enumerate() {
-        let mut new_child = rewrite_children(Arc::clone(child), max_workers)?;
+        let mut new_child = rewrite_children(Arc::clone(child), max_workers, scan_loc_counts)?;
         let requires_order = orderings.get(index).is_some_and(|o| o.is_some());
-        if !requires_order && let Some(rewritten) = try_rewrite_aggregate(&new_child, max_workers)?
+        if !requires_order
+            && let Some(rewritten) =
+                try_rewrite_aggregate(&new_child, max_workers, scan_loc_counts)?
         {
             match requirements.child_distribution(index) {
                 Some(Distribution::UnspecifiedDistribution) | None => new_child = rewritten,
@@ -246,6 +324,7 @@ fn rewrite_children(
 fn try_rewrite_aggregate(
     node: &Arc<dyn ExecutionPlan>,
     max_workers: usize,
+    scan_loc_counts: &FxHashMap<String, usize>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(agg) = node.downcast_ref::<AggregateExec>() else {
         return Ok(None);
@@ -255,7 +334,7 @@ fn try_rewrite_aggregate(
     };
     let input = agg.input();
     // Post-drain plan: one Parquet scan.
-    if let Some(spec) = trace_scan(input, &shape) {
+    if let Some(spec) = trace_scan(input, &shape, scan_loc_counts) {
         return Ok(Some(Arc::new(ParquetDictAggExec::new(
             spec,
             agg.schema(),
@@ -289,7 +368,7 @@ fn try_rewrite_aggregate(
         if !same_types(&partial.schema(), &agg.schema()) {
             return Ok(None);
         }
-        match trace_scan(&branch, &shape) {
+        match trace_scan(&branch, &shape, scan_loc_counts) {
             Some(spec) => {
                 rewritten_any = true;
                 new_branches.push(Arc::new(ParquetDictAggExec::new(
@@ -361,11 +440,12 @@ impl AggShape {
             || !agg.dynamic_expressions_produced().is_empty()
             || agg.aggr_expr().is_empty()
             || agg.filter_expr().iter().any(Option::is_some)
+            || agg.properties().output_ordering().is_some()
         {
             return None;
         }
         for aggr in agg.aggr_expr() {
-            if !aggr.fun().name().eq_ignore_ascii_case("count")
+            if !(aggr.fun().inner().as_ref() as &dyn std::any::Any).is::<BuiltinCountUdaf>()
                 || aggr.is_distinct()
                 || !aggr.order_bys().is_empty()
             {
@@ -643,6 +723,8 @@ impl fmt::Display for Pred {
 struct NeededCol {
     name: String,
     kind: ColKind,
+    target_type: DataType,
+    nullable: bool,
     preds: Vec<Pred>,
 }
 
@@ -688,8 +770,12 @@ struct Traced<'a> {
 }
 
 /// Walks `plan` down to a local Parquet scan and builds the [`ScanSpec`].
-fn trace_scan(plan: &Arc<dyn ExecutionPlan>, shape: &AggShape) -> Option<ScanSpec> {
-    let traced = trace(plan)?;
+fn trace_scan(
+    plan: &Arc<dyn ExecutionPlan>,
+    shape: &AggShape,
+    scan_loc_counts: &FxHashMap<String, usize>,
+) -> Option<ScanSpec> {
+    let traced = trace(plan, scan_loc_counts)?;
     let file_schema = traced.config.file_schema();
     let group_name = match shape.group {
         Some(index) => Some(traced.names.get(index)?.clone()?),
@@ -720,6 +806,8 @@ fn trace_scan(plan: &Arc<dyn ExecutionPlan>, shape: &AggShape) -> Option<ScanSpe
         cols.push(NeededCol {
             name: name.to_string(),
             kind,
+            target_type: field.data_type().clone(),
+            nullable: field.is_nullable(),
             preds: Vec::new(),
         });
         Some(cols.len() - 1)
@@ -776,7 +864,10 @@ fn pred_fits(pred: &Pred, kind: ColKind) -> bool {
     }
 }
 
-fn trace(plan: &Arc<dyn ExecutionPlan>) -> Option<Traced<'_>> {
+fn trace<'a>(
+    plan: &'a Arc<dyn ExecutionPlan>,
+    scan_loc_counts: &FxHashMap<String, usize>,
+) -> Option<Traced<'a>> {
     if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
         let config = exec.data_source().downcast_ref::<FileScanConfig>()?;
         let source = config.file_source().downcast_ref::<ParquetSource>()?;
@@ -784,6 +875,7 @@ fn trace(plan: &Arc<dyn ExecutionPlan>) -> Option<Traced<'_>> {
             || config.limit.is_some()
             || !config.table_partition_cols().is_empty()
             || config.expr_adapter_factory.is_some()
+            || !reader_factory_compatible(source, config, scan_loc_counts)
             || source
                 .table_parquet_options()
                 .crypto
@@ -827,7 +919,7 @@ fn trace(plan: &Arc<dyn ExecutionPlan>) -> Option<Traced<'_>> {
         if filter.fetch().is_some() {
             return None;
         }
-        let mut traced = trace(filter.input())?;
+        let mut traced = trace(filter.input(), scan_loc_counts)?;
         let names = &traced.names;
         let preds = parse_conjuncts(filter.predicate(), |column| {
             names.get(column.index())?.clone()
@@ -842,7 +934,7 @@ fn trace(plan: &Arc<dyn ExecutionPlan>) -> Option<Traced<'_>> {
         return Some(traced);
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        let mut traced = trace(projection.input())?;
+        let mut traced = trace(projection.input(), scan_loc_counts)?;
         traced.names = projection
             .expr()
             .iter()
@@ -858,7 +950,7 @@ fn trace(plan: &Arc<dyn ExecutionPlan>) -> Option<Traced<'_>> {
     if Arc::ptr_eq(stripped, plan) {
         return None;
     }
-    trace(stripped)
+    trace(stripped, scan_loc_counts)
 }
 
 /// Parses a conjunction of supported conjuncts; `None` if any is unsupported.
@@ -1333,24 +1425,47 @@ impl Run {
         }
         let units = Arc::new(units);
 
-        // Phase 2: work-stealing over row groups, one accumulator per worker.
+        // Phase 2: work-stealing over row groups, one accumulator and at most
+        // one cached open FD per worker (bounding open FDs to <= workers),
+        // with every worker reserving group-map and histogram memory against
+        // DataFusion's memory pool.
         let counters = self.counters.clone();
+        let memory_pool = Arc::clone(context.memory_pool());
         let results = run_worker_loops(self.workers, units.len(), Arc::clone(cancelled), {
             let units = Arc::clone(&units);
             let files = Arc::clone(&files);
             move |cursor: &AtomicUsize, cancelled: &AtomicBool| -> KResult<Acc> {
+                let mut reservation = MemoryConsumer::new("ParquetDictAggExec")
+                    .register(&memory_pool);
                 let mut acc = Acc::default();
                 let mut scratch = Scratch::default();
+                let mut cached_reader: Option<(usize, PreadFile)> = None;
                 loop {
                     if cancelled.load(AtomicOrdering::Relaxed) {
                         return Err(Abort::Stock("cancelled".to_string()));
                     }
                     let next = cursor.fetch_add(1, AtomicOrdering::Relaxed);
-                    let Some(&(file, rg)) = units.get(next) else {
+                    let Some(&(file_idx, rg)) = units.get(next) else {
                         return Ok(acc);
                     };
-                    let file = &files[file];
-                    let outcome = match process_row_group(file, rg, &spec, &mut acc, &mut scratch) {
+                    let file = &files[file_idx];
+                    let reader = match &cached_reader {
+                        Some((idx, reader)) if *idx == file_idx => reader.clone(),
+                        _ => {
+                            let opened = file.open_reader()?;
+                            cached_reader = Some((file_idx, opened.clone()));
+                            opened
+                        }
+                    };
+                    let outcome = match process_row_group(
+                        file,
+                        &reader,
+                        rg,
+                        &spec,
+                        &mut acc,
+                        &mut scratch,
+                        &mut reservation,
+                    ) {
                         Ok(RgOutcome::Pruned) => {
                             counters.pruned_row_groups.add(1);
                             Ok(())
@@ -1361,7 +1476,7 @@ impl Run {
                         }
                         Err(Abort::RowGroup) => {
                             counters.fallback_row_groups.add(1);
-                            arrow_row_group(file, rg, &spec, &mut acc)
+                            arrow_row_group(file, &reader, rg, &spec, &mut acc, &mut reservation)
                         }
                         Err(stock) => Err(stock),
                     };
@@ -1374,10 +1489,19 @@ impl Run {
             }
         })
         .await?;
+        let mut total_reservation =
+            MemoryConsumer::new("ParquetDictAggExec::merge").register(context.memory_pool());
         let mut total = Acc::default();
         for result in results {
             match result {
-                Ok(acc) => total.merge(acc),
+                Ok(acc) => {
+                    total
+                        .merge(acc, &mut total_reservation)
+                        .map_err(|e| match e {
+                            Abort::Stock(reason) => DataFusionError::Plan(reason),
+                            Abort::RowGroup => DataFusionError::Plan("row group".into()),
+                        })?;
+                }
                 Err(Abort::Stock(reason)) => return Err(DataFusionError::Plan(reason)),
                 Err(Abort::RowGroup) => return Err(DataFusionError::Plan("row group".into())),
             }
@@ -1499,25 +1623,86 @@ struct Acc {
 }
 
 impl Acc {
-    fn add_group(&mut self, key: &str, count: i64) {
+    fn add_group(
+        &mut self,
+        key: &str,
+        count: i64,
+        reservation: &mut MemoryReservation,
+    ) -> KResult<()> {
         match self.groups.get_mut(key) {
-            Some(value) => *value += count,
+            Some(value) => {
+                *value += count;
+                Ok(())
+            }
             None => {
+                if self.groups.len() >= MAX_DICT_AGG_GROUPS {
+                    return Err(Abort::Stock("grouped count exceeds dict_agg cap".into()));
+                }
+                let charge = key.len().saturating_add(64);
+                reservation
+                    .try_grow(charge)
+                    .map_err(|e| Abort::Stock(format!("memory budget exceeded: {e}")))?;
                 self.groups.insert(key.to_string(), count);
+                Ok(())
             }
         }
     }
 
-    fn merge(&mut self, other: Acc) {
+    /// Merges a row-group local accumulator into the same worker's accumulator
+    /// whose distinct keys were already reserved against the same memory pool.
+    fn merge_local(&mut self, other: Acc) -> KResult<()> {
         self.total += other.total;
         self.null_group += other.null_group;
         if self.groups.is_empty() {
             self.groups = other.groups;
         } else {
             for (key, count) in other.groups {
-                *self.groups.entry(key).or_insert(0) += count;
+                if let Some(value) = self.groups.get_mut(&key) {
+                    *value += count;
+                } else {
+                    if self.groups.len() >= MAX_DICT_AGG_GROUPS {
+                        return Err(Abort::Stock("grouped count exceeds dict_agg cap".into()));
+                    }
+                    self.groups.insert(key, count);
+                }
             }
         }
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Acc, reservation: &mut MemoryReservation) -> KResult<()> {
+        self.total += other.total;
+        self.null_group += other.null_group;
+        if self.groups.is_empty() {
+            if other.groups.len() > MAX_DICT_AGG_GROUPS {
+                return Err(Abort::Stock("grouped count exceeds dict_agg cap".into()));
+            }
+            let charge: usize = other
+                .groups
+                .keys()
+                .map(|k| k.len().saturating_add(64))
+                .sum();
+            reservation
+                .try_grow(charge)
+                .map_err(|e| Abort::Stock(format!("memory budget exceeded: {e}")))?;
+            self.groups = other.groups;
+        } else {
+            for (key, count) in other.groups {
+                if let Some(value) = self.groups.get_mut(&key) {
+                    *value += count;
+                } else {
+                    if self.groups.len() >= MAX_DICT_AGG_GROUPS {
+                        return Err(Abort::Stock("grouped count exceeds dict_agg cap".into()));
+                    }
+                    let charge = key.len().saturating_add(64);
+                    reservation
+                        .try_grow(charge)
+                        .map_err(|e| Abort::Stock(format!("memory budget exceeded: {e}")))?;
+                    self.groups.insert(key, count);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1624,9 +1809,30 @@ enum ColLoc {
     },
 }
 
-/// One opened file: its footer and the location of every needed column.
+#[cfg(unix)]
+type FileFingerprint = (u64, u64, u64, i64, i64);
+
+#[cfg(unix)]
+fn file_fingerprint(meta: &std::fs::Metadata) -> FileFingerprint {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    )
+}
+
+/// Metadata for one opened file; the OS file handle is closed after footer
+/// parsing so phase 1 never holds an unbounded number of open FDs across
+/// large file lists. Phase 2 workers reopen at most one FD per worker and
+/// verify inode/mtime identity against `fp`.
 struct FileCtx {
-    reader: PreadFile,
+    path: PathBuf,
+    len: u64,
+    #[cfg(unix)]
+    fp: FileFingerprint,
     metadata: Arc<ParquetMetaData>,
     cols: Vec<ColLoc>,
 }
@@ -1634,13 +1840,16 @@ struct FileCtx {
 impl FileCtx {
     fn open(path: &PathBuf, size: u64, spec: &ScanSpec) -> KResult<Self> {
         let file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let len = meta.len();
         if len != size {
             return Err(Abort::Stock(format!(
                 "{} is {len} bytes, planned as {size}",
                 path.display()
             )));
         }
+        #[cfg(unix)]
+        let fp = file_fingerprint(&meta);
         let reader = PreadFile {
             file: Arc::new(file),
             len,
@@ -1648,6 +1857,7 @@ impl FileCtx {
         let metadata = ParquetMetaDataReader::new()
             .with_page_index_policy(PageIndexPolicy::Skip)
             .parse_and_finish(&reader)?;
+        drop(reader);
         let file_meta = metadata.file_metadata();
         let descr = file_meta.schema_descr();
         // The Arrow types DataFusion's opener reads these columns as.
@@ -1661,6 +1871,13 @@ impl FileCtx {
                 .filter(|f| f.name() == col.name)
                 .count();
             if roots == 0 {
+                if !col.nullable {
+                    return Err(Abort::Stock(format!(
+                        "required column {} missing from {}",
+                        col.name,
+                        path.display()
+                    )));
+                }
                 cols.push(ColLoc::Missing);
                 continue;
             }
@@ -1691,10 +1908,7 @@ impl FileCtx {
                     }
                     ColKind::Int => {
                         leaf.physical_type() == PhysicalType::INT64
-                            && matches!(
-                                field.data_type(),
-                                DataType::Int64 | DataType::Timestamp(TimeUnit::Millisecond, _)
-                            )
+                            && field.data_type() == &col.target_type
                     }
                 };
             if !supported {
@@ -1706,16 +1920,46 @@ impl FileCtx {
             });
         }
         Ok(Self {
-            reader,
+            path: path.clone(),
+            len,
+            #[cfg(unix)]
+            fp,
             metadata: Arc::new(metadata),
             cols,
         })
     }
 
-    fn page_reader(&self, rg: usize, leaf: usize) -> KResult<SerializedPageReader<PreadFile>> {
+    fn open_reader(&self) -> KResult<PreadFile> {
+        let file = File::open(&self.path)?;
+        let meta = file.metadata()?;
+        if meta.len() != self.len {
+            return Err(Abort::Stock(format!(
+                "{} changed length during scan",
+                self.path.display()
+            )));
+        }
+        #[cfg(unix)]
+        if file_fingerprint(&meta) != self.fp {
+            return Err(Abort::Stock(format!(
+                "{} changed identity during scan",
+                self.path.display()
+            )));
+        }
+        Ok(PreadFile {
+            file: Arc::new(file),
+            len: self.len,
+        })
+    }
+
+    fn page_reader(
+        &self,
+        reader: &PreadFile,
+        rg: usize,
+        leaf: usize,
+    ) -> KResult<SerializedPageReader<PreadFile>> {
         let rg_meta = self.metadata.row_group(rg);
         Ok(SerializedPageReader::new(
-            Arc::new(self.reader.clone()),
+            Arc::new(reader.clone()),
             rg_meta.column(leaf),
             rg_meta.num_rows() as usize,
             None,
@@ -1788,8 +2032,14 @@ impl Dictionary {
 
 impl DictColumn {
     /// Opens a column chunk whose first page must be a dictionary page.
-    fn open(file: &FileCtx, rg: usize, leaf: usize, max_def: i16) -> KResult<(Self, Dictionary)> {
-        let mut pages = file.page_reader(rg, leaf)?;
+    fn open(
+        file: &FileCtx,
+        reader: &PreadFile,
+        rg: usize,
+        leaf: usize,
+        max_def: i16,
+    ) -> KResult<(Self, Dictionary)> {
+        let mut pages = file.page_reader(reader, rg, leaf)?;
         let Some(page) = pages.get_next_page()? else {
             return Err(Abort::RowGroup);
         };
@@ -1805,7 +2055,14 @@ impl DictColumn {
         if !matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) {
             return Err(Abort::RowGroup);
         }
-        let mut ranges = Vec::with_capacity(num_values as usize);
+        let num_values = usize::try_from(num_values)
+            .map_err(|_| Abort::Stock("invalid dictionary count".to_string()))?;
+        // Each BYTE_ARRAY entry requires at least a 4-byte length prefix; validate
+        // before reserving so a malformed header cannot trigger a huge allocation.
+        if num_values.saturating_mul(4) > buf.len() {
+            return Err(Abort::Stock("truncated dictionary".to_string()));
+        }
+        let mut ranges = Vec::with_capacity(num_values);
         let mut pos = 0usize;
         for _ in 0..num_values {
             let header = buf
@@ -2269,8 +2526,8 @@ struct IntColumn {
 }
 
 impl IntColumn {
-    fn open(file: &FileCtx, rg: usize, leaf: usize, max_def: i16) -> KResult<Self> {
-        let pages = file.page_reader(rg, leaf)?;
+    fn open(file: &FileCtx, reader: &PreadFile, rg: usize, leaf: usize, max_def: i16) -> KResult<Self> {
+        let pages = file.page_reader(reader, rg, leaf)?;
         let descr = file.metadata.file_metadata().schema_descr().column(leaf);
         let reader =
             get_typed_column_reader::<ParquetInt64>(get_column_reader(descr, Box::new(pages)));
@@ -2332,10 +2589,12 @@ impl IntColumn {
 /// the Arrow reader; nothing has been added to `acc` in that case.
 fn process_row_group(
     file: &FileCtx,
+    reader: &PreadFile,
     rg: usize,
     spec: &ScanSpec,
     acc: &mut Acc,
     scratch: &mut Scratch,
+    reservation: &mut MemoryReservation,
 ) -> KResult<RgOutcome> {
     let rg_meta = file.metadata.row_group(rg);
     let num_rows = usize::try_from(rg_meta.num_rows()).map_err(|_| Abort::RowGroup)?;
@@ -2402,7 +2661,7 @@ fn process_row_group(
     let mut group_column: Option<(DictColumn, Dictionary)> = None;
     for (index, leaf, max_def, may_be_null) in str_filters {
         let col = &spec.cols[index];
-        let (column, dictionary) = DictColumn::open(file, rg, leaf, max_def)?;
+        let (column, dictionary) = DictColumn::open(file, reader, rg, leaf, max_def)?;
         let table = dictionary.pass_table(col);
         // The dictionary describes every value only when no data page fell
         // back to another encoding (e.g. after the dictionary overflowed).
@@ -2436,7 +2695,7 @@ fn process_row_group(
                 index: leaf,
                 max_def,
             } => {
-                group_column = Some(DictColumn::open(file, rg, leaf, max_def)?);
+                group_column = Some(DictColumn::open(file, reader, rg, leaf, max_def)?);
             }
         }
     }
@@ -2446,7 +2705,7 @@ fn process_row_group(
 
     let mut ints = int_filters
         .into_iter()
-        .map(|(index, leaf, max_def)| Ok((index, IntColumn::open(file, rg, leaf, max_def)?)))
+        .map(|(index, leaf, max_def)| Ok((index, IntColumn::open(file, reader, rg, leaf, max_def)?)))
         .collect::<KResult<Vec<_>>>()?;
 
     // Nothing left to decode: every row passes.
@@ -2484,9 +2743,22 @@ fn process_row_group(
     let lane_len = group_column
         .as_ref()
         .map_or(0, |(column, _)| table_len(column.dict_len as usize));
+    if lane_len > MAX_DICT_AGG_HISTOGRAM_ENTRIES {
+        return Err(Abort::Stock(
+            "dictionary histogram exceeds size limit".to_string(),
+        ));
+    }
     let lane_mask = lane_len.saturating_sub(1);
+    let hist_slots = lane_len.saturating_mul(4);
+    let prev_bytes = group_counts.capacity().saturating_mul(size_of::<u64>());
+    let need_bytes = hist_slots.saturating_mul(size_of::<u64>());
+    if need_bytes > prev_bytes {
+        reservation
+            .try_grow(need_bytes - prev_bytes)
+            .map_err(|e| Abort::Stock(format!("memory budget exceeded: {e}")))?;
+    }
     group_counts.clear();
-    group_counts.resize(lane_len * 4, 0);
+    group_counts.resize(hist_slots, 0);
     let mut total: u64 = 0;
     let mut null_rows: u64 = 0;
     let mut remaining = num_rows;
@@ -2578,7 +2850,7 @@ fn process_row_group(
                 } else {
                     let key = std::str::from_utf8(dictionary.get(code))
                         .map_err(|_| Abort::Stock("invalid UTF-8".to_string()))?;
-                    acc.add_group(key, count);
+                    acc.add_group(key, count, reservation)?;
                 }
             }
         }
@@ -2650,7 +2922,14 @@ impl StrValues<'_> {
 }
 
 /// Counts one row group with the Arrow Parquet reader, row by row.
-fn arrow_row_group(file: &FileCtx, rg: usize, spec: &ScanSpec, acc: &mut Acc) -> KResult<()> {
+fn arrow_row_group(
+    file: &FileCtx,
+    reader: &PreadFile,
+    rg: usize,
+    spec: &ScanSpec,
+    acc: &mut Acc,
+    reservation: &mut MemoryReservation,
+) -> KResult<()> {
     let descr = file.metadata.file_metadata().schema_descr();
     let mut leaves = file
         .cols
@@ -2666,7 +2945,7 @@ fn arrow_row_group(file: &FileCtx, rg: usize, spec: &ScanSpec, acc: &mut Acc) ->
         Arc::clone(&file.metadata),
         ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Skip),
     )?;
-    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file.reader.clone(), metadata)
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(reader.clone(), metadata)
         .with_projection(ProjectionMask::leaves(descr, leaves))
         .with_row_groups(vec![rg])
         .with_batch_size(FALLBACK_BATCH_ROWS)
@@ -2745,7 +3024,7 @@ fn arrow_row_group(file: &FileCtx, rg: usize, spec: &ScanSpec, acc: &mut Acc) ->
             match spec.group {
                 None => local.total += 1,
                 Some(group) => match str_values[group].as_ref().and_then(|a| a.get(row)) {
-                    Some(key) => local.add_group(key, 1),
+                    Some(key) => local.add_group(key, 1, reservation)?,
                     None => local.null_group += 1,
                 },
             }
@@ -2768,7 +3047,7 @@ fn arrow_row_group(file: &FileCtx, rg: usize, spec: &ScanSpec, acc: &mut Acc) ->
             }
         }
     }
-    acc.merge(local);
+    acc.merge_local(local)?;
     Ok(())
 }
 
@@ -4002,6 +4281,8 @@ mod tests {
         let col = |preds: Vec<Pred>| NeededCol {
             name: "c".into(),
             kind: ColKind::Str,
+            target_type: DataType::Utf8,
+            nullable: true,
             preds,
         };
         let eq = col(vec![Pred::Cmp(CmpOp::Eq, Lit::Str(b"x".to_vec()))]);
