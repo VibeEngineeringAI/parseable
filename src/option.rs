@@ -539,10 +539,7 @@ mod flatten_limit_tests {
     #[test]
     fn flatten_limits_default_and_override() {
         let options = parse(&[]).unwrap();
-        assert_eq!(
-            FlattenLimits::from_options(&options),
-            FlattenLimits::DEFAULT
-        );
+        assert_eq!(options.flatten_limits(), FlattenLimits::DEFAULT);
         assert_eq!(
             FlattenLimits::DEFAULT,
             FlattenLimits {
@@ -562,7 +559,7 @@ mod flatten_limit_tests {
         ])
         .unwrap();
         assert_eq!(
-            FlattenLimits::from_options(&options),
+            options.flatten_limits(),
             FlattenLimits {
                 max_rows_per_event: 5,
                 max_rows_per_request: 50,

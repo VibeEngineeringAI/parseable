@@ -44,11 +44,11 @@ pub mod migration;
 pub mod oauth;
 pub mod oidc;
 pub mod option;
-pub mod otel;
+pub use parseable_otel as otel;
 pub mod otel_generator;
 pub mod parseable;
 pub mod prism;
-pub mod promql;
+pub use parseable_promql as promql;
 pub mod query;
 pub mod rbac;
 mod response;
@@ -82,24 +82,15 @@ pub use hotpath;
 use once_cell::sync::Lazy;
 pub use openid;
 use parseable::PARSEABLE;
+pub use parseable_common::{
+    LOCAL_SYNC_INTERVAL, LOCK_EXPECT, OBJECT_STORE_DATA_GRANULARITY, STORAGE_UPLOAD_INTERVAL,
+};
 use reqwest::{Client, ClientBuilder};
 pub use rustls;
 pub use sysinfo;
 pub use utils as parseable_utils;
 pub use {clap, tracing_actix_web, tracing_opentelemetry, tracing_subscriber};
 pub use {opentelemetry, opentelemetry_otlp, opentelemetry_proto, opentelemetry_sdk};
-// It is very unlikely that panic will occur when dealing with locks.
-pub const LOCK_EXPECT: &str = "Thread shouldn't panic while holding a lock";
-
-/// Describes the duration at the end of which in-memory buffers are flushed,
-/// arrows files are "finished" and compacted into parquet files.
-pub const LOCAL_SYNC_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Duration used to configure prefix generation.
-pub const OBJECT_STORE_DATA_GRANULARITY: u32 = LOCAL_SYNC_INTERVAL.as_secs() as u32 / 60;
-
-/// Describes the duration at the end of which parquets are pushed into objectstore.
-pub const STORAGE_UPLOAD_INTERVAL: Duration = Duration::from_secs(30);
 
 // A single HTTP client for all outgoing HTTP requests from the parseable server
 pub static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
@@ -147,3 +138,10 @@ pub(crate) mod test_http;
 #[cfg(test)]
 #[path = "../build_support/native_ui.rs"]
 mod native_ui_build;
+
+#[cfg(test)]
+#[path = "../build_support/git_sha.rs"]
+mod git_sha_build;
+
+#[cfg(test)]
+mod otel_integration_tests;

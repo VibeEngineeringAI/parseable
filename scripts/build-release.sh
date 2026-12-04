@@ -68,9 +68,69 @@ if [[ -n "$cflag" ]]; then
     done
 fi
 
-if [[ "${PARSEABLE_USE_LLD:-0}" == "1" ]]; then
-    append_rustflag "-Clink-arg=-fuse-ld=lld"
+# Resolve the actual linker driver Cargo will invoke for `$target`.
+# Cargo reads CARGO_TARGET_<TRIPLE>_LINKER; when unset on a native build it
+# defaults to `cc`. For cross-compiles with an unknown linker driver we return
+# empty so `auto` does not probe host `cc` and inject an incompatible flag.
+resolve_target_linker_driver() {
+    local target_upper driver_var driver
+    target_upper=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')
+    driver_var="CARGO_TARGET_${target_upper}_LINKER"
+    driver=${!driver_var:-}
+    if [[ -n "$driver" ]]; then
+        printf '%s\n' "$driver"
+    elif [[ "$target" == "$host" ]]; then
+        printf 'cc\n'
+    fi
+}
+
+# Probe whether the resolved target linker driver accepts -fuse-ld=<name>.
+cc_supports_linker() {
+    local name=$1
+    local driver
+    driver=$(resolve_target_linker_driver)
+    [[ -n "$driver" ]] || return 1
+    command -v "$driver" >/dev/null 2>&1 || return 1
+    printf 'int main(void) { return 0; }\n' \
+        | "$driver" -fuse-ld="$name" -x c - -o /dev/null >/dev/null 2>&1
+}
+
+linker=${PARSEABLE_LINKER:-}
+if [[ -z "$linker" && "${PARSEABLE_USE_LLD:-0}" == "1" ]]; then
+    linker=lld
 fi
+
+case "$linker" in
+    '') ;;
+    default) ;;
+    mold)
+        if ! command -v mold >/dev/null 2>&1; then
+            echo "PARSEABLE_LINKER=mold requested, but mold was not found on PATH" >&2
+            exit 1
+        fi
+        if ! cc_supports_linker mold; then
+            echo "PARSEABLE_LINKER=mold requested, but the C linker driver rejected -fuse-ld=mold" >&2
+            exit 1
+        fi
+        append_rustflag "-Clink-arg=-fuse-ld=mold"
+        ;;
+    lld)
+        append_rustflag "-Clink-arg=-fuse-ld=lld"
+        ;;
+    auto)
+        if [[ "$target" == *-unknown-linux-* ]]; then
+            if command -v mold >/dev/null 2>&1 && cc_supports_linker mold; then
+                append_rustflag "-Clink-arg=-fuse-ld=mold"
+            elif command -v ld.lld >/dev/null 2>&1 && cc_supports_linker lld; then
+                append_rustflag "-Clink-arg=-fuse-ld=lld"
+            fi
+        fi
+        ;;
+    *)
+        echo "Unsupported PARSEABLE_LINKER value: $linker (expected mold, lld, auto, or default)" >&2
+        exit 1
+        ;;
+esac
 
 if [[ "${PARSEABLE_EMIT_RELOCS:-0}" == "1" ]]; then
     append_rustflag "-Clink-arg=-Wl,--emit-relocs"

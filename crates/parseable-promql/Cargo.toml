@@ -1,0 +1,15 @@
+[package]
+name = "parseable-promql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+promql-parser = "0.10.0"
+regex = "1.12.2"
+serde_json = "1.0.150"
+thiserror = "2.0"

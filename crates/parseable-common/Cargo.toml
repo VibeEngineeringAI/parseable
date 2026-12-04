@@ -1,0 +1,18 @@
+[package]
+name = "parseable-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = "0.4"
+humantime = "2.1.0"
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+rstest = "0.26.1"

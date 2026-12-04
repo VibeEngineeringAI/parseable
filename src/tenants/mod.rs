@@ -160,6 +160,4 @@ impl TenantMetadata {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Tenant not found: {0}")]
-pub struct TenantNotFound(pub String);
+pub use parseable_common::TenantNotFound;

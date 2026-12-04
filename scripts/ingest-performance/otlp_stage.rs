@@ -67,6 +67,7 @@ fn main() {
     if cfg!(debug_assertions) {
         panic!("build otlp_stage with --release");
     }
+    parseable::parseable::register_otel_metrics_hooks();
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
         [signal, mode, json, protobuf, rows] if mode == "check" => {

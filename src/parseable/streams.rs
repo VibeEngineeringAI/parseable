@@ -520,9 +520,7 @@ fn arrow_path_to_parquet(
     Some(parquet_path)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Stream not found: {0}")]
-pub struct StreamNotFound(pub String);
+pub use parseable_common::StreamNotFound;
 
 pub type StreamRef = Arc<Stream>;
 
@@ -1968,6 +1966,7 @@ impl Stream {
         // budget is process-wide and read from the environment until then.
         static BUDGET_CONFIGURED: std::sync::Once = std::sync::Once::new();
         BUDGET_CONFIGURED.call_once(|| {
+            super::register_staging_memory_limit();
             if let Some(memory_budget::MemoryStagingBudget(Some(bytes))) =
                 options.memory_staging_max_bytes
             {
