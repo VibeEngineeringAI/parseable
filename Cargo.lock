@@ -4733,9 +4733,6 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "async-trait",
- "aws-config",
- "aws-msk-iam-sasl-signer",
- "aws-types",
  "base64 0.22.1",
  "brotli",
  "byteorder",
@@ -4785,6 +4782,7 @@ dependencies = [
  "parquet",
  "parseable-catalog",
  "parseable-common",
+ "parseable-connectors",
  "parseable-event-format",
  "parseable-hottier",
  "parseable-json",
@@ -4801,7 +4799,6 @@ dependencies = [
  "prost",
  "rand 0.8.6",
  "rayon",
- "rdkafka",
  "regex",
  "relative-path 2.0.1",
  "reqwest 0.12.28",
@@ -4809,7 +4806,6 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pemfile",
- "sasl2-sys",
  "semver",
  "serde",
  "serde_json",
@@ -4880,6 +4876,33 @@ dependencies = [
  "rstest",
  "serde",
  "thiserror 2.0.17",
+]
+
+[[package]]
+name = "parseable-connectors"
+version = "3.2.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-config",
+ "aws-msk-iam-sasl-signer",
+ "aws-types",
+ "clap",
+ "futures-util",
+ "humantime",
+ "once_cell",
+ "parseable-common",
+ "prometheus",
+ "rand 0.8.6",
+ "rdkafka",
+ "sasl2-sys",
+ "serde",
+ "thiserror 2.0.17",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

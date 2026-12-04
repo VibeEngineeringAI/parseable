@@ -22,6 +22,12 @@ use async_trait::async_trait;
 pub trait Processor<IN, OUT>: Send + Sync + Sized + 'static {
     async fn process(&self, records: IN) -> anyhow::Result<OUT>;
 
+    /// Distinguishes deterministic permanent errors (which can never succeed on
+    /// retry) from transient failures that should be retried in place.
+    fn is_permanent_error(&self, _err: &anyhow::Error) -> bool {
+        false
+    }
+
     #[allow(unused_variables)]
     async fn post_stream(&self) -> anyhow::Result<()> {
         Ok(())

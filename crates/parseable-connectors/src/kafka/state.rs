@@ -16,8 +16,8 @@
  *
  */
 
-use crate::connectors::kafka::partition_stream::PartitionStreamSender;
-use crate::connectors::kafka::{TopicPartition, TopicPartitionList};
+use crate::kafka::partition_stream::PartitionStreamSender;
+use crate::kafka::{TopicPartition, TopicPartitionList};
 use std::collections::HashMap;
 use tracing::info;
 

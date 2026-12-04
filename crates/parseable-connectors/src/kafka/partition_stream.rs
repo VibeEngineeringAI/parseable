@@ -16,7 +16,7 @@
  *
  */
 
-use crate::connectors::kafka::{ConsumerRecord, TopicPartition};
+use crate::kafka::{ConsumerRecord, TopicPartition};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
@@ -90,7 +90,11 @@ impl QueuePermit {
         other.records = 0;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only permit uses a discarded dummy control channel"
+    )]
     pub(super) fn test_permit(bytes: usize) -> Self {
         let (control_tx, _control_rx) = mpsc::unbounded_channel();
         let accounting = Arc::new(PartitionAccounting {

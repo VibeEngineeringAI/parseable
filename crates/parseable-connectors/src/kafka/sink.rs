@@ -15,13 +15,13 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
  */
-use crate::connectors::common::build_runtime;
-use crate::connectors::common::processor::Processor;
-use crate::connectors::common::shutdown::Shutdown;
-use crate::connectors::kafka::TopicPartition;
-use crate::connectors::kafka::consumer::KafkaStreams;
-use crate::connectors::kafka::partition_stream::PartitionControlEvent;
-use crate::connectors::kafka::processor::{BatchAttempt, StreamWorker};
+use crate::common::build_runtime;
+use crate::common::processor::Processor;
+use crate::common::shutdown::Shutdown;
+use crate::kafka::TopicPartition;
+use crate::kafka::consumer::KafkaStreams;
+use crate::kafka::partition_stream::PartitionControlEvent;
+use crate::kafka::worker::{BatchAttempt, StreamWorker};
 use anyhow::Result;
 use futures_util::{FutureExt, StreamExt};
 use rdkafka::consumer::Consumer;
@@ -205,10 +205,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::{FailureReportGuard, WorkerRuntime};
-    use crate::connectors::common::build_runtime;
-    use crate::connectors::common::shutdown::Shutdown;
-    use crate::connectors::kafka::TopicPartition;
-    use crate::connectors::kafka::partition_stream::PartitionControlEvent;
+    use crate::common::build_runtime;
+    use crate::common::shutdown::Shutdown;
+    use crate::kafka::TopicPartition;
+    use crate::kafka::partition_stream::PartitionControlEvent;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 

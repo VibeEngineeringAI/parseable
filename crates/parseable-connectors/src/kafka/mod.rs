@@ -16,11 +16,12 @@
  *
  */
 
-use crate::connectors::kafka::config::{KafkaConfig, OAuthProvider, SaslMechanism};
-use crate::handlers::TENANT_ID;
+use crate::common::{processor::Processor, shutdown::Shutdown};
+use crate::kafka::config::{KafkaConfig, OAuthProvider, SaslMechanism};
 use aws_config::default_provider::region::DefaultRegionChain;
 use aws_msk_iam_sasl_signer::generate_auth_token;
 use aws_types::region::Region;
+use parseable_common::TENANT_ID_HEADER;
 use rdkafka::client::OAuthToken;
 use rdkafka::consumer::{ConsumerContext, Rebalance};
 use rdkafka::error::KafkaResult;
@@ -40,10 +41,48 @@ pub mod config;
 pub mod consumer;
 pub mod metrics;
 mod partition_stream;
-pub mod processor;
 pub mod rebalance_listener;
 pub mod sink;
 pub mod state;
+pub mod worker;
+
+pub async fn run_sink<P>(
+    config: KafkaConfig,
+    multi_tenant: bool,
+    registry: prometheus::Registry,
+    processor: P,
+    shutdown: Shutdown,
+) -> anyhow::Result<()>
+where
+    P: Processor<worker::BatchAttempt, ()> + Send + Sync + 'static,
+{
+    info!("Initializing KafkaSink connector...");
+
+    let kafka_config = Arc::new(config);
+    let (kafka_context, rebalance_rx) = KafkaContext::new(kafka_config);
+
+    //TODO: fetch topics metadata from kafka then give dynamic value to StreamState
+    let stream_state = Arc::new(tokio::sync::RwLock::new(state::StreamState::new(60)));
+    let rebalance_listener = rebalance_listener::RebalanceListener::new(
+        rebalance_rx,
+        Arc::clone(&stream_state),
+        shutdown.clone(),
+    );
+
+    let kafka_streams =
+        consumer::KafkaStreams::init(kafka_context, stream_state, shutdown.clone(), multi_tenant)?;
+
+    registry.register(Box::new(metrics::TENANT_MISMATCH_DROPPED.clone()))?;
+    let stats = kafka_streams.statistics();
+    registry.register(Box::new(metrics::KafkaMetricsCollector::new(stats)?))?;
+
+    let kafka_parseable_sink_connector = sink::KafkaSinkConnector::new(kafka_streams, processor);
+
+    rebalance_listener.start();
+    kafka_parseable_sink_connector.run().await?;
+
+    Ok(())
+}
 #[allow(dead_code)]
 type BaseConsumer = rdkafka::consumer::BaseConsumer<KafkaContext>;
 #[allow(dead_code)]
@@ -251,7 +290,7 @@ fn tenant_header_values<H: rdkafka::message::Headers + ?Sized>(
     headers
         .into_iter()
         .flat_map(|headers| (0..headers.count()).map(move |index| headers.get(index)))
-        .filter(|header| header.key == TENANT_ID)
+        .filter(|header| header.key == TENANT_ID_HEADER)
         .map(|header| header.value)
 }
 
@@ -557,7 +596,7 @@ mod tenant_tests {
 
     #[test]
     fn configured_tenant_uses_server_validation_including_reserved_default() {
-        let tenant = crate::parseable::DEFAULT_TENANT;
+        let tenant = parseable_common::DEFAULT_TENANT;
         assert!(
             config_with_tenant(Some(tenant))
                 .validate_tenant_mode(true)
@@ -792,7 +831,7 @@ mod message_conversion_tests {
             3,
             42,
             Some(OwnedHeaders::new().insert(Header {
-                key: TENANT_ID,
+                key: TENANT_ID_HEADER,
                 value: Some(tenant),
             })),
         )

@@ -1,0 +1,80 @@
+[package]
+name = "parseable-connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+kafka = [
+    "dep:rdkafka",
+    "rdkafka/ssl-vendored",
+    "rdkafka/ssl",
+    "rdkafka/zstd",
+    "rdkafka/sasl",
+    "rdkafka/curl",
+    "rdkafka/curl-static",
+    "dep:sasl2-sys",
+    "sasl2-sys/vendored",
+    "dep:aws-msk-iam-sasl-signer",
+    "dep:aws-types",
+    "dep:aws-config",
+]
+# Test hooks (`BatchAttempt::for_test`, `PartitionBatch::for_test`,
+# `process_partition_chunks`) for the server's own unit tests.
+test-support = []
+
+[dependencies]
+parseable-common = { path = "../parseable-common" }
+anyhow = "1.0"
+async-trait = "0.1.92"
+clap = { version = "4.5", default-features = false, features = [
+    "std",
+    "color",
+    "help",
+    "derive",
+    "env",
+    "cargo",
+    "error-context",
+] }
+futures-util = "0.3.32"
+humantime = "2.1.0"
+once_cell = "1.20"
+prometheus = { version = "0.13.4", default-features = false }
+rand = "0.8.5"
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "^1.52.3", default-features = false, features = [
+    "sync",
+    "macros",
+    "rt-multi-thread",
+    "net",
+    "time",
+    "signal",
+] }
+tokio-stream = "0.1.18"
+tokio-util = "0.7.18"
+tracing = "0.1.44"
+
+# Kafka connector dependencies (gated behind `kafka` feature)
+rdkafka = { version = "0.39.0", optional = true, features = [
+    "cmake-build",
+    "tracing",
+    "libz-static",
+] }
+sasl2-sys = { version = "0.1.22", optional = true, features = ["vendored"] }
+# AWS MSK IAM authentication for Kafka (SASL/OAUTHBEARER token signing)
+aws-msk-iam-sasl-signer = { version = "1.0.1", optional = true }
+aws-types = { version = "1.4.0", optional = true }
+aws-config = { version = "1.9.0", optional = true }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.23", features = [
+    "env-filter",
+    "time",
+    "registry",
+] }

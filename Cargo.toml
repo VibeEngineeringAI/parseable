@@ -10,6 +10,7 @@ members = [
     "crates/parseable-catalog",
     "crates/parseable-hottier",
     "crates/parseable-event-format",
+    "crates/parseable-connectors",
 ]
 exclude = [
     "tools/compression-bench",
@@ -71,6 +72,7 @@ parseable-staging = { path = "crates/parseable-staging", features = ["parquet"] 
 parseable-catalog = { path = "crates/parseable-catalog", features = ["datafusion"] }
 parseable-hottier = { path = "crates/parseable-hottier" }
 parseable-event-format = { path = "crates/parseable-event-format" }
+parseable-connectors = { path = "crates/parseable-connectors", optional = true }
 tokio-postgres = "0.7"
 deadpool-postgres = "0.14"
 tokio-postgres-rustls = "0.14"
@@ -116,18 +118,6 @@ tonic-prost = "0.14.1"
 tonic-web = "0.14.1"
 tower-http = { version = "0.6.1", features = ["cors"] }
 url = "2.4.0"
-
-# Connectors dependencies
-rdkafka = { version = "0.39.0", optional = true, features = [
-    "cmake-build",
-    "tracing",
-    "libz-static",
-] }
-sasl2-sys = { version = "0.1.22", optional = true, features = ["vendored"] }
-# AWS MSK IAM authentication for Kafka (SASL/OAUTHBEARER token signing)
-aws-msk-iam-sasl-signer = { version = "1.0.1", optional = true }
-aws-types = { version = "1.4.0", optional = true }
-aws-config = { version = "1.9.0", optional = true }
 
 # Authentication and Security
 argon2 = "0.5.0"
@@ -293,6 +283,7 @@ parseable-json = { path = "crates/parseable-json", features = ["test-support"] }
 parseable-otel = { path = "crates/parseable-otel", features = ["test-support"] }
 parseable-staging = { path = "crates/parseable-staging", features = ["test-support"] }
 parseable-event-format = { path = "crates/parseable-event-format", features = ["test-support"] }
+parseable-connectors = { path = "crates/parseable-connectors", features = ["test-support"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 rstest = "0.26.1"
 arrow = "59.2.0"
@@ -314,20 +305,7 @@ hotpath = [
 ]
 hotpath-alloc = ["hotpath"]
 hotpath-cpu = ["hotpath"]
-kafka = [
-    "rdkafka",
-    "rdkafka/ssl-vendored",
-    "rdkafka/ssl",
-    "rdkafka/zstd",
-    "rdkafka/sasl",
-    "rdkafka/curl",
-    "rdkafka/curl-static",
-    "sasl2-sys",
-    "sasl2-sys/vendored",
-    "aws-msk-iam-sasl-signer",
-    "aws-types",
-    "aws-config",
-]
+kafka = ["dep:parseable-connectors", "parseable-connectors/kafka"]
 
 # Line tables keep file:line in panic backtraces while shrinking dev/test
 # binaries, link time, and target/ disk usage (inherited by [profile.test]).

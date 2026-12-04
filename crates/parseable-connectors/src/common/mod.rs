@@ -17,6 +17,7 @@
  */
 
 use clap::ValueEnum;
+#[cfg(feature = "kafka")]
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use std::str::FromStr;
 use thiserror::Error;
@@ -28,6 +29,7 @@ pub mod shutdown;
 
 #[derive(Debug, Error)]
 pub enum ConnectorError {
+    #[cfg(feature = "kafka")]
     #[error("Kafka error: {0}")]
     Kafka(KafkaError),
 
@@ -47,6 +49,7 @@ pub enum ConnectorError {
     Auth(String),
 }
 
+#[cfg(feature = "kafka")]
 impl From<KafkaError> for ConnectorError {
     fn from(error: KafkaError) -> Self {
         if let Some(code) = error.rdkafka_error_code() {

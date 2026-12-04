@@ -16,7 +16,7 @@
  *
  */
 
-use crate::connectors::common::BadData;
+use crate::common::BadData;
 use clap::{Args, Parser, ValueEnum};
 use rdkafka::{ClientConfig, Offset};
 use serde::{Deserialize, Serialize};
@@ -611,7 +611,7 @@ impl KafkaConfig {
                 multi_tenant,
                 "--consumer-tenant-id / P_KAFKA_CONSUMER_TENANT_ID requires --multi-tenancy / P_MULTI_TENANCY"
             );
-            crate::parseable::validate_tenant_id(tenant).map_err(|error| {
+            parseable_common::validate_tenant_id(tenant).map_err(|error| {
                 anyhow::anyhow!(
                     "Invalid --consumer-tenant-id / P_KAFKA_CONSUMER_TENANT_ID: {error}"
                 )
@@ -1869,13 +1869,12 @@ mod tenant_env_tests {
 
     #[test]
     fn empty_consumer_tenant_env_is_rejected_in_child_process() {
+        let child_test = format!(
+            "{}::tenant_env_child",
+            module_path!().split_once("::").unwrap().1
+        );
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "connectors::kafka::config::tenant_env_tests::tenant_env_child",
-                "--nocapture",
-            ])
+            .args(["--ignored", "--exact", &child_test, "--nocapture"])
             .env("P_KAFKA_CONSUMER_TENANT_ID", "")
             .env("PARSEABLE_TENANT_ENV_TEST_CHILD", "1")
             .output()

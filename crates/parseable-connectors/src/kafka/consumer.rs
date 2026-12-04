@@ -16,13 +16,13 @@
  *
  */
 
-use crate::connectors::common::ConnectorError;
-use crate::connectors::common::shutdown::Shutdown;
-use crate::connectors::kafka::partition_stream::{
+use crate::common::ConnectorError;
+use crate::common::shutdown::Shutdown;
+use crate::kafka::partition_stream::{
     EnqueueOutcome, PartitionClosed, PartitionControlEvent, PartitionStreamReceiver,
 };
-use crate::connectors::kafka::state::{PartitionEntry, StreamState};
-use crate::connectors::kafka::{KafkaContext, StreamConsumer, TopicPartition, partition_stream};
+use crate::kafka::state::{PartitionEntry, StreamState};
+use crate::kafka::{KafkaContext, StreamConsumer, TopicPartition, partition_stream};
 use futures_util::FutureExt;
 use rdkafka::Message;
 use rdkafka::Statistics;
@@ -106,9 +106,9 @@ impl KafkaStreams {
         context: KafkaContext,
         stream_state: Arc<RwLock<StreamState>>,
         shutdown_handle: Shutdown,
+        multi_tenant: bool,
     ) -> anyhow::Result<KafkaStreams> {
         info!("Initializing KafkaStreams...");
-        let multi_tenant = crate::parseable::PARSEABLE.options.is_multi_tenant();
         context.config.validate_tenant_mode(multi_tenant)?;
         if multi_tenant
             && context
@@ -455,8 +455,8 @@ impl KafkaStreams {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
-    use crate::connectors::kafka::partition_stream::PARTITION_HIGH_WATERMARK_BYTES;
-    use crate::connectors::kafka::{ConsumerRecord, TopicPartitionList};
+    use crate::kafka::partition_stream::PARTITION_HIGH_WATERMARK_BYTES;
+    use crate::kafka::{ConsumerRecord, TopicPartitionList};
     use futures_util::StreamExt;
     use rdkafka::message::{OwnedMessage, Timestamp};
     use std::sync::Mutex;
@@ -514,7 +514,7 @@ mod routing_tests {
         );
         tx.send(first).await.unwrap();
         let routing = KafkaStreams::handle_message(
-            crate::connectors::kafka::message_conversion_tests::message("tenant-b"),
+            crate::kafka::message_conversion_tests::message("tenant-b"),
             &state,
             &tx,
             &control_tx,
@@ -534,7 +534,7 @@ mod routing_tests {
         let (control_tx, _control_rx) = mpsc::unbounded_channel();
         let controller = FakeController::default();
         KafkaStreams::handle_message(
-            crate::connectors::kafka::message_conversion_tests::message("tenant-b"),
+            crate::kafka::message_conversion_tests::message("tenant-b"),
             &state,
             &tx,
             &control_tx,
