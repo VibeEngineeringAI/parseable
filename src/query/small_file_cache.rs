@@ -79,9 +79,26 @@ const PINNED_MAX_COALESCE_SPAN: u64 = 4 * 1024 * 1024;
 /// Upper bound on simultaneously open per-reader pinned local FDs across
 /// concurrent scans, keeping `RLIMIT_NOFILE` headroom deterministic.
 const MAX_CONCURRENT_PINNED_FDS: usize = 256;
+/// Maximum number of idle pinned local FDs a single `RequestView` retains
+/// between non-overlapping readers of the same file. Active sibling readers
+/// always share an open handle via `Weak` even beyond this cap, and idle
+/// handles are evicted immediately if `PINNED_FD_SEMAPHORE` is saturated.
+const MAX_VIEW_RETAINED_PINNED_FDS: usize = 64;
+/// Upper bound on resident entries in the process-wide `PinnedMetadataCache`.
+const MAX_PINNED_META_ENTRIES: usize = 16_384;
+/// Fallback metadata cache budget matching `cli::DEFAULT_PARQUET_METADATA_CACHE_SIZE`
+/// (50 MiB) when `PARSEABLE` has not been initialized (e.g., standalone unit tests).
+const DEFAULT_PINNED_METADATA_CACHE_SIZE: usize = 50 * 1024 * 1024;
 
 static PINNED_FD_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PINNED_FDS)));
+
+fn pinned_metadata_cache_budget() -> usize {
+    if let Some(parseable) = once_cell::sync::Lazy::get(&crate::parseable::PARSEABLE) {
+        return parseable.options.parquet_metadata_cache_size;
+    }
+    DEFAULT_PINNED_METADATA_CACHE_SIZE
+}
 
 /// Validation strategy for published immutable local Parquet files.
 #[allow(dead_code)]
@@ -191,7 +208,7 @@ pub(super) fn effective_small_file_cache_budget(
 /// Deliberately omits `ctime` and `nlink`: published LocalFS Parquet files
 /// share an inode with the staged file and active query staging hard-link
 /// leases, so every lease link/unlink bumps `ctime` without mutating content.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LocalFileFingerprint {
     #[cfg(unix)]
     dev: u64,
@@ -977,7 +994,448 @@ impl ShardedCache {
     }
 }
 
+#[derive(Debug)]
+struct PinnedMetaSlabNode {
+    key: LocalFileFingerprint,
+    local_path: PathBuf,
+    metadata: Arc<ParquetMetaData>,
+    charged_bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Exact O(1) slab-indexed doubly-linked LRU for parsed `ParquetMetaData`
+/// belonging to large (`> max_file_bytes`) local/hot-tier Parquet files.
+#[derive(Debug, Default)]
+struct PinnedMetadataLru {
+    index: FxHashMap<LocalFileFingerprint, usize>,
+    nodes: Vec<Option<PinnedMetaSlabNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    bytes: usize,
+    len: usize,
+}
+
+impl PinnedMetadataLru {
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("live pinned meta node");
+            (node.prev, node.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().expect("live prev meta node").next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].as_mut().expect("live next meta node").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            self.nodes[t].as_mut().expect("live tail meta node").next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        let node = self.nodes[idx].as_mut().expect("live pinned meta node");
+        node.prev = old_tail;
+        node.next = None;
+        self.tail = Some(idx);
+    }
+
+    fn get(&mut self, key: &LocalFileFingerprint) -> Option<Arc<ParquetMetaData>> {
+        let &idx = self.index.get(key)?;
+        self.move_to_tail(idx);
+        Some(Arc::clone(
+            &self.nodes[idx]
+                .as_ref()
+                .expect("live pinned meta node")
+                .metadata,
+        ))
+    }
+
+    fn remove_idx(&mut self, idx: usize) -> (Arc<ParquetMetaData>, usize) {
+        let node = self.nodes[idx].take().expect("live pinned meta node");
+        if let Some(p) = node.prev {
+            self.nodes[p].as_mut().expect("live prev meta node").next = node.next;
+        } else {
+            self.head = node.next;
+        }
+        if let Some(n) = node.next {
+            self.nodes[n].as_mut().expect("live next meta node").prev = node.prev;
+        } else {
+            self.tail = node.prev;
+        }
+        self.index.remove(&node.key);
+        self.free.push(idx);
+        self.bytes -= node.charged_bytes;
+        self.len -= 1;
+        (node.metadata, node.charged_bytes)
+    }
+
+    fn remove(&mut self, key: &LocalFileFingerprint) -> Option<(Arc<ParquetMetaData>, usize)> {
+        let &idx = self.index.get(key)?;
+        Some(self.remove_idx(idx))
+    }
+
+    fn pop_lru(&mut self) -> Option<(Arc<ParquetMetaData>, usize)> {
+        let head = self.head?;
+        Some(self.remove_idx(head))
+    }
+
+    fn insert(
+        &mut self,
+        key: LocalFileFingerprint,
+        local_path: PathBuf,
+        metadata: Arc<ParquetMetaData>,
+        budget: usize,
+        max_entries: usize,
+    ) -> (bool, Vec<Arc<ParquetMetaData>>) {
+        let mut evicted = Vec::new();
+        let weight = metadata.memory_size();
+        if let Some((old_meta, _)) = self.remove(&key) {
+            evicted.push(old_meta);
+        }
+        if budget == 0 || max_entries == 0 || weight > budget {
+            return (false, evicted);
+        }
+        while (self.bytes.saturating_add(weight) > budget || self.len >= max_entries)
+            && self.head.is_some()
+        {
+            if let Some((old_meta, _)) = self.pop_lru() {
+                evicted.push(old_meta);
+            }
+        }
+        let idx = if let Some(slot) = self.free.pop() {
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(None);
+            slot
+        };
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            self.nodes[t].as_mut().expect("live tail meta node").next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.nodes[idx] = Some(PinnedMetaSlabNode {
+            key,
+            local_path,
+            metadata,
+            charged_bytes: weight,
+            prev: old_tail,
+            next: None,
+        });
+        self.tail = Some(idx);
+        self.index.insert(key, idx);
+        self.bytes += weight;
+        self.len += 1;
+        (true, evicted)
+    }
+
+    fn remove_matching(
+        &mut self,
+        mut predicate: impl FnMut(&PinnedMetaSlabNode) -> bool,
+    ) -> (usize, Vec<Arc<ParquetMetaData>>) {
+        let mut to_remove = Vec::new();
+        for &idx in self.index.values() {
+            if let Some(node) = self.nodes[idx].as_ref()
+                && predicate(node)
+            {
+                to_remove.push(idx);
+            }
+        }
+        let mut freed_bytes = 0usize;
+        let mut evicted = Vec::with_capacity(to_remove.len());
+        for idx in to_remove {
+            let (meta, freed) = self.remove_idx(idx);
+            freed_bytes += freed;
+            evicted.push(meta);
+        }
+        (freed_bytes, evicted)
+    }
+}
+
+type InflightMetadataCell = Arc<tokio::sync::OnceCell<Arc<ParquetMetaData>>>;
+
+/// Bounded process-wide metadata cache for `PinnedLocalFileReader` (large local
+/// and hot-tier Parquet files that bypass `ShardedCache`'s full-body storage).
+///
+/// Keyed by `LocalFileFingerprint` `(dev, ino, size, mtime_sec, mtime_nsec)`,
+/// bounded by `parquet_metadata_cache_size`, singleflight-coalesced across
+/// concurrent byte-range partitions on cold misses, and invalidated on local
+/// path/prefix mutations and soft memory pressure relief.
+#[derive(Debug)]
+struct PinnedMetadataCache {
+    lru: Mutex<PinnedMetadataLru>,
+    inflight: Mutex<FxHashMap<LocalFileFingerprint, InflightMetadataCell>>,
+    local_path_epochs: [AtomicU64; LOCAL_PATH_EPOCH_STRIPES],
+    prefix_epoch: AtomicU64,
+    recent_prefix_invalidations: Mutex<std::collections::VecDeque<(u64, Option<PathBuf>)>>,
+    #[cfg(test)]
+    parse_count: AtomicUsize,
+}
+
+impl Default for PinnedMetadataCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct InflightMetadataCleanup<'a> {
+    cache: &'a PinnedMetadataCache,
+    fp: LocalFileFingerprint,
+    cell: InflightMetadataCell,
+}
+
+impl Drop for InflightMetadataCleanup<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .cache
+            .inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let should_remove = inflight.get(&self.fp).is_some_and(|existing| {
+            Arc::ptr_eq(existing, &self.cell)
+                && (self.cell.initialized() || Arc::strong_count(&self.cell) == 2)
+        });
+        if should_remove {
+            inflight.remove(&self.fp);
+        }
+    }
+}
+
+impl PinnedMetadataCache {
+    fn new() -> Self {
+        Self {
+            lru: Mutex::new(PinnedMetadataLru::default()),
+            inflight: Mutex::new(FxHashMap::default()),
+            local_path_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefix_epoch: AtomicU64::new(0),
+            recent_prefix_invalidations: Mutex::new(std::collections::VecDeque::with_capacity(
+                RECENT_PREFIX_INVALIDATIONS,
+            )),
+            #[cfg(test)]
+            parse_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn record_prefix_invalidation(&self, prefix: Option<PathBuf>) -> u64 {
+        let mut recent = self
+            .recent_prefix_invalidations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new_epoch = self.prefix_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        if recent.len() >= RECENT_PREFIX_INVALIDATIONS {
+            recent.pop_front();
+        }
+        recent.push_back((new_epoch, prefix));
+        new_epoch
+    }
+
+    fn local_prefix_invalidated_since(&self, fs_path: &FsPath, expected_prefix_epoch: u64) -> bool {
+        let current = self.prefix_epoch.load(Ordering::Acquire);
+        if current == expected_prefix_epoch {
+            return false;
+        }
+        let recent = self
+            .recent_prefix_invalidations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.prefix_epoch.load(Ordering::Acquire);
+        if current == expected_prefix_epoch {
+            return false;
+        }
+        let Some(&(oldest_epoch, _)) = recent.front() else {
+            return true;
+        };
+        if oldest_epoch > expected_prefix_epoch + 1 {
+            return true;
+        }
+        for (epoch, prefix) in recent.iter() {
+            if *epoch <= expected_prefix_epoch {
+                continue;
+            }
+            match prefix {
+                None => return true,
+                Some(dir) if fs_path.starts_with(dir) => return true,
+                Some(_) => {}
+            }
+        }
+        false
+    }
+
+    fn local_epoch_for(&self, cleaned_path: &FsPath) -> LocalInsertEpoch {
+        let stripe = local_path_stripe(cleaned_path);
+        LocalInsertEpoch {
+            stripe,
+            path_epoch: self.local_path_epochs[stripe].load(Ordering::Acquire),
+            prefix_epoch: self.prefix_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    fn get(&self, fp: &LocalFileFingerprint) -> Option<Arc<ParquetMetaData>> {
+        let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        lru.get(fp)
+    }
+
+    fn insert_with_epoch(
+        &self,
+        fp: LocalFileFingerprint,
+        cleaned_path: PathBuf,
+        metadata: Arc<ParquetMetaData>,
+        budget: usize,
+        expected: LocalInsertEpoch,
+    ) -> bool {
+        let (inserted, evicted) = {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.local_path_epochs[expected.stripe].load(Ordering::Acquire)
+                != expected.path_epoch
+                || self.local_prefix_invalidated_since(&cleaned_path, expected.prefix_epoch)
+            {
+                return false;
+            }
+            lru.insert(fp, cleaned_path, metadata, budget, MAX_PINNED_META_ENTRIES)
+        };
+        drop(evicted);
+        inserted
+    }
+
+    async fn parse_optional(
+        &self,
+        file: Arc<std::fs::File>,
+        len: u64,
+        options: Option<&ArrowReaderOptions>,
+    ) -> Result<Arc<ParquetMetaData>> {
+        let opts = options.cloned();
+        let meta = tokio::task::spawn_blocking(move || {
+            let chunk_reader = PreadFileChunkReader { file, len };
+            ParquetMetaDataReader::new()
+                .with_arrow_reader_options(opts.as_ref())
+                .with_column_index_policy(PageIndexPolicy::Optional)
+                .with_offset_index_policy(PageIndexPolicy::Optional)
+                .parse_and_finish(&chunk_reader)
+                .map(Arc::new)
+        })
+        .await
+        .map_err(|e| ParquetError::External(Box::new(e)))??;
+        #[cfg(test)]
+        self.parse_count.fetch_add(1, Ordering::Relaxed);
+        Ok(meta)
+    }
+
+    async fn get_or_load(
+        &self,
+        fp: LocalFileFingerprint,
+        fs_path: &FsPath,
+        file: Arc<std::fs::File>,
+        len: u64,
+        options: Option<&ArrowReaderOptions>,
+        budget: usize,
+    ) -> Result<Arc<ParquetMetaData>> {
+        if budget == 0 {
+            return self.parse_optional(file, len, options).await;
+        }
+        if let Some(meta) = self.get(&fp) {
+            return Ok(meta);
+        }
+        let cleanup = InflightMetadataCleanup {
+            cache: self,
+            fp,
+            cell: {
+                let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+                Arc::clone(
+                    inflight
+                        .entry(fp)
+                        .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+                )
+            },
+        };
+        let meta = cleanup
+            .cell
+            .get_or_try_init(|| async {
+                if let Some(meta) = self.get(&fp) {
+                    return Ok(meta);
+                }
+                let cleaned_path = path_clean::clean(fs_path);
+                let epoch_before = self.local_epoch_for(&cleaned_path);
+                let meta = self.parse_optional(file, len, options).await?;
+                self.insert_with_epoch(fp, cleaned_path, Arc::clone(&meta), budget, epoch_before);
+                Ok::<_, ParquetError>(meta)
+            })
+            .await?;
+        Ok(Arc::clone(meta))
+    }
+
+    fn invalidate_local_path(&self, fs_path: &FsPath) -> usize {
+        let cleaned = path_clean::clean(fs_path);
+        if !is_cacheable_local_parquet_path(&cleaned) {
+            return 0;
+        }
+        let stripe = local_path_stripe(&cleaned);
+        self.local_path_epochs[stripe].fetch_add(1, Ordering::SeqCst);
+        let (freed, evicted) = {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.remove_matching(|node| node.local_path == cleaned)
+        };
+        drop(evicted);
+        freed
+    }
+
+    fn invalidate_local_prefix(&self, fs_prefix: &FsPath) -> usize {
+        let cleaned = path_clean::clean(fs_prefix);
+        self.record_prefix_invalidation(Some(cleaned.clone()));
+        let (freed, evicted) = {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.remove_matching(|node| node.local_path.starts_with(cleaned.as_path()))
+        };
+        drop(evicted);
+        freed
+    }
+
+    fn clear(&self) -> usize {
+        self.record_prefix_invalidation(None);
+        let old = {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *lru)
+        };
+        let freed = old.bytes;
+        drop(old);
+        freed
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lru.lock().unwrap_or_else(PoisonError::into_inner).len
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes
+    }
+
+    #[cfg(test)]
+    fn contains_fp(&self, fp: &LocalFileFingerprint) -> bool {
+        self.lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .contains_key(fp)
+    }
+}
+
 static CACHE: LazyLock<ShardedCache> = LazyLock::new(ShardedCache::new);
+static PINNED_METADATA_CACHE: LazyLock<PinnedMetadataCache> =
+    LazyLock::new(PinnedMetadataCache::new);
 static LOCAL_INVALIDATION_HOOK_REGISTERED: Once = Once::new();
 
 fn ensure_local_invalidation_hook_registered() {
@@ -985,18 +1443,20 @@ fn ensure_local_invalidation_hook_registered() {
         crate::storage::FSConfig::register_local_cache_invalidator(|path, is_prefix| {
             if is_prefix {
                 CACHE.invalidate_local_prefix(path);
+                PINNED_METADATA_CACHE.invalidate_local_prefix(path);
             } else {
                 CACHE.invalidate_local_path(path);
+                PINNED_METADATA_CACHE.invalidate_local_path(path);
             }
         });
     });
 }
 
 /// Evicts all resident small-file cache entries (raw bodies and bound parsed
-/// `ParquetMetaData`) across every shard under memory pressure and returns the
-/// number of cached bytes released.
+/// `ParquetMetaData`) and pinned local metadata entries across every shard
+/// under memory pressure and returns the number of cached bytes released.
 pub(crate) fn clear_cache() -> usize {
-    CACHE.clear()
+    CACHE.clear() + PINNED_METADATA_CACHE.clear()
 }
 
 /// Invalidates a single `(scope, path)` cache entry and advances the
@@ -1016,14 +1476,14 @@ pub(super) fn invalidate_prefix(scope: usize, prefix: &str) -> usize {
 /// Invalidates any local cached entry matching `path` across all scopes.
 #[allow(dead_code)]
 pub(super) fn invalidate_local_path(path: &FsPath) -> usize {
-    CACHE.invalidate_local_path(path)
+    CACHE.invalidate_local_path(path) + PINNED_METADATA_CACHE.invalidate_local_path(path)
 }
 
 /// Invalidates all local cached entries under directory `prefix` across all
 /// scopes.
 #[allow(dead_code)]
 pub(super) fn invalidate_local_prefix(prefix: &FsPath) -> usize {
-    CACHE.invalidate_local_prefix(prefix)
+    CACHE.invalidate_local_prefix(prefix) + PINNED_METADATA_CACHE.invalidate_local_prefix(prefix)
 }
 
 /// Converts a `file://` namespace + `object_store::path::Path` into a cleaned
@@ -1378,29 +1838,70 @@ impl ChunkReader for PreadFileChunkReader {
     }
 }
 
-/// Per-reader inode-pinned local FD reader for large (`> max_file_bytes`) or
-/// capacity-overflow unranged local Parquet files. Executes 1 `openat`,
-/// coalesced `pread64`s in a single blocking call per `get_byte_ranges`, and 1
-/// `close` on `Drop` (never holding persistent FDs across queries).
-struct PinnedLocalFileReader {
+/// Shared inode-pinned local file handle retained per `(scope, path)` within a
+/// `RequestView` so sibling byte-range partitions and auxiliary readers (such as
+/// bloom-filter loaders) share a single OS FD and semaphore permit.
+///
+/// All reads on `file` go exclusively through `pread_exact` (positional
+/// `FileExt::read_exact_at` on Unix), never mutating the kernel file offset.
+#[derive(Debug)]
+struct SharedPinnedLocalFile {
     // Field order matters: `file` is dropped (closing the OS FD) before
     // `_fd_permit` releases the concurrency slot.
     file: Arc<std::fs::File>,
-    _fd_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _fd_permit: tokio::sync::OwnedSemaphorePermit,
     len: u64,
     fp: Option<LocalFileFingerprint>,
+    fs_path: PathBuf,
+}
+
+/// Inode-pinned local FD reader for large (`> max_file_bytes`) or
+/// capacity-overflow unranged local Parquet files. Shares an open
+/// `Arc<SharedPinnedLocalFile>` across sibling readers in the same
+/// `RequestView`, executes coalesced `pread64`s in a single blocking call per
+/// `get_byte_ranges`, caches parsed `ParquetMetaData` (with optional page
+/// indexes) in `PinnedMetadataCache`, and closes the FD on `Drop` (never
+/// holding persistent FDs across queries).
+struct PinnedLocalFileReader {
+    shared: Arc<SharedPinnedLocalFile>,
     file_metrics: ParquetFileMetrics,
     cached_metadata: Option<Arc<ParquetMetaData>>,
+    metadata_cache: &'static PinnedMetadataCache,
+    metadata_budget: usize,
 }
 
 impl PinnedLocalFileReader {
+    fn from_shared(shared: Arc<SharedPinnedLocalFile>, file_metrics: ParquetFileMetrics) -> Self {
+        Self {
+            shared,
+            file_metrics,
+            cached_metadata: None,
+            metadata_cache: &PINNED_METADATA_CACHE,
+            metadata_budget: pinned_metadata_cache_budget(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_metadata_cache(
+        mut self,
+        metadata_cache: &'static PinnedMetadataCache,
+        metadata_budget: usize,
+    ) -> Self {
+        self.metadata_cache = metadata_cache;
+        self.metadata_budget = metadata_budget;
+        self
+    }
+
+    #[cfg(test)]
     async fn open(path: PathBuf, file_metrics: ParquetFileMetrics) -> Result<Self> {
         let permit = Arc::clone(&PINNED_FD_SEMAPHORE)
             .acquire_owned()
             .await
             .map_err(|e| ParquetError::External(Box::new(e)))?;
+        let cleaned_path = path_clean::clean(&path);
+        let open_path = cleaned_path.clone();
         let (file, len, fp) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            let file = std::fs::File::open(&path)?;
+            let file = std::fs::File::open(&open_path)?;
             let meta = file.metadata()?;
             if !meta.is_file() {
                 return Err(io::Error::new(
@@ -1415,38 +1916,20 @@ impl PinnedLocalFileReader {
         .await
         .map_err(|e| ParquetError::External(Box::new(e)))?
         .map_err(|e| ParquetError::External(Box::new(e)))?;
-        Ok(Self {
-            file,
-            _fd_permit: Some(permit),
-            len,
-            fp,
+        Ok(Self::from_shared(
+            Arc::new(SharedPinnedLocalFile {
+                file,
+                _fd_permit: permit,
+                len,
+                fp,
+                fs_path: cleaned_path,
+            }),
             file_metrics,
-            cached_metadata: None,
-        })
-    }
-
-    async fn from_open_file(
-        file: Arc<std::fs::File>,
-        len: u64,
-        fp: Option<LocalFileFingerprint>,
-        file_metrics: ParquetFileMetrics,
-    ) -> Result<Self> {
-        let permit = Arc::clone(&PINNED_FD_SEMAPHORE)
-            .acquire_owned()
-            .await
-            .map_err(|e| ParquetError::External(Box::new(e)))?;
-        Ok(Self {
-            file,
-            _fd_permit: Some(permit),
-            len,
-            fp,
-            file_metrics,
-            cached_metadata: None,
-        })
+        ))
     }
 
     async fn get_bytes(&mut self, range: Range<u64>) -> Result<Bytes> {
-        if range.start > range.end || range.end > self.len {
+        if range.start > range.end || range.end > self.shared.len {
             return Err(ParquetError::General("Invalid parquet byte range".into()));
         }
         let len = (range.end - range.start) as usize;
@@ -1454,7 +1937,7 @@ impl PinnedLocalFileReader {
         if len == 0 {
             return Ok(Bytes::new());
         }
-        let file = Arc::clone(&self.file);
+        let file = Arc::clone(&self.shared.file);
         let start = range.start;
         tokio::task::spawn_blocking(move || pread_exact(&file, start, len))
             .await
@@ -1468,13 +1951,13 @@ impl PinnedLocalFileReader {
         }
         let mut total_bytes = 0usize;
         for range in &ranges {
-            if range.start > range.end || range.end > self.len {
+            if range.start > range.end || range.end > self.shared.len {
                 return Err(ParquetError::General("Invalid parquet byte range".into()));
             }
             total_bytes = total_bytes.saturating_add((range.end - range.start) as usize);
         }
         self.file_metrics.bytes_scanned.add(total_bytes);
-        let file = Arc::clone(&self.file);
+        let file = Arc::clone(&self.shared.file);
         tokio::task::spawn_blocking(move || read_coalesced_ranges(&file, &ranges))
             .await
             .map_err(|e| ParquetError::External(Box::new(e)))?
@@ -1485,21 +1968,68 @@ impl PinnedLocalFileReader {
         &mut self,
         options: Option<&ArrowReaderOptions>,
     ) -> Result<Arc<ParquetMetaData>> {
-        if let Some(cached) = &self.cached_metadata
-            && can_cache_metadata(options)
-        {
-            let col_policy = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
-            let off_policy = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
-            let col_ok = col_policy == PageIndexPolicy::Skip || cached.column_index().is_some();
-            let off_ok = off_policy == PageIndexPolicy::Skip || cached.offset_index().is_some();
-            if col_ok && off_ok {
-                return Ok(Arc::clone(cached));
-            }
+        ensure_local_invalidation_hook_registered();
+        if !can_cache_metadata(options) {
+            let file = Arc::clone(&self.shared.file);
+            let len = self.shared.len;
+            let opts = options.cloned();
+            let meta = tokio::task::spawn_blocking(move || {
+                let chunk_reader = PreadFileChunkReader { file, len };
+                ParquetMetaDataReader::new()
+                    .with_arrow_reader_options(opts.as_ref())
+                    .parse_and_finish(&chunk_reader)
+                    .map(Arc::new)
+            })
+            .await
+            .map_err(|e| ParquetError::External(Box::new(e)))??;
+            #[cfg(test)]
+            self.metadata_cache
+                .parse_count
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(meta);
         }
-        let file = Arc::clone(&self.file);
-        let len = self.len;
+
+        let column_policy = options.map_or(PageIndexPolicy::Skip, |o| o.column_index_policy());
+        let offset_policy = options.map_or(PageIndexPolicy::Skip, |o| o.offset_index_policy());
+
+        // Populate metadata once with `PageIndexPolicy::Optional` (matching
+        // `CachedBody::get_or_parse_metadata`) so initial footer reads,
+        // `load_page_index`, sibling byte-range partitions, auxiliary bloom
+        // readers, and subsequent queries hit in O(1) with 0 disk I/O,
+        // 0 `spawn_blocking`, and 0 Thrift parses.
+        let meta = if let Some(cached) = &self.cached_metadata {
+            Arc::clone(cached)
+        } else {
+            let loaded = if let Some(fp) = self.shared.fp {
+                self.metadata_cache
+                    .get_or_load(
+                        fp,
+                        &self.shared.fs_path,
+                        Arc::clone(&self.shared.file),
+                        self.shared.len,
+                        options,
+                        self.metadata_budget,
+                    )
+                    .await?
+            } else {
+                self.metadata_cache
+                    .parse_optional(Arc::clone(&self.shared.file), self.shared.len, options)
+                    .await?
+            };
+            self.cached_metadata = Some(Arc::clone(&loaded));
+            loaded
+        };
+
+        let col_ok = column_policy != PageIndexPolicy::Required || meta.column_index().is_some();
+        let off_ok = offset_policy != PageIndexPolicy::Required || meta.offset_index().is_some();
+        if col_ok && off_ok {
+            return Ok(meta);
+        }
+        // Required index absent in file: let ParquetMetaDataReader emit its exact error.
+        let file = Arc::clone(&self.shared.file);
+        let len = self.shared.len;
         let opts = options.cloned();
-        let meta = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             let chunk_reader = PreadFileChunkReader { file, len };
             ParquetMetaDataReader::new()
                 .with_arrow_reader_options(opts.as_ref())
@@ -1507,11 +2037,14 @@ impl PinnedLocalFileReader {
                 .map(Arc::new)
         })
         .await
-        .map_err(|e| ParquetError::External(Box::new(e)))??;
-        if can_cache_metadata(options) {
-            self.cached_metadata = Some(Arc::clone(&meta));
+        .map_err(|e| ParquetError::External(Box::new(e)))?;
+        if res.is_ok() {
+            #[cfg(test)]
+            self.metadata_cache
+                .parse_count
+                .fetch_add(1, Ordering::Relaxed);
         }
-        Ok(meta)
+        res
     }
 }
 
@@ -1593,9 +2126,67 @@ enum ViewBody {
 
 type Loaded = std::result::Result<(u64, ViewBody), Arc<object_store::Error>>;
 
+type PinnedFileLoaded = std::result::Result<Arc<SharedPinnedLocalFile>, Arc<io::Error>>;
+type InflightPinnedFileCell = Arc<tokio::sync::OnceCell<PinnedFileLoaded>>;
+
+#[derive(Debug)]
+struct SharedIoError(Arc<io::Error>);
+
+impl std::fmt::Display for SharedIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SharedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+#[derive(Debug)]
+struct PinnedLocalEntry {
+    weak: std::sync::Weak<SharedPinnedLocalFile>,
+    retained: Option<Arc<SharedPinnedLocalFile>>,
+}
+
+#[derive(Debug, Default)]
+struct PinnedLocalCache {
+    entries: HashMap<Key, PinnedLocalEntry>,
+    retained_order: std::collections::VecDeque<Key>,
+    inflight: HashMap<Key, InflightPinnedFileCell>,
+}
+
+struct InflightPinnedFileCleanup<'a> {
+    view: &'a RequestView,
+    key: Key,
+    cell: InflightPinnedFileCell,
+}
+
+impl Drop for InflightPinnedFileCleanup<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .view
+            .pinned_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let should_remove = state.inflight.get(&self.key).is_some_and(|existing| {
+            Arc::ptr_eq(existing, &self.cell)
+                && (self.cell.initialized() || Arc::strong_count(&self.cell) == 2)
+        });
+        if should_remove {
+            state.inflight.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct RequestView {
     files: Mutex<HashMap<Key, Arc<tokio::sync::OnceCell<Loaded>>>>,
+    /// Shares one opened inode-pinned local `Arc<std::fs::File>` (and its
+    /// single FD semaphore permit) across sibling byte-range partitions and
+    /// auxiliary readers for the same `(scope, path)` within this request.
+    pinned_files: Mutex<PinnedLocalCache>,
     /// Pins `(dev, ino, size, mtime)` across sibling byte-range partitions when
     /// a local file degrades to `PinnedLocalFileReader`, preventing version
     /// mixing across concurrent `atomic_replace_parquet_from_file`.
@@ -1603,6 +2194,8 @@ pub(super) struct RequestView {
     admission: Mutex<Admission>,
     trust_immutable: bool,
     capacity: &'static ViewCapacity,
+    #[cfg(test)]
+    pinned_open_count: AtomicUsize,
 }
 
 // A view reserves what it may hold before it loads anything: the sizes the
@@ -1709,10 +2302,13 @@ impl RequestView {
     fn with_capacity(trust_immutable: bool, capacity: &'static ViewCapacity) -> Self {
         Self {
             files: Mutex::default(),
+            pinned_files: Mutex::default(),
             pinned_fingerprints: Mutex::default(),
             admission: Mutex::default(),
             trust_immutable,
             capacity,
+            #[cfg(test)]
+            pinned_open_count: AtomicUsize::new(0),
         }
     }
 
@@ -1773,6 +2369,194 @@ impl RequestView {
             }
         }
     }
+
+    fn evict_idle_pinned_files(&self) {
+        let mut evicted = Vec::new();
+        {
+            let mut state = self
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut still_active = std::collections::VecDeque::new();
+            while let Some(key) = state.retained_order.pop_front() {
+                let Some(entry) = state.entries.get_mut(&key) else {
+                    continue;
+                };
+                let is_idle = entry
+                    .retained
+                    .as_ref()
+                    .is_some_and(|arc| Arc::strong_count(arc) == 1);
+                if is_idle {
+                    if let Some(rel) = entry.retained.take() {
+                        evicted.push(rel);
+                    }
+                    state.entries.remove(&key);
+                } else if entry.retained.is_some() {
+                    still_active.push_back(key);
+                }
+            }
+            state.retained_order = still_active;
+        }
+        drop(evicted);
+    }
+
+    fn store_pinned_local(&self, key: Key, shared: Arc<SharedPinnedLocalFile>) {
+        let mut evicted = Vec::new();
+        {
+            let mut state = self
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let weak = Arc::downgrade(&shared);
+            if let Some(old) = state.entries.insert(
+                key.clone(),
+                PinnedLocalEntry {
+                    weak,
+                    retained: Some(shared),
+                },
+            ) && let Some(old_retained) = old.retained
+            {
+                evicted.push(old_retained);
+            }
+            state.retained_order.push_back(key);
+            while state.retained_order.len() > MAX_VIEW_RETAINED_PINNED_FDS {
+                let Some(oldest_key) = state.retained_order.pop_front() else {
+                    break;
+                };
+                if let Some(entry) = state.entries.get_mut(&oldest_key) {
+                    if let Some(rel) = entry.retained.take() {
+                        evicted.push(rel);
+                    }
+                    if entry.weak.strong_count() == 0 {
+                        state.entries.remove(&oldest_key);
+                    }
+                }
+            }
+        }
+        drop(evicted);
+    }
+
+    async fn acquire_pinned_fd_permit(&self) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
+        match Arc::clone(&PINNED_FD_SEMAPHORE).try_acquire_owned() {
+            Ok(permit) => Ok(permit),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                self.evict_idle_pinned_files();
+                match Arc::clone(&PINNED_FD_SEMAPHORE).try_acquire_owned() {
+                    Ok(permit) => Ok(permit),
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        Arc::clone(&PINNED_FD_SEMAPHORE)
+                            .acquire_owned()
+                            .await
+                            .map_err(io::Error::other)
+                    }
+                    Err(tokio::sync::TryAcquireError::Closed) => {
+                        Err(io::Error::other("pinned FD semaphore closed"))
+                    }
+                }
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                Err(io::Error::other("pinned FD semaphore closed"))
+            }
+        }
+    }
+
+    async fn get_or_open_pinned_local(
+        &self,
+        key: &Key,
+        fs_path: PathBuf,
+        preopened: Option<(Arc<std::fs::File>, u64, Option<LocalFileFingerprint>)>,
+    ) -> Result<Arc<SharedPinnedLocalFile>> {
+        let cell = {
+            let mut state = self
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = state.entries.get(key)
+                && let Some(shared) = entry.weak.upgrade()
+            {
+                return Ok(shared);
+            }
+            state.entries.remove(key);
+            Arc::clone(
+                state
+                    .inflight
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
+        };
+        let cleanup = InflightPinnedFileCleanup {
+            view: self,
+            key: key.clone(),
+            cell,
+        };
+        let loaded = cleanup
+            .cell
+            .get_or_init(|| async {
+                {
+                    let state = self
+                        .pinned_files
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = state.entries.get(key)
+                        && let Some(shared) = entry.weak.upgrade()
+                    {
+                        return Ok(shared);
+                    }
+                }
+                let permit = match self.acquire_pinned_fd_permit().await {
+                    Ok(permit) => permit,
+                    Err(err) => return Err(Arc::new(err)),
+                };
+                let cleaned_path = path_clean::clean(&fs_path);
+                let opened = match preopened {
+                    Some((file, len, fp)) => Ok((file, len, fp)),
+                    None => {
+                        let open_path = cleaned_path.clone();
+                        match tokio::task::spawn_blocking(move || -> io::Result<_> {
+                            let file = std::fs::File::open(&open_path)?;
+                            let meta = file.metadata()?;
+                            if !meta.is_file() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "local parquet path is not a regular file",
+                                ));
+                            }
+                            let len = meta.len();
+                            let fp = LocalFileFingerprint::from_metadata(&meta);
+                            Ok((Arc::new(file), len, fp))
+                        })
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => Err(io::Error::other(err)),
+                        }
+                    }
+                };
+                match opened {
+                    Ok((file, len, fp)) => {
+                        #[cfg(test)]
+                        self.pinned_open_count.fetch_add(1, Ordering::Relaxed);
+                        let shared = Arc::new(SharedPinnedLocalFile {
+                            file,
+                            _fd_permit: permit,
+                            len,
+                            fp,
+                            fs_path: cleaned_path,
+                        });
+                        self.store_pinned_local(key.clone(), Arc::clone(&shared));
+                        Ok(shared)
+                    }
+                    Err(err) => Err(Arc::new(err)),
+                }
+            })
+            .await;
+        match loaded {
+            Ok(shared) => Ok(Arc::clone(shared)),
+            Err(err) => Err(ParquetError::External(Box::new(SharedIoError(Arc::clone(
+                err,
+            ))))),
+        }
+    }
 }
 impl Drop for RequestView {
     fn drop(&mut self) {
@@ -1784,6 +2568,11 @@ impl Drop for RequestView {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         let _reserved = Reserved(self.capacity, std::mem::take(&mut admission.reserved));
+        drop(std::mem::take(
+            self.pinned_files
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        ));
         drop(std::mem::take(
             self.files.get_mut().unwrap_or_else(PoisonError::into_inner),
         ));
@@ -1918,11 +2707,7 @@ async fn load_planned_local(
     validate: LocalValidationMode,
     planned_size: u64,
     is_ranged: bool,
-) -> object_store::Result<(
-    u64,
-    ViewBody,
-    Option<(Arc<std::fs::File>, Option<LocalFileFingerprint>)>,
-)> {
+) -> object_store::Result<(u64, ViewBody, Option<Arc<SharedPinnedLocalFile>>)> {
     let key = (scope, Path::from(format!("{namespace}{}", path.as_ref())));
     let cell = view
         .files
@@ -1931,7 +2716,7 @@ async fn load_planned_local(
         .entry(key.clone())
         .or_default()
         .clone();
-    let mut open_large_fd: Option<(Arc<std::fs::File>, Option<LocalFileFingerprint>)> = None;
+    let mut open_large_shared: Option<Arc<SharedPinnedLocalFile>> = None;
     let loaded = cell
         .get_or_init(|| async {
             match load_local_immutable(
@@ -1968,8 +2753,23 @@ async fn load_planned_local(
                     }
                 }
                 Ok(LocalLoadResult::LargePinned { file, size, fp }) => {
-                    open_large_fd = Some((file, fp));
-                    Ok((size, ViewBody::PinnedLocal))
+                    match view
+                        .get_or_open_pinned_local(
+                            &key,
+                            fs_path.to_path_buf(),
+                            Some((file, size, fp)),
+                        )
+                        .await
+                    {
+                        Ok(shared) => {
+                            open_large_shared = Some(shared);
+                            Ok((size, ViewBody::PinnedLocal))
+                        }
+                        Err(err) => Err(Arc::new(object_store::Error::Generic {
+                            store: "local_immutable_cache",
+                            source: Box::new(err),
+                        })),
+                    }
                 }
                 Err(err) => Err(Arc::new(err)),
             }
@@ -1977,7 +2777,7 @@ async fn load_planned_local(
         .await
         .clone()
         .map_err(shared_error)?;
-    Ok((loaded.0, loaded.1, open_large_fd))
+    Ok((loaded.0, loaded.1, open_large_shared))
 }
 
 /// Backwards-compatible entry point for remote small-file caching.
@@ -2234,31 +3034,32 @@ impl Reader {
         &mut self,
         scope: usize,
         fs_path: PathBuf,
-        preopened: Option<(Arc<std::fs::File>, u64, Option<LocalFileFingerprint>)>,
+        preopened: Option<Arc<SharedPinnedLocalFile>>,
     ) -> Result<()> {
-        let pinned = match preopened {
-            Some((file, len, fp)) => {
-                PinnedLocalFileReader::from_open_file(file, len, fp, self.file_metrics.clone())
+        let key = (
+            scope,
+            Path::from(format!(
+                "{}{}",
+                self.namespace, self.file.object_meta.location
+            )),
+        );
+        let shared = match preopened {
+            Some(shared) => shared,
+            None => {
+                self.view
+                    .get_or_open_pinned_local(&key, fs_path, None)
                     .await?
             }
-            None => PinnedLocalFileReader::open(fs_path, self.file_metrics.clone()).await?,
         };
         // S5 + P0: ranged scans must fail closed if size changed or a sibling
         // partition observed a different inode across rename-replace.
         if self.file.range.is_some() {
-            if pinned.len != self.planned_size {
+            if shared.len != self.planned_size {
                 return Err(ParquetError::General(
                     "Stale manifest: ranged parquet file size changed from planned size".into(),
                 ));
             }
-            let key = (
-                scope,
-                Path::from(format!(
-                    "{}{}",
-                    self.namespace, self.file.object_meta.location
-                )),
-            );
-            if let Some(fp) = pinned.fp
+            if let Some(fp) = shared.fp
                 && !self.view.verify_or_pin_local_fp(&key, fp)
             {
                 return Err(ParquetError::General(
@@ -2266,8 +3067,11 @@ impl Reader {
                 ));
             }
         }
-        self.file.object_meta.size = pinned.len;
-        self.pinned_local = Some(pinned);
+        self.file.object_meta.size = shared.len;
+        self.pinned_local = Some(PinnedLocalFileReader::from_shared(
+            shared,
+            self.file_metrics.clone(),
+        ));
         Ok(())
     }
 
@@ -2368,7 +3172,6 @@ impl Reader {
                         self.body = Some(body);
                     }
                     ViewBody::PinnedLocal | ViewBody::UncachedRemote => {
-                        let preopened = preopened.map(|(file, fp)| (file, size, fp));
                         self.open_pinned_local(scope, fs_path, preopened).await?;
                     }
                 }
@@ -5232,5 +6035,489 @@ mod phase3_track3b_tests {
         // Removing the entry must drop cache.bytes() back to exact 0 (no drift).
         cache.remove(991, &key);
         assert_eq!(cache.bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn pinned_local_metadata_cache_and_request_view_fd_sharing() {
+        let _soft_guard = crate::handlers::http::resource_check::SOFT_PRESSURE_TEST_LOCK
+            .lock()
+            .await;
+        let _guard = GLOBAL_CACHE_TEST_LOCK.lock().await;
+        clear_cache();
+
+        let dir = tempfile::tempdir().unwrap();
+        let values: Vec<i64> = (0..2000).collect();
+        let bytes = test_parquet(values.clone(), true);
+        let file_path = dir.path().join("large-pinned.parquet");
+        std::fs::write(&file_path, &bytes).unwrap();
+        let obj_path = fs_path_to_object_path(&file_path);
+        let local_store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+
+        let permits_before = PINNED_FD_SEMAPHORE.available_permits();
+        let parses_before = PINNED_METADATA_CACHE.parse_count.load(Ordering::Relaxed);
+
+        // Request 1: 16 concurrent readers (simulating byte-range partitions +
+        // auxiliary bloom-filter readers) share 1 FD permit and 1 metadata parse.
+        let view1 = Arc::new(RequestView::default());
+        let factory = Arc::new(SmallFileReaderFactory {
+            view: Arc::clone(&view1),
+            mode: ReaderMode::LocalImmutable {
+                scope: 1001,
+                budget: MAX_BYTES,
+                // Force every reader through `PinnedLocalFileReader`.
+                max_file_bytes: 128,
+                validate: LocalValidationMode::Stat,
+                admitted_to_cache: false,
+            },
+            namespace: "file:///".to_owned(),
+            store: local_store.clone(),
+            fallback: Arc::new(DefaultParquetFileReaderFactory::new(local_store.clone())),
+        });
+        let metrics = ExecutionPlanMetricsSet::new();
+        let optional_opts =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+
+        let handles: Vec<_> = (0..16)
+            .map(|part| {
+                let factory = Arc::clone(&factory);
+                let obj_path = obj_path.clone();
+                let metrics = metrics.clone();
+                let optional_opts = optional_opts.clone();
+                let expected_len = bytes.len() as u64;
+                let expected_slice_0_4 = bytes.slice(0..4);
+                let expected_slice_4_8 = bytes.slice(4..8);
+                tokio::spawn(async move {
+                    let mut pfile =
+                        PartitionedFile::new(obj_path.as_ref().to_owned(), expected_len);
+                    pfile.range = Some(FileRange {
+                        start: (part as i64) * 64,
+                        end: ((part + 1) as i64) * 64,
+                    });
+                    let mut reader = factory.create_reader(part, pfile, None, &metrics).unwrap();
+                    let meta_skip = reader.get_metadata(None).await.unwrap();
+                    let meta_opt = reader.get_metadata(Some(&optional_opts)).await.unwrap();
+                    assert!(Arc::ptr_eq(&meta_skip, &meta_opt));
+                    assert!(meta_opt.column_index().is_some());
+                    assert!(meta_opt.offset_index().is_some());
+                    assert_eq!(meta_opt.file_metadata().num_rows(), 2000);
+
+                    let head = reader.get_bytes(0..4).await.unwrap();
+                    assert_eq!(head, expected_slice_0_4);
+                    let ranges = reader.get_byte_ranges(vec![4..8, 0..4]).await.unwrap();
+                    assert_eq!(ranges[0], expected_slice_4_8);
+                    assert_eq!(ranges[1], expected_slice_0_4);
+                    (reader, meta_opt)
+                })
+            })
+            .collect();
+
+        let mut readers = Vec::with_capacity(16);
+        let mut first_meta: Option<Arc<ParquetMetaData>> = None;
+        for h in handles {
+            let (reader, meta) = h.await.unwrap();
+            if let Some(prev) = &first_meta {
+                assert!(
+                    Arc::ptr_eq(prev, &meta),
+                    "all sibling partitions must share the exact cached Arc<ParquetMetaData>"
+                );
+            } else {
+                first_meta = Some(meta);
+            }
+            readers.push(reader);
+        }
+
+        assert_eq!(
+            view1.pinned_open_count.load(Ordering::Relaxed),
+            1,
+            "16 concurrent readers in one RequestView must open the file only once"
+        );
+        assert_eq!(
+            PINNED_FD_SEMAPHORE.available_permits(),
+            permits_before - 1,
+            "16 concurrent readers sharing one file must hold only 1 FD permit"
+        );
+        assert_eq!(
+            PINNED_METADATA_CACHE.parse_count.load(Ordering::Relaxed) - parses_before,
+            1,
+            "only 1 Parquet metadata parse across 16 readers and both Skip/Optional calls"
+        );
+
+        drop(readers);
+        drop(factory);
+        drop(view1);
+        assert_eq!(
+            PINNED_FD_SEMAPHORE.available_permits(),
+            permits_before,
+            "dropping RequestView must release its shared FD permit"
+        );
+
+        // Request 2 & 3: fresh RequestViews executing full DataFusion scans
+        // (both with and without page index enabled) must hit the shared
+        // metadata cache with 0 additional metadata parses.
+        for enable_page_index in [true, false] {
+            let mut cfg = SessionConfig::new();
+            cfg.options_mut().execution.parquet.enable_page_index = enable_page_index;
+            let ctx = SessionContext::new_with_config(cfg);
+            let plan = build_parquet_plan(
+                &ctx,
+                ObjectStoreUrl::parse("file:///").unwrap(),
+                vec![PartitionedFile::new(
+                    obj_path.as_ref().to_owned(),
+                    bytes.len() as u64,
+                )],
+            )
+            .await;
+            let req_view = Arc::new(RequestView::default());
+            let installed = install_with_policy(
+                plan,
+                local_store.clone(),
+                ParquetCachePolicy::LocalImmutable {
+                    scope: 1001,
+                    budget: MAX_BYTES,
+                    max_file_bytes: 128,
+                    validate: LocalValidationMode::InProcessInvalidation,
+                },
+                Arc::clone(&req_view),
+            )
+            .unwrap();
+            let rows = collect_i64_values(installed, &ctx).await.unwrap();
+            assert_eq!(rows, values, "enable_page_index={enable_page_index}");
+            drop(req_view);
+        }
+
+        assert_eq!(
+            PINNED_METADATA_CACHE.parse_count.load(Ordering::Relaxed) - parses_before,
+            1,
+            "subsequent requests on unchanged file must incur 0 extra metadata parses"
+        );
+        assert_eq!(PINNED_FD_SEMAPHORE.available_permits(), permits_before);
+    }
+
+    #[tokio::test]
+    async fn pinned_local_metadata_replacement_and_localfs_invalidation() {
+        let _soft_guard = crate::handlers::http::resource_check::SOFT_PRESSURE_TEST_LOCK
+            .lock()
+            .await;
+        let _guard = GLOBAL_CACHE_TEST_LOCK.lock().await;
+        clear_cache();
+
+        let dir = tempfile::tempdir().unwrap();
+        let meta_cache: &'static PinnedMetadataCache =
+            Box::leak(Box::new(PinnedMetadataCache::new()));
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // 1. Atomic rename replacement (new inode) & in-place rewrite miss cleanly.
+        let path = dir.path().join("replace-me.parquet");
+        let v1 = test_parquet((0..100).collect(), true);
+        std::fs::write(&path, &v1).unwrap();
+        let fm = ParquetFileMetrics::new(0, "replace-me.parquet", &metrics);
+        let mut r1 = PinnedLocalFileReader::open(path.clone(), fm.clone())
+            .await
+            .unwrap()
+            .with_metadata_cache(meta_cache, DEFAULT_PINNED_METADATA_CACHE_SIZE);
+        let m1 = r1.get_metadata(None).await.unwrap();
+        assert_eq!(m1.file_metadata().num_rows(), 100);
+        assert_eq!(meta_cache.parse_count.load(Ordering::Relaxed), 1);
+
+        // Atomic rename replacement with new inode (and different row count).
+        let v2 = test_parquet((0..250).collect(), true);
+        let tmp = dir.path().join("replace-me.tmp");
+        std::fs::write(&tmp, &v2).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let mut r2 = PinnedLocalFileReader::open(path.clone(), fm.clone())
+            .await
+            .unwrap()
+            .with_metadata_cache(meta_cache, DEFAULT_PINNED_METADATA_CACHE_SIZE);
+        let m2 = r2.get_metadata(None).await.unwrap();
+        assert_eq!(m2.file_metadata().num_rows(), 250);
+        assert_eq!(meta_cache.parse_count.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&m1, &m2));
+
+        // In-place rewrite changing size/content.
+        let v3 = test_parquet((0..400).collect(), true);
+        std::fs::write(&path, &v3).unwrap();
+        let mut r3 = PinnedLocalFileReader::open(path.clone(), fm.clone())
+            .await
+            .unwrap()
+            .with_metadata_cache(meta_cache, DEFAULT_PINNED_METADATA_CACHE_SIZE);
+        let m3 = r3.get_metadata(None).await.unwrap();
+        assert_eq!(m3.file_metadata().num_rows(), 400);
+        assert_eq!(meta_cache.parse_count.load(Ordering::Relaxed), 3);
+
+        // 2. LocalFS::put_object same-size overwrite and delete_prefix invalidate
+        // PINNED_METADATA_CACHE through FSConfig::register_local_cache_invalidator.
+        let storage = LocalFS::new(dir.path().to_path_buf());
+        let rel = RelativePath::new("stream/date=2026-01-01/big.parquet");
+        let a = test_parquet(vec![1, 2, 3], true);
+        let b = test_parquet(vec![4, 5, 6], true);
+        assert_eq!(a.len(), b.len());
+        storage.put_object(rel, a.clone(), &None).await.unwrap();
+
+        let abs = storage.path_in_root(rel);
+        let fp_a = LocalFileFingerprint::from_metadata(&std::fs::metadata(&abs).unwrap()).unwrap();
+        let obj = fs_path_to_object_path(&abs);
+        let ctx = SessionContext::new();
+        let local_store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+
+        let run_pinned_query = |size: u64| {
+            let ctx = ctx.clone();
+            let local_store = local_store.clone();
+            let obj = obj.clone();
+            async move {
+                let plan = build_parquet_plan(
+                    &ctx,
+                    ObjectStoreUrl::parse("file:///").unwrap(),
+                    vec![PartitionedFile::new(obj.as_ref().to_owned(), size)],
+                )
+                .await;
+                let installed = install_with_policy(
+                    plan,
+                    local_store,
+                    ParquetCachePolicy::LocalImmutable {
+                        scope: 1002,
+                        budget: MAX_BYTES,
+                        max_file_bytes: 64,
+                        validate: LocalValidationMode::InProcessInvalidation,
+                    },
+                    Arc::new(RequestView::default()),
+                )
+                .unwrap();
+                collect_i64_values(installed, &ctx).await
+            }
+        };
+
+        assert_eq!(
+            run_pinned_query(a.len() as u64).await.unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(
+            PINNED_METADATA_CACHE.contains_fp(&fp_a),
+            "pinned metadata must be resident after scan"
+        );
+
+        storage.put_object(rel, b.clone(), &None).await.unwrap();
+        assert!(
+            !PINNED_METADATA_CACHE.contains_fp(&fp_a),
+            "LocalFS::put_object must invalidate PINNED_METADATA_CACHE"
+        );
+        let fp_b = LocalFileFingerprint::from_metadata(&std::fs::metadata(&abs).unwrap()).unwrap();
+        assert_eq!(
+            run_pinned_query(b.len() as u64).await.unwrap(),
+            vec![4, 5, 6]
+        );
+        assert!(PINNED_METADATA_CACHE.contains_fp(&fp_b));
+
+        storage
+            .delete_prefix(RelativePath::new("stream/date=2026-01-01"), &None)
+            .await
+            .unwrap();
+        assert!(
+            !PINNED_METADATA_CACHE.contains_fp(&fp_b),
+            "LocalFS::delete_prefix must evict PINNED_METADATA_CACHE entries"
+        );
+
+        // 3. PageIndexPolicy::Required on a file without page indexes errors
+        // while still caching the parsed metadata for subsequent Skip/Optional calls.
+        let no_idx_path = dir.path().join("no-page-index.parquet");
+        let batch = RecordBatch::try_from_iter(vec![(
+            "value",
+            Arc::new(Int64Array::from(vec![10, 20, 30])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut raw = Vec::new();
+        let props = WriterProperties::builder()
+            .set_offset_index_disabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut raw, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        std::fs::write(&no_idx_path, &raw).unwrap();
+
+        let no_idx_cache: &'static PinnedMetadataCache =
+            Box::leak(Box::new(PinnedMetadataCache::new()));
+        let required_opts =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let optional_opts =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+
+        let mut r_req = PinnedLocalFileReader::open(no_idx_path.clone(), fm.clone())
+            .await
+            .unwrap()
+            .with_metadata_cache(no_idx_cache, DEFAULT_PINNED_METADATA_CACHE_SIZE);
+        assert!(
+            r_req.get_metadata(Some(&required_opts)).await.is_err(),
+            "Required page index must error when absent in file"
+        );
+        assert_eq!(no_idx_cache.parse_count.load(Ordering::Relaxed), 1);
+        assert_eq!(no_idx_cache.len(), 1);
+
+        // A brand-new reader requesting Skip or Optional hits cache with 0 parses.
+        let mut r_opt = PinnedLocalFileReader::open(no_idx_path, fm)
+            .await
+            .unwrap()
+            .with_metadata_cache(no_idx_cache, DEFAULT_PINNED_METADATA_CACHE_SIZE);
+        assert_eq!(
+            r_opt
+                .get_metadata(None)
+                .await
+                .unwrap()
+                .file_metadata()
+                .num_rows(),
+            3
+        );
+        assert_eq!(
+            r_opt
+                .get_metadata(Some(&optional_opts))
+                .await
+                .unwrap()
+                .file_metadata()
+                .num_rows(),
+            3
+        );
+        assert_eq!(
+            no_idx_cache.parse_count.load(Ordering::Relaxed),
+            1,
+            "Optional/Skip calls must reuse cached metadata even when file lacks page indexes"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_metadata_cache_budget_eviction_and_pressure_relief() {
+        let _soft_guard = crate::handlers::http::resource_check::SOFT_PRESSURE_TEST_LOCK
+            .lock()
+            .await;
+        let _guard = GLOBAL_CACHE_TEST_LOCK.lock().await;
+        clear_cache();
+
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = ExecutionPlanMetricsSet::new();
+        let fm = ParquetFileMetrics::new(0, "evict.parquet", &metrics);
+
+        let mut paths = Vec::new();
+        let mut fps = Vec::new();
+        for i in 0..3i64 {
+            let bytes = test_parquet((i * 100..(i + 1) * 100).collect(), true);
+            let p = dir.path().join(format!("evict-{i}.parquet"));
+            std::fs::write(&p, &bytes).unwrap();
+            fps.push(LocalFileFingerprint::from_metadata(&std::fs::metadata(&p).unwrap()).unwrap());
+            paths.push(p);
+        }
+
+        // Measure one entry's exact memory_size().
+        let probe_cache: &'static PinnedMetadataCache =
+            Box::leak(Box::new(PinnedMetadataCache::new()));
+        let mut probe_reader = PinnedLocalFileReader::open(paths[0].clone(), fm.clone())
+            .await
+            .unwrap()
+            .with_metadata_cache(probe_cache, DEFAULT_PINNED_METADATA_CACHE_SIZE);
+        let entry_size = probe_reader.get_metadata(None).await.unwrap().memory_size();
+        assert!(entry_size > 0);
+
+        // Budget fits 2 entries, NOT 3.
+        let budget = entry_size * 2 + (entry_size / 2);
+        let cache: &'static PinnedMetadataCache = Box::leak(Box::new(PinnedMetadataCache::new()));
+
+        let load = |idx: usize| {
+            let p = paths[idx].clone();
+            let fm = fm.clone();
+            async move {
+                let mut reader = PinnedLocalFileReader::open(p, fm)
+                    .await
+                    .unwrap()
+                    .with_metadata_cache(cache, budget);
+                reader.get_metadata(None).await.unwrap()
+            }
+        };
+
+        let _ = load(0).await;
+        let _ = load(1).await;
+        assert_eq!(cache.len(), 2);
+        assert!(cache.bytes() <= budget);
+        assert_eq!(cache.parse_count.load(Ordering::Relaxed), 2);
+
+        // Promote entry 0 to MRU so entry 1 is LRU.
+        let _ = load(0).await;
+        assert_eq!(cache.parse_count.load(Ordering::Relaxed), 2);
+
+        // Loading entry 2 must evict LRU entry 1 and keep entries 0 and 2.
+        let _ = load(2).await;
+        assert_eq!(cache.parse_count.load(Ordering::Relaxed), 3);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.bytes() <= budget);
+        assert!(cache.contains_fp(&fps[0]), "MRU entry 0 must remain cached");
+        assert!(!cache.contains_fp(&fps[1]), "LRU entry 1 must be evicted");
+        assert!(cache.contains_fp(&fps[2]), "new entry 2 must be cached");
+
+        // Re-loading evicted entry 1 re-parses and keeps bytes <= budget.
+        let _ = load(1).await;
+        assert_eq!(cache.parse_count.load(Ordering::Relaxed), 4);
+        assert!(cache.bytes() <= budget);
+        assert!(cache.contains_fp(&fps[1]));
+
+        // Zero budget and oversized single-entry budget must admit nothing.
+        let zero_cache: &'static PinnedMetadataCache =
+            Box::leak(Box::new(PinnedMetadataCache::new()));
+        let mut r_zero = PinnedLocalFileReader::open(paths[0].clone(), fm.clone())
+            .await
+            .unwrap()
+            .with_metadata_cache(zero_cache, 0);
+        assert!(r_zero.get_metadata(None).await.is_ok());
+        assert_eq!(zero_cache.len(), 0);
+        assert_eq!(zero_cache.bytes(), 0);
+
+        let tiny_cache: &'static PinnedMetadataCache =
+            Box::leak(Box::new(PinnedMetadataCache::new()));
+        let mut r_tiny = PinnedLocalFileReader::open(paths[0].clone(), fm.clone())
+            .await
+            .unwrap()
+            .with_metadata_cache(tiny_cache, entry_size - 1);
+        assert!(r_tiny.get_metadata(None).await.is_ok());
+        assert_eq!(tiny_cache.len(), 0);
+        assert_eq!(tiny_cache.bytes(), 0);
+
+        // Global PINNED_METADATA_CACHE must be cleared by soft memory pressure relief.
+        let mut r_global = PinnedLocalFileReader::open(paths[0].clone(), fm)
+            .await
+            .unwrap();
+        let _ = r_global.get_metadata(None).await.unwrap();
+        assert!(PINNED_METADATA_CACHE.contains_fp(&fps[0]));
+        crate::handlers::http::resource_check::run_soft_pressure_relief();
+        assert!(!PINNED_METADATA_CACHE.contains_fp(&fps[0]));
+        assert_eq!(PINNED_METADATA_CACHE.bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn request_view_pinned_fd_idle_eviction_prevents_semaphore_exhaustion() {
+        let _soft_guard = crate::handlers::http::resource_check::SOFT_PRESSURE_TEST_LOCK
+            .lock()
+            .await;
+        let _guard = GLOBAL_CACHE_TEST_LOCK.lock().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = test_parquet(vec![1, 2, 3], false);
+        let permits_before = PINNED_FD_SEMAPHORE.available_permits();
+        let view = RequestView::default();
+
+        for i in 0..(MAX_VIEW_RETAINED_PINNED_FDS + 10) {
+            let p = dir.path().join(format!("many-{i}.parquet"));
+            std::fs::write(&p, &bytes).unwrap();
+            let key = (1003, Path::from(format!("file:///many-{i}.parquet")));
+            let shared = view.get_or_open_pinned_local(&key, p, None).await.unwrap();
+            assert_eq!(shared.len, bytes.len() as u64);
+            drop(shared);
+            let held = permits_before - PINNED_FD_SEMAPHORE.available_permits();
+            assert!(
+                held <= MAX_VIEW_RETAINED_PINNED_FDS,
+                "idle retained FDs ({held}) must stay bounded by MAX_VIEW_RETAINED_PINNED_FDS"
+            );
+        }
+
+        drop(view);
+        assert_eq!(
+            PINNED_FD_SEMAPHORE.available_permits(),
+            permits_before,
+            "all FD permits must be returned when RequestView drops"
+        );
     }
 }
