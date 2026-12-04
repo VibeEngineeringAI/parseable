@@ -16,6 +16,7 @@
  *
  */
 
+use std::fmt::Write as _;
 use std::{str::FromStr, time::Duration};
 
 use actix_web::http::header::{HeaderName, HeaderValue};
@@ -707,13 +708,14 @@ impl ThresholdAlert {
         let header = self.get_message_header()?;
         let mut message = format!("{header}\n");
 
-        message.push_str(&format!(
-            "Alerting Groups ({} total):\n",
+        let _ = writeln!(
+            message,
+            "Alerting Groups ({} total):",
             breached_groups.len()
-        ));
+        );
 
         for (index, group) in breached_groups.iter().enumerate() {
-            message.push_str(&format!("{}. ", index + 1));
+            let _ = write!(message, "{}. ", index + 1);
 
             if group.group_values.is_empty() {
                 message.push_str("[No GROUP BY]");
@@ -727,10 +729,10 @@ impl ThresholdAlert {
                 message.push_str(&group_desc);
             }
 
-            message.push_str(&format!(" → Value: {}\n", group.aggregate_value));
+            let _ = writeln!(message, " → Value: {}", group.aggregate_value);
         }
 
-        message.push_str(&format!("\nQuery:\n{}", self.get_query()));
+        let _ = write!(message, "\nQuery:\n{}", self.get_query());
 
         Ok(message)
     }

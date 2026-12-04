@@ -140,6 +140,10 @@ impl ParseableServer for QueryServer {
             .as_ref()
             .map(|hot_tier_path| {
                 // start hottier runtime
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "legacy: HotTierManager holds an UnboundedSender"
+                )]
                 let (sender, receiver): (
                     mpsc::UnboundedSender<HotTierMessage>,
                     mpsc::UnboundedReceiver<HotTierMessage>,

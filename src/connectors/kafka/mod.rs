@@ -342,6 +342,10 @@ impl ConsumerContext for KafkaContext {
         info!("Running pre-rebalance with {:?}", rebalance);
         match rebalance {
             Rebalance::Revoke(tpl) => {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "one completion signal; RebalanceEvent::Revoke carries an mpsc::Sender"
+                )]
                 let (pq_waiter_tx, pq_waiter_rx) = std::sync::mpsc::channel();
 
                 let tpl = TopicPartitionList::from_rdkafka_tpl(tpl);
@@ -433,7 +437,8 @@ impl ClientContext for KafkaContext {
         let explicit_region = security.resolved_aws_region().map(Region::new);
         let cached_region = Arc::clone(&self.msk_region);
 
-        let (tx, rx) = std::sync::mpsc::channel();
+        // The signer thread sends exactly one result, so one slot never blocks it.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("msk-iam-token".to_string())
             .spawn(move || {

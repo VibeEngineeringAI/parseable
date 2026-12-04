@@ -50,8 +50,12 @@ fn add(bytes: isize) {
 
 struct Tracking;
 
+// SAFETY: every method forwards to `System` with the caller's arguments
+// unchanged, so `System` upholds the `GlobalAlloc` contract; the counter
+// update never allocates or touches the returned memory.
 unsafe impl GlobalAlloc for Tracking {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's `alloc` preconditions are passed through as-is.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             add(layout.size() as isize);
@@ -60,11 +64,13 @@ unsafe impl GlobalAlloc for Tracking {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         add(-(layout.size() as isize));
+        // SAFETY: `ptr` came from this allocator, i.e. from `System`, with `layout`.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // A move holds the old and the new block at once, so the peak counts both
         add(size as isize);
+        // SAFETY: the caller's `realloc` preconditions are passed through as-is.
         let result = unsafe { System.realloc(ptr, layout, size) };
         if result.is_null() {
             add(-(size as isize));

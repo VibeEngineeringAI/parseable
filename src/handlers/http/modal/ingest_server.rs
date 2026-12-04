@@ -121,8 +121,9 @@ impl ParseableServer for IngestServer {
         migration::run_migration(&PARSEABLE).await?;
 
         // Reserve the startup backlog before periodic sync can claim files.
-        let (startup_snapshot_tx, startup_snapshot_rx) = std::sync::mpsc::channel();
-        thread::spawn(move || sync::sync_start_and_signal(startup_snapshot_tx));
+        // One signal is ever sent, so a one-slot channel never blocks the sender.
+        let (startup_snapshot_tx, startup_snapshot_rx) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || sync::sync_start_and_signal_bounded(startup_snapshot_tx));
 
         // Run sync on a background thread
         let (cancel_tx, cancel_rx) = oneshot::channel();

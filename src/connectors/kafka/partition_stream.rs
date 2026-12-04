@@ -331,6 +331,10 @@ pub(super) fn channel(
     generation: u64,
     control_tx: mpsc::UnboundedSender<PartitionControlEvent>,
 ) -> (PartitionStreamSender, PartitionStreamReceiver) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "legacy: best-effort byte/record watermark backpressure via partition pause; bounded channel replacement is a follow-up"
+    )]
     let (tx, rx) = mpsc::unbounded_channel();
     let revoked = CancellationToken::new();
     let accounting = Arc::new(PartitionAccounting {

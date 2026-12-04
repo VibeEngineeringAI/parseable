@@ -83,8 +83,8 @@ impl TryFrom<&HeaderMap> for PutStreamHeaders {
             optional_header_str(headers, STATIC_SCHEMA_FLAG)?.is_some_and(|v| v == "true");
         let update_stream_flag =
             optional_header_str(headers, UPDATE_STREAM_KEY)?.is_some_and(|v| v == "true");
-        // `StreamType::from` panics on unknown values, so match here and
-        // reject anything else with a 400 that does not echo the value.
+        // Match here and reject anything else with a 400 that does not echo
+        // the value (the `TryFrom` error would).
         let stream_type = match optional_header_str(headers, STREAM_TYPE_KEY)? {
             None => StreamType::default(),
             Some("UserDefined") => StreamType::UserDefined,

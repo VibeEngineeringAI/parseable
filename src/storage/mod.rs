@@ -485,13 +485,25 @@ pub enum StreamType {
     Internal,
 }
 
+impl std::str::FromStr for StreamType {
+    type Err = String;
+
+    fn from_str(stream_type: &str) -> Result<Self, Self::Err> {
+        match stream_type {
+            "UserDefined" => Ok(Self::UserDefined),
+            "Internal" => Ok(Self::Internal),
+            t => Err(format!("Unexpected stream type: {t}")),
+        }
+    }
+}
+
+#[allow(
+    clippy::fallible_impl_from,
+    reason = "legacy public API kept for downstream compatibility; prefer FromStr"
+)]
 impl From<&str> for StreamType {
     fn from(stream_type: &str) -> Self {
-        match stream_type {
-            "UserDefined" => Self::UserDefined,
-            "Internal" => Self::Internal,
-            t => panic!("Unexpected stream type: {t}"),
-        }
+        stream_type.parse().unwrap_or_else(|e| panic!("{e}"))
     }
 }
 

@@ -1,0 +1,8 @@
+# Stable-only rustfmt settings; `cargo fmt -- --check` runs in CI (coverage.yaml).
+# These match the current tree, so adopting the file causes no reformat.
+edition = "2024"
+style_edition = "2024"
+newline_style = "Unix"
+max_width = 100
+reorder_imports = true
+reorder_modules = true

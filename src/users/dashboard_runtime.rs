@@ -2,6 +2,7 @@
 //! Explicit, read-only dashboard execution. Configuration validation never calls this module.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -510,7 +511,7 @@ fn legacy_sql(tile: &Value, query: &Value) -> Result<String, String> {
             filters.push(if predicates.len() > 1 {
                 format!("({})", predicates.join(" OR "))
             } else {
-                predicates.remove(0)
+                predicates.swap_remove(0)
             });
         }
     }
@@ -530,19 +531,20 @@ fn legacy_sql(tile: &Value, query: &Value) -> Result<String, String> {
         id(dataset)
     );
     if !filters.is_empty() {
-        sql.push_str(&format!(" WHERE {}", filters.join(" AND ")));
+        let _ = write!(sql, " WHERE {}", filters.join(" AND "));
     }
     if !groups.is_empty() {
-        sql.push_str(&format!(
+        let _ = write!(
+            sql,
             " GROUP BY {}",
             groups.iter().map(|v| id(v)).collect::<Vec<_>>().join(", ")
-        ));
+        );
     }
     if !order.is_empty() {
-        sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
+        let _ = write!(sql, " ORDER BY {}", order.join(", "));
     }
     if !stat && let Some(limit) = integer(&y["limit"]) {
-        sql.push_str(&format!(" LIMIT {limit}"));
+        let _ = write!(sql, " LIMIT {limit}");
     }
     Ok(sql)
 }
@@ -971,6 +973,7 @@ async fn resolve_variables(
             let mut seen = BTreeSet::new();
             options.retain(|v| seen.insert(v.clone()));
             if variable["includeAll"] == true {
+                // PERF-ALLOW(vec-front-shift): one-shot UI variable dropdown prepend after dedup
                 options.insert(0, if kind == "promql_query" { ".*" } else { "*" }.into());
             }
             let selected = match select_variable_default(variable, &options) {

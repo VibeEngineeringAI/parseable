@@ -16,7 +16,7 @@
  *
  */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -627,7 +627,7 @@ pub fn flatten_array_objects(
 ) -> Result<(), JsonFlattenError> {
     // Each element flattened on its own first, to count the cells of the table
     let mut elements: Vec<Option<Map<String, Value>>> = Vec::with_capacity(arr.len());
-    let mut keys: BTreeMap<&str, ()> = BTreeMap::new();
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
     let mut present = 0usize;
     for value in arr.iter_mut() {
         match value {
@@ -649,7 +649,7 @@ pub fn flatten_array_objects(
         }
     }
     for element in elements.iter().flatten() {
-        keys.extend(element.keys().map(|key| (key.as_str(), ())));
+        keys.extend(element.keys().map(String::as_str));
     }
     let nulls = keys
         .len()

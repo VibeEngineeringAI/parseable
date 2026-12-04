@@ -157,8 +157,9 @@ impl ParseableServer for Server {
         storage::retention::load_retention_from_global();
 
         // Reserve the startup backlog before periodic sync can claim files.
-        let (startup_snapshot_tx, startup_snapshot_rx) = std::sync::mpsc::channel();
-        thread::spawn(move || sync::sync_start_and_signal(startup_snapshot_tx));
+        // One signal is ever sent, so a one-slot channel never blocks the sender.
+        let (startup_snapshot_tx, startup_snapshot_rx) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || sync::sync_start_and_signal_bounded(startup_snapshot_tx));
 
         if let Some(htm) = PARSEABLE
             .options
@@ -166,6 +167,10 @@ impl ParseableServer for Server {
             .as_ref()
             .map(|hot_tier_path| {
                 // start hottier runtime
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "legacy: HotTierManager holds an UnboundedSender"
+                )]
                 let (sender, receiver): (
                     mpsc::UnboundedSender<HotTierMessage>,
                     mpsc::UnboundedReceiver<HotTierMessage>,

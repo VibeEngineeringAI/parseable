@@ -512,6 +512,10 @@ impl Stream {
                 &mut deferred,
             );
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "one reply per job; Reply::Blocking takes an mpsc::Sender"
+        )]
         let (reply, result) = mpsc::channel();
         state.enqueue(Job::new(
             disk,
@@ -608,6 +612,10 @@ impl Stream {
         };
         let result = result.await;
         // Answered, so no longer in line: nothing to take back.
+        #[allow(
+            clippy::mem_forget,
+            reason = "skips Parked's Drop on purpose; it holds only a borrow and an id"
+        )]
         std::mem::forget(parked);
         result.map_err(|_| std::io::Error::other("push worker terminated"))?
     }

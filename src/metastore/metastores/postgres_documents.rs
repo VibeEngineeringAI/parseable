@@ -1348,12 +1348,15 @@ impl PostgresDocuments {
                 std::env::current_dir()?.join(format!(".parseable-migration-spool-{id}"));
             // The session transfer lock proves no other invocation uses this directory.
             if spool_root.exists() {
+                // PERF-ALLOW(blocking-io-in-async): offline one-shot CLI metadata migration spool
                 std::fs::remove_dir_all(&spool_root)?;
             }
+            // PERF-ALLOW(blocking-io-in-async): offline one-shot CLI metadata migration spool
             std::fs::create_dir(&spool_root)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                // PERF-ALLOW(blocking-io-in-async): offline one-shot CLI metadata migration spool
                 std::fs::set_permissions(&spool_root, std::fs::Permissions::from_mode(0o700))?;
             }
             let spool = tempfile::tempdir_in(&spool_root)?;
@@ -1364,6 +1367,7 @@ impl PostgresDocuments {
                     let path = spool.path().join(index.to_string());
                     async move {
                         let body = store.get_object(RelativePath::new(key), &None).await?;
+                        // PERF-ALLOW(blocking-io-in-async): offline one-shot CLI metadata migration spool
                         std::fs::write(path, &body)?;
                         Ok::<_, anyhow::Error>(())
                     }
@@ -1427,6 +1431,7 @@ impl PostgresDocuments {
                 let mut bodies = Vec::new();
                 let mut source_digests = Vec::new();
                 for (key, (tenant, kind), _) in batch {
+                    // PERF-ALLOW(blocking-io-in-async): offline one-shot CLI metadata migration spool
                     let body = Bytes::from(std::fs::read(
                         spool.path().join((index * 32 + bodies.len()).to_string()),
                     )?);
@@ -1799,6 +1804,7 @@ impl PostgresDocuments {
             uuid::Uuid::parse_str(&id)?;
             let stale = std::env::current_dir()?.join(format!(".parseable-migration-spool-{id}"));
             if stale.exists() {
+                // PERF-ALLOW(blocking-io-in-async): offline one-shot CLI metadata migration preflight
                 std::fs::remove_dir_all(stale)?;
             }
         }

@@ -23,6 +23,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, Field, Fields, Schema, SchemaRef};
 use itertools::Itertools;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 
 use tracing::{info_span, instrument};
@@ -115,7 +116,7 @@ impl Event {
 
         if !self.custom_partition_values.is_empty() {
             for (k, v) in self.custom_partition_values.iter().sorted_by_key(|v| v.0) {
-                key.push_str(&format!("&{k}={v}"));
+                let _ = write!(key, "&{k}={v}");
             }
         }
         key

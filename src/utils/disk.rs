@@ -42,3 +42,53 @@ pub fn disk_usage_for_path(path: &Path) -> Option<DiskUtil> {
         })
     })
 }
+
+/// Atomically renames `path` to a fixed-length unique sibling tombstone before
+/// removing it asynchronously, so a cancelled async removal can never delete a
+/// freshly recreated directory at `path`, long names cannot hit `ENAMETOOLONG`,
+/// and recursive deletion never blocks Tokio.
+pub(crate) async fn remove_dir_all_fenced(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return tokio::fs::remove_dir_all(path).await;
+    };
+    let tombstone = parent.join(format!(".deleting-{}", ulid::Ulid::new()));
+    // PERF-ALLOW(blocking-io-in-async): single atomic rename fence before async removal prevents cancellation race
+    match std::fs::rename(path, &tombstone) {
+        Ok(()) => match tokio::fs::remove_dir_all(&tombstone).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to remove tombstone directory {} (renamed from {}): {err}",
+                    tombstone.display(),
+                    path.display()
+                ),
+            )),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_dir_all_fenced;
+
+    #[tokio::test]
+    async fn remove_dir_all_fenced_removes_existing_long_name_and_ignores_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long_name = "a".repeat(230);
+        let target = tmp.path().join(long_name);
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::fs::write(target.join("nested/file.txt"), b"data").unwrap();
+
+        remove_dir_all_fenced(&target).await.unwrap();
+        assert!(!target.exists());
+        // No leftover `.deleting-*` tombstone directories in parent
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        // Missing directory is a no-op
+        remove_dir_all_fenced(&target).await.unwrap();
+    }
+}

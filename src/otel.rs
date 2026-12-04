@@ -16,6 +16,9 @@
  *
  */
 
+// Untrusted OTLP input flows through this module: fail with an error, not a panic.
+#![deny(clippy::unwrap_used)]
+
 pub mod decoded_size;
 pub(crate) mod json_fast;
 pub mod logs;
