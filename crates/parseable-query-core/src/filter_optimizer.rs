@@ -177,7 +177,7 @@ fn plan_has_rewritable_like(plan: &LogicalPlan) -> bool {
             if let Expr::Like(like) = node
                 && like.escape_char.unwrap_or('\\') == '\\'
                 && let Some(pattern) = extract_constant_pattern(&like.pattern)
-                && (like.case_insensitive || case_sensitive_like_is_rewritable(pattern))
+                && like_is_rewritable(pattern, like.case_insensitive)
             {
                 found = true;
                 return Ok(TreeNodeRecursion::Stop);
@@ -222,8 +222,9 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
         };
 
         // Case-sensitive LIKE stays on the stock path wherever Arrow already has
-        // a regex-free kernel or DataFusion can prune on a constant prefix.
-        if !like.case_insensitive && !case_sensitive_like_is_rewritable(pattern) {
+        // a regex-free kernel or DataFusion can prune on a constant prefix, and
+        // so does any oversized pattern.
+        if !like_is_rewritable(pattern, like.case_insensitive) {
             return Ok(Transformed::no(Expr::Like(like)));
         }
 
@@ -283,6 +284,19 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
             ScalarFunction::new_udf(udf, vec![input_expr]),
         )))
     })
+}
+
+/// Patterns longer than this are left to stock DataFusion. The regex-free
+/// kernels never build the pattern's regex, so for a literal of several
+/// hundred kilobytes they would return rows where stock DataFusion reports
+/// "Compiled regex exceeds size limit"; below this length the stock regex
+/// always compiles.
+const MAX_REWRITE_PATTERN_LEN: usize = MAX_CACHED_PATTERN_LEN;
+
+/// True if the rule takes over `[NOT] LIKE` / `[NOT] ILIKE` with this pattern.
+fn like_is_rewritable(pattern: &str, case_insensitive: bool) -> bool {
+    pattern.len() <= MAX_REWRITE_PATTERN_LEN
+        && (case_insensitive || case_sensitive_like_is_rewritable(pattern))
 }
 
 /// True for the case-sensitive patterns the rule takes over: Arrow's
@@ -4136,4 +4150,6 @@ mod tests {
             }
         }
     }
+
+    mod adversarial;
 }
