@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { LogFilterExpression } from '../../lib/logQuery';
 import { GroupedFilterBar } from './GroupedFilterBar';
+import { MAX_LOG_SEARCH_LENGTH, queryInputText } from './logViewState';
 
 function render(expression: LogFilterExpression, fields = ['service']) {
   return renderToStaticMarkup(
@@ -29,6 +30,17 @@ describe('GroupedFilterBar', () => {
     expect(markup).toContain('value="error"');
     expect(button(markup, 'data-testid="add-filter-button"')).not.toContain('disabled');
     expect(markup).toContain('Add group');
+  });
+
+  it('limits search text to what a saved or shared view accepts', () => {
+    expect(render({ combinator: 'and', groups: [] })).toContain(
+      `maxLength="${MAX_LOG_SEARCH_LENGTH}"`,
+    );
+    expect(queryInputText('a\0b\0')).toBe('ab');
+    expect(queryInputText('plain 😀')).toBe('plain 😀');
+    // An emoji cut in half (e.g. by maxLength) would make the JSON request body invalid.
+    expect(queryInputText('a😀'.slice(0, 2))).toBe('a');
+    expect(queryInputText('\uDE00b')).toBe('b');
   });
 
   it('shows independent root and group combinators and preserves filter pills', () => {

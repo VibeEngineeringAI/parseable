@@ -95,12 +95,17 @@ function tokenize(sql: string): Token[] {
   return tokens;
 }
 
+/**
+ * `_` is one character (code point), and case-insensitive matching uses Unicode simple case
+ * folding (`u` flag), as the server's `regex` crate does: `s` matches `ſ`, `k` matches `K`.
+ */
 function likeRegex(pattern: string, escape: string): RegExp {
   let expression = '';
-  for (let index = 0; index < pattern.length; index++) {
-    let character = pattern[index];
+  const characters = Array.from(pattern);
+  for (let index = 0; index < characters.length; index++) {
+    let character = characters[index];
     if (character === escape) {
-      character = pattern[++index];
+      character = characters[++index];
       if (character === undefined) throw unsupported();
     } else if (character === '%') {
       expression += '[\\s\\S]*';
@@ -111,7 +116,7 @@ function likeRegex(pattern: string, escape: string): RegExp {
     }
     expression += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(`^${expression}$`, 'i');
+  return new RegExp(`^${expression}$`, 'iu');
 }
 
 export function executeDemoQuery(

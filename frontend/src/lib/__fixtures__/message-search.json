@@ -1,0 +1,70 @@
+[
+  {
+    "search": "50%_! O'Reilly",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%50\\%\\_! O''Reilly%' ESCAPE '\\'"
+  },
+  {
+    "search": "c:\\tmp\\a_b",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%c:\\\\tmp\\\\a\\_b%' ESCAPE '\\'"
+  },
+  {
+    "search": "100%",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%100\\%%' ESCAPE '\\'"
+  },
+  {
+    "search": "a_b",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%a\\_b%' ESCAPE '\\'"
+  },
+  {
+    "search": "it's",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%it''s%' ESCAPE '\\'"
+  },
+  {
+    "search": "\\",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%\\\\%' ESCAPE '\\'"
+  },
+  {
+    "search": "%",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%\\%%' ESCAPE '\\'"
+  },
+  {
+    "search": "_",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%\\_%' ESCAPE '\\'"
+  },
+  {
+    "search": "'",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%''%' ESCAPE '\\'"
+  },
+  {
+    "search": "\\%",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%\\\\\\%%' ESCAPE '\\'"
+  },
+  {
+    "search": "done",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%done%' ESCAPE '\\'"
+  },
+  {
+    "search": "no such text",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%no such text%' ESCAPE '\\'"
+  },
+  {
+    "search": "café",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%café%' ESCAPE '\\'"
+  },
+  {
+    "search": "😀",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%😀%' ESCAPE '\\'"
+  },
+  {
+    "search": "a\nb",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%a\nb%' ESCAPE '\\'"
+  },
+  {
+    "search": "\u212Aelvin",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%\u212Aelvin%' ESCAPE '\\'"
+  },
+  {
+    "search": "ünïcode_ß",
+    "predicate": "CAST(\"message\" AS VARCHAR) ILIKE '%ünïcode\\_ß%' ESCAPE '\\'"
+  }
+]

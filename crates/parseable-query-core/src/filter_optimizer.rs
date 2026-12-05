@@ -2933,4 +2933,105 @@ mod tests {
             }
         }
     }
+
+    /// `(search, predicate)` pairs from `frontend/src/lib/__fixtures__/message-search.json`. The
+    /// frontend test asserts that `messageSearchPredicate(search)` produces exactly `predicate`, so
+    /// this test runs the SQL the log explorer's search box really sends.
+    fn ui_search_fixture() -> Vec<(String, String)> {
+        let raw = include_str!("../../../frontend/src/lib/__fixtures__/message-search.json");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap();
+        entries
+            .iter()
+            .map(|entry| {
+                let field = |name: &str| entry[name].as_str().unwrap().to_owned();
+                (field("search"), field("predicate"))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn ui_search_predicate_executes_and_matches_typed_text_literally() {
+        let messages: Vec<Option<&str>> = vec![
+            Some("Paid 50%_! O'Reilly"),
+            Some("paid 50%_! o'reilly twice"),
+            Some("Paid 50 other"),
+            Some("Paid 50xy! O'Reilly"),
+            Some(r"open C:\tmp\a_b failed"),
+            Some(r"open C:\tmp\axb failed"),
+            Some(r"open C:/tmp/a_b failed"),
+            Some("100% done"),
+            Some("100 done"),
+            Some("a_b"),
+            Some("axb"),
+            Some("it's fine"),
+            Some("its fine"),
+            Some(r"trailing backslash \"),
+            Some(r"escaped percent \% here"),
+            Some("multi\nline 50%_! O'REILLY\ntail"),
+            Some("Café opened"),
+            Some("CAFÉ closed"),
+            Some("cafe without accent"),
+            Some("emoji 😀 here"),
+            Some("line a\nb end"),
+            Some("line ab end"),
+            Some("Kelvin scale"),
+            Some("ÜNÏCODE_ß ok"),
+            Some("ünïcodexß no"),
+            Some(""),
+            None,
+        ];
+        let searches = ui_search_fixture();
+        assert!(searches.len() >= 17, "fixture lost entries");
+
+        for dt in [DataType::Utf8, DataType::Utf8View] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("message", dt.clone(), true),
+            ]));
+            let ids = Arc::new(Int32Array::from_iter_values(0..messages.len() as i32)) as ArrayRef;
+            let col: ArrayRef = match dt {
+                DataType::Utf8 => Arc::new(StringArray::from(messages.clone())),
+                _ => Arc::new(StringViewArray::from(messages.clone())),
+            };
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, col]).unwrap();
+
+            for with_rule in [false, true] {
+                let ctx = make_session(with_rule, 4);
+                ctx.register_table(
+                    "logs",
+                    Arc::new(
+                        MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap(),
+                    ),
+                )
+                .unwrap();
+
+                for (search, predicate) in &searches {
+                    // Lowercasing equals simple case folding for every character in this corpus
+                    // and fixture (no ſ, ẞ or final sigma), so it is an exact oracle here.
+                    let needle = search.to_lowercase();
+                    let want: Vec<i32> = messages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.is_some_and(|m| m.to_lowercase().contains(&needle)))
+                        .map(|(i, _)| i as i32)
+                        .collect();
+                    let sql =
+                        format!("SELECT id FROM logs WHERE {predicate} ORDER BY id LIMIT 1000");
+                    let got = collect_ids(&ctx.sql(&sql).await.unwrap().collect().await.unwrap());
+                    assert_eq!(got, want, "{dt:?} with_rule={with_rule} `{sql}`");
+                }
+
+                // The shape the UI generated before the fix is rejected by DataFusion,
+                // which accepts the backslash as the only LIKE escape character.
+                let old_shape = r#"SELECT id FROM logs WHERE CAST("message" AS VARCHAR) ILIKE '%50!%!_%' ESCAPE '!'"#;
+                let err = match ctx.sql(old_shape).await {
+                    Ok(df) => df.collect().await.err(),
+                    Err(e) => Some(e),
+                }
+                .expect("non-backslash ESCAPE must be rejected")
+                .to_string();
+                assert!(err.contains("escape_char"), "unexpected error: {err}");
+            }
+        }
+    }
 }

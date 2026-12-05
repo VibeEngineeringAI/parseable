@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { buildLogQuery, paramsRange, quoteIdentifier, timeBounds } from './query';
+import {
+  buildLogQuery,
+  messageSearchPredicate,
+  paramsRange,
+  quoteIdentifier,
+  timeBounds,
+} from './query';
+import messageSearch from './__fixtures__/message-search.json';
 import { createDemoRecords, executeDemoQuery } from './demo';
 
 const now = Date.parse('2026-10-06T12:00:00Z');
@@ -11,7 +18,19 @@ describe('query construction', () => {
     ]);
     expect(sql).toContain('FROM "a""; DROP TABLE x;--"');
     expect(sql).toContain('"user""name" = \'x\'\' OR 1=1--\'');
-    expect(sql).toContain("ILIKE '%50!%!_!! O''Reilly%' ESCAPE '!'");
+    // DataFusion rejects every LIKE escape character except the backslash.
+    expect(sql).toContain("ILIKE '%50\\%\\_! O''Reilly%' ESCAPE '\\'");
+    expect(buildLogQuery('logs', 'C:\\tmp\\a_b', [])).toContain(
+      "ILIKE '%C:\\\\tmp\\\\a\\_b%' ESCAPE '\\'",
+    );
+    expect(buildLogQuery('logs', 'plain text', [])).toContain("ILIKE '%plain text%' ESCAPE '\\'");
+  });
+  it('matches the search predicates the server test executes', () => {
+    // crates/parseable-query-core/src/filter_optimizer.rs runs every predicate in this fixture
+    // against DataFusion, so the UI and the server test cannot drift apart.
+    expect(messageSearch.length).toBeGreaterThanOrEqual(17);
+    for (const { search, predicate } of messageSearch)
+      expect(messageSearchPredicate(search)).toBe(predicate);
   });
   it('validates and normalizes absolute ranges independently of refresh time', () => {
     const range = { startTime: '2026-10-06T11:00:00Z', endTime: '2026-10-06T12:00:00Z' };
@@ -80,6 +99,28 @@ describe('demo query semantics', () => {
     expect(
       executeDemoQuery({ sql, ...bounds }, [{ ...records[0], message: 'Paid 50 other' }]),
     ).toHaveLength(0);
+    const path = [{ ...records[0], message: 'open C:\\tmp\\a_b failed' }];
+    const pathSql = buildLogQuery('application_logs', 'c:\\tmp\\a_b', []);
+    expect(executeDemoQuery({ sql: pathSql, ...bounds }, path)).toHaveLength(1);
+    expect(
+      executeDemoQuery({ sql: pathSql, ...bounds }, [
+        { ...records[0], message: 'open C:\\tmp\\axb failed' },
+      ]),
+    ).toHaveLength(0);
+  });
+  it('folds case and counts characters like the server', () => {
+    const records = createDemoRecords(now).slice(0, 1);
+    const run = (sql: string, message: string) =>
+      executeDemoQuery({ sql, ...bounds }, [{ ...records[0], message }]).length;
+    // Unicode simple case folding: s/ſ and k/K (Kelvin sign) fold together.
+    expect(run(buildLogQuery('application_logs', 'status', []), 'ſtatus ok')).toBe(1);
+    expect(run(buildLogQuery('application_logs', 'kelvin', []), '\u212Aelvin')).toBe(1);
+    expect(run(buildLogQuery('application_logs', 'café', []), 'CAFÉ')).toBe(1);
+    // `_` is one character, also outside the Basic Multilingual Plane.
+    const wildcard = buildLogQuery('application_logs', 'a_b', []).replace('a\\_b', 'a_b');
+    expect(wildcard).toContain("'%a_b%'");
+    expect(run(wildcard, 'a😀b')).toBe(1);
+    expect(run(wildcard, 'a😀😀b')).toBe(0);
   });
   it('rejects unsupported statements rather than silently approximating them', () => {
     for (const sql of [
