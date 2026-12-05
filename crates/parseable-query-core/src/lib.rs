@@ -24,6 +24,9 @@
 //! storage invalidation in at startup (see `small_file_cache::set_*`), and
 //! re-exports these modules under `crate::query`.
 
+#[cfg(test)]
+parseable_test_util::install_global_allocator!();
+
 pub mod dict_agg;
 pub mod filter_optimizer;
 pub mod ordered_topk;

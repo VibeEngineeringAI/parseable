@@ -16,7 +16,7 @@
  *
  */
 
-//! Compiled `ILIKE` / `NOT ILIKE` optimizer rule and ASCII fast-path UDF.
+//! Compiled `LIKE` / `ILIKE` optimizer rule and fast-path UDF.
 //!
 //! DataFusion 55 evaluates `LikeExpr { case_insensitive: true, .. }` by calling
 //! `arrow_string::like::ilike` / `nilike` on every `RecordBatch`. Inside
@@ -46,6 +46,23 @@
 //!   - Needles containing `k`/`K` or `s`/`S` run the ASCII fast path on ASCII
 //!     rows and fall back to a lazily compiled, cached `Regex` only on
 //!     non-ASCII rows.
+//! - Resolves backslash escapes before classifying the pattern, so escaped
+//!   literals (`'%a\_b%'`, what the alert builder and the log explorer emit)
+//!   take the same literal fast paths.
+//! - Runs every remaining regex-class pattern (`_`, several `%`-separated
+//!   fragments, non-ASCII `ILIKE`) behind a required-literal prefilter: a row
+//!   that does not contain the pattern's longest literal run cannot match and
+//!   never reaches the regex.
+//!
+//! Case-sensitive `LIKE` is rewritten only where stock DataFusion would build a
+//! regex for every `RecordBatch` *and* the pattern starts with a wildcard:
+//! Arrow's `Eq` / `StartsWith` / `EndsWith` / `Contains` kernels are already
+//! regex-free, and patterns with a constant prefix (`LIKE 'prefix%...'`) stay
+//! `Expr::Like` because that is the shape DataFusion prunes row groups with.
+//! Literal-only patterns then run as ordered `memmem` searches, the rest
+//! behind the same prefilter.
+
+mod like_kernels;
 
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -74,25 +91,33 @@ use memchr::memchr2;
 use once_cell::sync::{Lazy, OnceCell};
 use regex::{Regex, RegexBuilder};
 
-/// Upper bound on process-wide cached compiled `ILIKE` matchers to bound memory
-/// under arbitrary ad-hoc search traffic.
+use like_kernels::{
+    LikeShape, LiteralChain, Prefilter, PrefilteredEval, SharedRegex, ViewMemo,
+    has_unicode_ascii_fold_partner,
+};
+
+/// Upper bound on process-wide cached compiled matchers (per case mode) to bound
+/// memory under arbitrary ad-hoc search traffic.
 const MAX_CACHED_MATCHERS: usize = 1024;
 /// Patterns longer than this are compiled per expression rather than retained
 /// in the process-wide cache.
 const MAX_CACHED_PATTERN_LEN: usize = 4096;
 
-/// Process-wide cache of compiled `ILIKE` matchers keyed by pattern string.
+/// Process-wide caches of compiled matchers keyed by pattern string, indexed
+/// by `case_insensitive as usize` (`LIKE` and `ILIKE` compile differently).
 ///
 /// Each [`CompiledILikeUdf`] stores its `Arc<CompiledMatcher>` directly, so
-/// execution never touches this map; it only avoids recompiling identical
+/// execution never touches these maps; they only avoid recompiling identical
 /// patterns across queries and across duplicated `TableScan`/`Filter` nodes.
-static MATCHER_CACHE: Lazy<DashMap<String, Arc<CompiledMatcher>>> = Lazy::new(DashMap::new);
+static MATCHER_CACHE: Lazy<[DashMap<String, Arc<CompiledMatcher>>; 2]> =
+    Lazy::new(|| [DashMap::new(), DashMap::new()]);
 
 #[cfg(test)]
 static REGEX_COMPILE_COUNTS: Lazy<DashMap<String, usize>> = Lazy::new(DashMap::new);
 
 /// Logical optimizer rule that rewrites constant-pattern `ILIKE` / `NOT ILIKE`
-/// expressions into [`CompiledILikeUdf`].
+/// expressions, and the case-sensitive `LIKE` / `NOT LIKE` patterns stock
+/// DataFusion evaluates with a per-batch regex, into [`CompiledILikeUdf`].
 #[derive(Debug, Default)]
 pub struct CompiledILikeRule;
 
@@ -114,7 +139,7 @@ impl OptimizerRule for CompiledILikeRule {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        if !plan_has_constant_ilike(&plan) {
+        if !plan_has_rewritable_like(&plan) {
             return Ok(Transformed::no(plan));
         }
 
@@ -140,9 +165,9 @@ impl OptimizerRule for CompiledILikeRule {
     }
 }
 
-/// Fast read-only check so plans without any constant `ILIKE` skip schema
-/// merging and expression rebuilding completely.
-fn plan_has_constant_ilike(plan: &LogicalPlan) -> bool {
+/// Fast read-only check so plans without any rewritable `LIKE` / `ILIKE` skip
+/// schema merging and expression rebuilding completely.
+fn plan_has_rewritable_like(plan: &LogicalPlan) -> bool {
     let mut found = false;
     let _ = plan.apply_expressions(|expr| {
         if found {
@@ -150,9 +175,9 @@ fn plan_has_constant_ilike(plan: &LogicalPlan) -> bool {
         }
         let _ = expr.apply(|node| {
             if let Expr::Like(like) = node
-                && like.case_insensitive
                 && like.escape_char.unwrap_or('\\') == '\\'
-                && extract_constant_pattern(&like.pattern).is_some()
+                && let Some(pattern) = extract_constant_pattern(&like.pattern)
+                && (like.case_insensitive || case_sensitive_like_is_rewritable(pattern))
             {
                 found = true;
                 return Ok(TreeNodeRecursion::Stop);
@@ -187,16 +212,20 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
             return Ok(Transformed::no(node));
         };
 
-        // Leave case-sensitive LIKE untouched (Arrow has non-regex kernels and
-        // DataFusion uses LIKE 'prefix%' for Parquet min/max pruning), and leave
-        // non-backslash escape chars untouched so DataFusion emits its standard error.
-        if !like.case_insensitive || like.escape_char.unwrap_or('\\') != '\\' {
+        // Leave non-backslash escape chars untouched so DataFusion emits its standard error.
+        if like.escape_char.unwrap_or('\\') != '\\' {
             return Ok(Transformed::no(Expr::Like(like)));
         }
 
         let Some(pattern) = extract_constant_pattern(&like.pattern) else {
             return Ok(Transformed::no(Expr::Like(like)));
         };
+
+        // Case-sensitive LIKE stays on the stock path wherever Arrow already has
+        // a regex-free kernel or DataFusion can prune on a constant prefix.
+        if !like.case_insensitive && !case_sensitive_like_is_rewritable(pattern) {
+            return Ok(Transformed::no(Expr::Like(like)));
+        }
 
         // Preserve exact Expr::Like nullability semantics: only rewrite when the
         // constant pattern itself is non-nullable, so output nullability equals
@@ -215,7 +244,8 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
         // Rewrite letter-free exact `ILIKE 'literal'` / `NOT ILIKE 'literal'`
         // (no wildcards and no ASCII/Unicode case-folding letters) to `=` / `!=`
         // so Parquet bloom filters and min/max row-group pruning activate.
-        if let Some(literal) = extract_case_invariant_exact_literal(pattern)
+        if like.case_insensitive
+            && let Some(literal) = extract_case_invariant_exact_literal(pattern)
             && let Some(scalar) = string_scalar_for_type(&expr_type, literal)
         {
             let op = if like.negated {
@@ -230,7 +260,7 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
             ))));
         }
 
-        let Ok(matcher) = get_or_compile_matcher(pattern) else {
+        let Ok(matcher) = get_or_compile_matcher(pattern, like.case_insensitive) else {
             // If regex compilation fails (e.g. adversarial multi-MB pattern),
             // defer to DataFusion's standard runtime error path without mutating `like.expr`.
             return Ok(Transformed::no(Expr::Like(like)));
@@ -244,6 +274,7 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
 
         let udf = Arc::new(ScalarUDF::from(CompiledILikeUdf::new(
             pattern.to_owned(),
+            like.case_insensitive,
             like.negated,
             matcher,
         )));
@@ -252,6 +283,26 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
             ScalarFunction::new_udf(udf, vec![input_expr]),
         )))
     })
+}
+
+/// True for the case-sensitive patterns the rule takes over: Arrow's
+/// `Predicate::like` would build a regex for them (on every `RecordBatch`), and
+/// they start with a wildcard, so no constant prefix exists for DataFusion's
+/// `PruningPredicate` to turn into row-group / page min-max bounds.
+fn case_sensitive_like_is_rewritable(pattern: &str) -> bool {
+    (pattern.starts_with('%') || pattern.starts_with('_')) && arrow_like_uses_regex(pattern)
+}
+
+/// Mirrors the classification in `arrow_string::predicate::Predicate::like`:
+/// false for the `Eq` / `StartsWith` / `EndsWith` / `Contains` shapes.
+fn arrow_like_uses_regex(pattern: &str) -> bool {
+    let plain = |s: &str| memchr::memchr3(b'%', b'_', b'\\', s.as_bytes()).is_none();
+    let starts = pattern.starts_with('%');
+    let ends = pattern.ends_with('%');
+    !(plain(pattern)
+        || (ends && plain(&pattern[..pattern.len() - 1]))
+        || (starts && plain(&pattern[1..]))
+        || (starts && ends && pattern.len() >= 2 && plain(&pattern[1..pattern.len() - 1])))
 }
 
 fn unwrap_dictionary_string_cast(expr: Expr, schema: &DFSchema) -> Expr {
@@ -364,34 +415,42 @@ fn string_scalar_for_type(dt: &DataType, value: String) -> Option<ScalarValue> {
     }
 }
 
-fn get_or_compile_matcher(pattern: &str) -> Result<Arc<CompiledMatcher>> {
+fn get_or_compile_matcher(pattern: &str, case_insensitive: bool) -> Result<Arc<CompiledMatcher>> {
+    let cache = &MATCHER_CACHE[usize::from(case_insensitive)];
     if pattern.len() <= MAX_CACHED_PATTERN_LEN
-        && let Some(cached) = MATCHER_CACHE.get(pattern)
+        && let Some(cached) = cache.get(pattern)
     {
         return Ok(Arc::clone(cached.value()));
     }
-    let compiled = Arc::new(CompiledMatcher::try_new(pattern)?);
+    let compiled = Arc::new(CompiledMatcher::try_new(pattern, case_insensitive)?);
     if pattern.len() <= MAX_CACHED_PATTERN_LEN {
-        if MATCHER_CACHE.len() >= MAX_CACHED_MATCHERS {
-            MATCHER_CACHE.clear();
+        if cache.len() >= MAX_CACHED_MATCHERS {
+            cache.clear();
         }
-        MATCHER_CACHE.insert(pattern.to_owned(), Arc::clone(&compiled));
+        cache.insert(pattern.to_owned(), Arc::clone(&compiled));
     }
     Ok(compiled)
 }
 
-/// Scalar UDF holding a pre-compiled `ILIKE` / `NOT ILIKE` matcher.
+/// Scalar UDF holding a pre-compiled `[NOT] LIKE` / `[NOT] ILIKE` matcher.
 struct CompiledILikeUdf {
     pattern: String,
+    case_insensitive: bool,
     negated: bool,
     matcher: Arc<CompiledMatcher>,
     signature: Signature,
 }
 
 impl CompiledILikeUdf {
-    fn new(pattern: String, negated: bool, matcher: Arc<CompiledMatcher>) -> Self {
+    fn new(
+        pattern: String,
+        case_insensitive: bool,
+        negated: bool,
+        matcher: Arc<CompiledMatcher>,
+    ) -> Self {
         Self {
             pattern,
+            case_insensitive,
             negated,
             matcher,
             signature: Signature::user_defined(Volatility::Immutable),
@@ -449,6 +508,7 @@ impl Debug for CompiledILikeUdf {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledILikeUdf")
             .field("pattern", &self.pattern)
+            .field("case_insensitive", &self.case_insensitive)
             .field("negated", &self.negated)
             .finish()
     }
@@ -456,7 +516,9 @@ impl Debug for CompiledILikeUdf {
 
 impl PartialEq for CompiledILikeUdf {
     fn eq(&self, other: &Self) -> bool {
-        self.negated == other.negated && self.pattern == other.pattern
+        self.negated == other.negated
+            && self.case_insensitive == other.case_insensitive
+            && self.pattern == other.pattern
     }
 }
 
@@ -465,16 +527,18 @@ impl Eq for CompiledILikeUdf {}
 impl Hash for CompiledILikeUdf {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.negated.hash(state);
+        self.case_insensitive.hash(state);
         self.pattern.hash(state);
     }
 }
 
 impl ScalarUDFImpl for CompiledILikeUdf {
     fn name(&self) -> &str {
-        if self.negated {
-            "compiled_not_ilike"
-        } else {
-            "compiled_ilike"
+        match (self.case_insensitive, self.negated) {
+            (true, false) => "compiled_ilike",
+            (true, true) => "compiled_not_ilike",
+            (false, false) => "compiled_like",
+            (false, true) => "compiled_not_like",
         }
     }
 
@@ -553,7 +617,7 @@ impl ScalarUDFImpl for CompiledILikeUdf {
     }
 }
 
-/// Pre-compiled matcher for a constant SQL `ILIKE` pattern.
+/// Pre-compiled matcher for a constant SQL `LIKE` / `ILIKE` pattern.
 #[derive(Debug)]
 struct CompiledMatcher {
     kind: MatcherKind,
@@ -563,68 +627,76 @@ struct CompiledMatcher {
 enum MatcherKind {
     /// Pattern consists only of `%` characters (e.g. `"%"`, `"%%"`).
     MatchAll,
-    /// Constant ASCII literal with no wildcards or escapes: `ILIKE 'lit'`.
+    /// `ILIKE` with one ASCII literal and no wildcards: `ILIKE 'lit'`.
     AsciiExact(AsciiNeedle),
-    /// Constant ASCII literal with trailing `%` only: `ILIKE 'lit%'`.
+    /// `ILIKE` with one ASCII literal and a trailing `%`: `ILIKE 'lit%'`.
     AsciiStartsWith(AsciiNeedle),
-    /// Constant ASCII literal with leading `%` only: `ILIKE '%lit'`.
+    /// `ILIKE` with one ASCII literal and a leading `%`: `ILIKE '%lit'`.
     AsciiEndsWith(AsciiNeedle),
-    /// Constant ASCII literal with leading and trailing `%`: `ILIKE '%lit%'`.
+    /// `ILIKE` with one ASCII literal between `%`: `ILIKE '%lit%'`.
     AsciiContains(AsciiNeedle),
-    /// General pattern (non-ASCII, `_`, inner `%`, or `\` escapes): pre-compiled
-    /// Unicode case-insensitive `Regex`.
-    Regex(Regex),
+    /// Case-sensitive pattern of literals and `%` only (`LIKE '%a\_b%'`,
+    /// `LIKE '%a%b%'`): ordered substring searches, no regex.
+    LiteralChain(LiteralChain),
+    /// Any other pattern with a usable literal run (`_`, several fragments,
+    /// non-ASCII `ILIKE`): rows without the run cannot match, the rest are
+    /// decided by the regex Arrow would have built.
+    Prefiltered {
+        prefilter: Prefilter,
+        regex: SharedRegex,
+    },
+    /// Pattern without a usable literal run: pre-compiled regex only.
+    Regex(SharedRegex),
 }
 
 impl CompiledMatcher {
-    fn try_new(pattern: &str) -> Result<Self> {
-        // Any pattern with `_`, `\`, or non-ASCII characters uses the
-        // pre-compiled Unicode regex matching Arrow's exact ILIKE semantics.
-        if !pattern.is_ascii() || pattern.as_bytes().iter().any(|&b| b == b'_' || b == b'\\') {
-            return Ok(Self {
-                kind: MatcherKind::Regex(compile_like_regex(pattern)?),
-            });
-        }
-
-        let has_leading = pattern.starts_with('%');
-        let has_trailing = pattern.ends_with('%');
-
-        if !has_leading && !has_trailing {
-            if pattern.as_bytes().contains(&b'%') {
-                return Ok(Self {
-                    kind: MatcherKind::Regex(compile_like_regex(pattern)?),
-                });
-            }
-            return Ok(Self {
-                kind: MatcherKind::AsciiExact(AsciiNeedle::new(pattern, pattern)),
-            });
-        }
-
-        let core = pattern.trim_start_matches('%').trim_end_matches('%');
-        if core.is_empty() {
+    fn try_new(pattern: &str, case_insensitive: bool) -> Result<Self> {
+        let shape = LikeShape::parse(pattern);
+        if shape.matches_everything() {
             return Ok(Self {
                 kind: MatcherKind::MatchAll,
             });
         }
-        if core.as_bytes().contains(&b'%') {
-            return Ok(Self {
-                kind: MatcherKind::Regex(compile_like_regex(pattern)?),
-            });
-        }
-        // Cap the first+last-byte ASCII contains scan to short needles so adversarial
-        // long `%...%` patterns stay linear-time via the pre-compiled regex engine.
-        if has_leading && has_trailing && core.len() > 64 {
-            return Ok(Self {
-                kind: MatcherKind::Regex(compile_like_regex(pattern)?),
-            });
+
+        if let Some(parts) = shape.literal_parts() {
+            if !case_insensitive {
+                return Ok(Self {
+                    kind: MatcherKind::LiteralChain(LiteralChain::new(
+                        shape.anchored_start,
+                        shape.anchored_end,
+                        &parts,
+                    )),
+                });
+            }
+            // One ASCII literal (possibly empty, possibly written with escapes)
+            // runs on the ASCII case-insensitive kernels.
+            if parts.len() <= 1 && parts.iter().all(|part| part.is_ascii()) {
+                let core = parts.first().map_or("", String::as_str);
+                let kind = match (shape.anchored_start, shape.anchored_end) {
+                    (true, true) => Some(MatcherKind::AsciiExact(AsciiNeedle::new(core, pattern))),
+                    (true, false) => Some(MatcherKind::AsciiStartsWith(AsciiNeedle::new(
+                        core, pattern,
+                    ))),
+                    (false, true) => {
+                        Some(MatcherKind::AsciiEndsWith(AsciiNeedle::new(core, pattern)))
+                    }
+                    // The first+last-byte contains scan is quadratic in the worst
+                    // case: long needles go behind a (truncated) prefilter instead.
+                    (false, false) if core.len() <= 64 => {
+                        Some(MatcherKind::AsciiContains(AsciiNeedle::new(core, pattern)))
+                    }
+                    (false, false) => None,
+                };
+                if let Some(kind) = kind {
+                    return Ok(Self { kind });
+                }
+            }
         }
 
-        let needle = AsciiNeedle::new(core, pattern);
-        let kind = match (has_leading, has_trailing) {
-            (true, true) => MatcherKind::AsciiContains(needle),
-            (false, true) => MatcherKind::AsciiStartsWith(needle),
-            (true, false) => MatcherKind::AsciiEndsWith(needle),
-            (false, false) => unreachable!(),
+        let regex = SharedRegex::new(compile_like_regex(pattern, case_insensitive)?);
+        let kind = match Prefilter::for_shape(&shape, case_insensitive) {
+            Some(prefilter) => MatcherKind::Prefiltered { prefilter, regex },
+            None => MatcherKind::Regex(regex),
         };
         Ok(Self { kind })
     }
@@ -637,7 +709,11 @@ impl CompiledMatcher {
             MatcherKind::AsciiStartsWith(needle) => needle.matches_starts_with(haystack),
             MatcherKind::AsciiEndsWith(needle) => needle.matches_ends_with(haystack),
             MatcherKind::AsciiContains(needle) => needle.matches_contains(haystack),
-            MatcherKind::Regex(regex) => Ok(regex.is_match(haystack)),
+            MatcherKind::LiteralChain(chain) => Ok(chain.is_match(haystack.as_bytes())),
+            MatcherKind::Prefiltered { prefilter, regex } => {
+                Ok(prefilter.may_match(haystack.as_bytes()) && regex.shared().is_match(haystack))
+            }
+            MatcherKind::Regex(regex) => Ok(regex.shared().is_match(haystack)),
         }
     }
 
@@ -659,8 +735,25 @@ impl CompiledMatcher {
                 Ok(BooleanArray::new(values, nulls))
             }
             MatcherKind::Regex(regex) => {
+                let values = regex.with_local(|regex| {
+                    eval_null_aware(len, nulls.as_ref(), |i| {
+                        regex.is_match(array.value(i)) != negated
+                    })
+                });
+                Ok(BooleanArray::new(values, nulls))
+            }
+            MatcherKind::Prefiltered { prefilter, regex } => {
+                let values = regex.with_local(|regex| {
+                    let mut eval = PrefilteredEval::new(prefilter, regex);
+                    eval_null_aware(len, nulls.as_ref(), |i| {
+                        eval.is_match(array.value(i)) != negated
+                    })
+                });
+                Ok(BooleanArray::new(values, nulls))
+            }
+            MatcherKind::LiteralChain(chain) => {
                 let values = eval_null_aware(len, nulls.as_ref(), |i| {
-                    regex.is_match(array.value(i)) != negated
+                    chain.is_match(array.value(i).as_bytes()) != negated
                 });
                 Ok(BooleanArray::new(values, nulls))
             }
@@ -730,8 +823,28 @@ impl CompiledMatcher {
                 Ok(BooleanArray::new(values, nulls))
             }
             MatcherKind::Regex(regex) => {
+                let mut memo = ViewMemo::new();
+                let values = regex.with_local(|regex| {
+                    eval_null_aware(len, nulls.as_ref(), |i| {
+                        memo.eval(views[i], || regex.is_match(array.value(i))) != negated
+                    })
+                });
+                Ok(BooleanArray::new(values, nulls))
+            }
+            MatcherKind::Prefiltered { prefilter, regex } => {
+                let mut memo = ViewMemo::new();
+                let values = regex.with_local(|regex| {
+                    let mut eval = PrefilteredEval::new(prefilter, regex);
+                    eval_null_aware(len, nulls.as_ref(), |i| {
+                        memo.eval(views[i], || eval.is_match(array.value(i))) != negated
+                    })
+                });
+                Ok(BooleanArray::new(values, nulls))
+            }
+            MatcherKind::LiteralChain(chain) => {
+                let mut memo = ViewMemo::new();
                 let values = eval_null_aware(len, nulls.as_ref(), |i| {
-                    regex.is_match(array.value(i)) != negated
+                    memo.eval(views[i], || chain.is_match(array.value(i).as_bytes())) != negated
                 });
                 Ok(BooleanArray::new(values, nulls))
             }
@@ -916,6 +1029,7 @@ impl CompiledMatcher {
             }
             MatcherKind::AsciiContains(needle) if !needle.needs_unicode_fallback => {
                 let needle_len = needle.lower.len();
+                let mut memo = ViewMemo::new();
                 let values = eval_null_aware(len, nulls.as_ref(), |i| {
                     let v = views[i];
                     let row_len = (v as u32) as usize;
@@ -925,7 +1039,7 @@ impl CompiledMatcher {
                         let vb = v.to_le_bytes();
                         needle.contains_ascii_ci(&vb[4..4 + row_len])
                     } else {
-                        needle.contains_ascii_ci(array.value(i).as_bytes())
+                        memo.eval(v, || needle.contains_ascii_ci(array.value(i).as_bytes()))
                     };
                     matched != negated
                 });
@@ -933,6 +1047,7 @@ impl CompiledMatcher {
             }
             MatcherKind::AsciiContains(needle) => {
                 let needle_len = needle.lower.len();
+                let mut memo = ViewMemo::new();
                 let values = eval_null_aware_result(len, nulls.as_ref(), |i| {
                     let v = views[i];
                     let row_len = (v as u32) as usize;
@@ -943,13 +1058,13 @@ impl CompiledMatcher {
                         let bytes = &vb[4..4 + row_len];
                         if needle.contains_ascii_ci(bytes) {
                             true
-                        } else if !has_unicode_ascii_fold_lead(bytes) {
+                        } else if !has_unicode_ascii_fold_partner(bytes) {
                             false
                         } else {
                             needle.fallback_regex()?.is_match(array.value(i))
                         }
                     } else {
-                        needle.matches_contains(array.value(i))?
+                        memo.try_eval(v, || needle.matches_contains(array.value(i)))?
                     };
                     Ok(matched != negated)
                 })?;
@@ -1127,7 +1242,7 @@ impl AsciiNeedle {
     #[cold]
     fn fallback_regex(&self) -> Result<&Regex> {
         self.fallback_regex
-            .get_or_try_init(|| compile_like_regex(&self.pattern))
+            .get_or_try_init(|| compile_like_regex(&self.pattern, true))
     }
 
     #[inline]
@@ -1216,7 +1331,10 @@ impl AsciiNeedle {
         if self.contains_ascii_ci(bytes) {
             return Ok(true);
         }
-        if !self.needs_unicode_fallback || !has_unicode_ascii_fold_lead(bytes) {
+        // The whole haystack is in view, so test for the two fold partners
+        // themselves rather than for their lead bytes: accented Latin, dashes,
+        // arrows or emoji share those lead bytes and are far more common.
+        if !self.needs_unicode_fallback || !has_unicode_ascii_fold_partner(bytes) {
             return Ok(false);
         }
         Ok(self.fallback_regex()?.is_match(haystack))
@@ -1658,9 +1776,9 @@ fn is_regex_meta_character(c: char) -> bool {
     )
 }
 
-/// Compiles an `ILIKE` pattern to a case-insensitive `Regex` matching
-/// `arrow_string::predicate::regex_like(..., true)` identically.
-fn compile_like_regex(pattern: &str) -> Result<Regex> {
+/// Compiles a `LIKE` / `ILIKE` pattern to the `Regex` that
+/// `arrow_string::predicate::regex_like(pattern, case_insensitive)` builds.
+fn compile_like_regex(pattern: &str, case_insensitive: bool) -> Result<Regex> {
     #[cfg(test)]
     {
         *REGEX_COMPILE_COUNTS.entry(pattern.to_owned()).or_insert(0) += 1;
@@ -1709,7 +1827,7 @@ fn compile_like_regex(pattern: &str) -> Result<Regex> {
     }
 
     RegexBuilder::new(&result)
-        .case_insensitive(true)
+        .case_insensitive(case_insensitive)
         .dot_matches_new_line(true)
         .build()
         .map_err(|e| {
@@ -2604,10 +2722,10 @@ mod tests {
 
     #[test]
     fn direct_matcher_handles_null_array_empty_and_match_all() {
-        let matcher = CompiledMatcher::try_new("%%").unwrap();
+        let matcher = CompiledMatcher::try_new("%%", true).unwrap();
         assert!(matches!(matcher.kind, MatcherKind::MatchAll));
 
-        let udf = CompiledILikeUdf::new("%%".to_owned(), false, Arc::new(matcher));
+        let udf = CompiledILikeUdf::new("%%".to_owned(), true, false, Arc::new(matcher));
         let null_arr = NullArray::new(4);
         let out = udf.eval_array(&null_arr).unwrap();
         assert_eq!(out.len(), 4);
@@ -2624,7 +2742,8 @@ mod tests {
         let negated = CompiledILikeUdf::new(
             "%%".to_owned(),
             true,
-            Arc::new(CompiledMatcher::try_new("%%").unwrap()),
+            true,
+            Arc::new(CompiledMatcher::try_new("%%", true).unwrap()),
         );
         let out = negated.eval_array(&mixed).unwrap();
         assert_eq!(
@@ -2639,13 +2758,15 @@ mod tests {
 
         let err_udf = CompiledILikeUdf::new(
             "%disk%".to_owned(),
+            true,
             false,
-            Arc::new(CompiledMatcher::try_new("%disk%").unwrap()),
+            Arc::new(CompiledMatcher::try_new("%disk%", true).unwrap()),
         );
         let not_err_udf = CompiledILikeUdf::new(
             "%disk%".to_owned(),
             true,
-            Arc::new(CompiledMatcher::try_new("%disk%").unwrap()),
+            true,
+            Arc::new(CompiledMatcher::try_new("%disk%", true).unwrap()),
         );
 
         let utf8 = StringArray::from(vec![
@@ -2840,13 +2961,14 @@ mod tests {
         ];
 
         for pattern in patterns {
-            let matcher = Arc::new(CompiledMatcher::try_new(pattern).unwrap());
+            let matcher = Arc::new(CompiledMatcher::try_new(pattern, true).unwrap());
             let pat_utf8 = StringArray::new_scalar(pattern);
             let pat_large = LargeStringArray::new_scalar(pattern);
             let pat_view = StringViewArray::new_scalar(pattern);
 
             for negated in [false, true] {
-                let udf = CompiledILikeUdf::new(pattern.to_owned(), negated, Arc::clone(&matcher));
+                let udf =
+                    CompiledILikeUdf::new(pattern.to_owned(), true, negated, Arc::clone(&matcher));
 
                 let expected_utf8 = if negated {
                     nilike(&utf8, &pat_utf8).unwrap()
@@ -2931,6 +3053,859 @@ mod tests {
                     collect_id_bool(&ctx_ref.sql(sql).await.unwrap().collect().await.unwrap());
                 assert_eq!(got, want, "3VL parity mismatch for {dt:?} sql={sql}");
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Escaped literals, case-sensitive LIKE, prefilter, per-thread regexes
+    // and the repeated-view memo.
+    // ---------------------------------------------------------------------
+
+    use datafusion::arrow::array::StringViewBuilder;
+    use datafusion::arrow::compute::kernels::comparison::{ilike, like, nilike, nlike};
+    use proptest::prelude::*;
+
+    /// What stock DataFusion computes for `haystacks [NOT] [I]LIKE pattern`.
+    fn arrow_like(
+        haystacks: &dyn Array,
+        pattern: &str,
+        case_insensitive: bool,
+        negated: bool,
+    ) -> BooleanArray {
+        let kernel = match (case_insensitive, negated) {
+            (false, false) => like,
+            (false, true) => nlike,
+            (true, false) => ilike,
+            (true, true) => nilike,
+        };
+        match haystacks.data_type() {
+            DataType::Utf8 => kernel(
+                haystacks.as_string::<i32>(),
+                &StringArray::new_scalar(pattern),
+            ),
+            DataType::LargeUtf8 => kernel(
+                haystacks.as_string::<i64>(),
+                &LargeStringArray::new_scalar(pattern),
+            ),
+            DataType::Utf8View => kernel(
+                haystacks.as_string_view(),
+                &StringViewArray::new_scalar(pattern),
+            ),
+            other => panic!("unexpected haystack type {other}"),
+        }
+        .unwrap()
+    }
+
+    fn compiled_like(
+        haystacks: &dyn Array,
+        pattern: &str,
+        case_insensitive: bool,
+        negated: bool,
+    ) -> BooleanArray {
+        let matcher = Arc::new(CompiledMatcher::try_new(pattern, case_insensitive).unwrap());
+        CompiledILikeUdf::new(pattern.to_owned(), case_insensitive, negated, matcher)
+            .eval_array(haystacks)
+            .unwrap()
+    }
+
+    /// Asserts the compiled matcher agrees with Arrow's kernels for every
+    /// string layout, both case modes and both polarities.
+    fn assert_matches_arrow(rows: &[Option<String>], pattern: &str) {
+        let refs: Vec<Option<&str>> = rows.iter().map(|r| r.as_deref()).collect();
+        let mut deduplicated = StringViewBuilder::new().with_deduplicate_strings();
+        for row in &refs {
+            deduplicated.append_option(*row);
+        }
+        let arrays: [(&str, ArrayRef); 4] = [
+            ("Utf8", Arc::new(StringArray::from(refs.clone()))),
+            ("LargeUtf8", Arc::new(LargeStringArray::from(refs.clone()))),
+            ("Utf8View", Arc::new(StringViewArray::from(refs.clone()))),
+            ("Utf8View(dedup)", Arc::new(deduplicated.finish())),
+        ];
+        for (layout, array) in &arrays {
+            for case_insensitive in [false, true] {
+                for negated in [false, true] {
+                    let want = arrow_like(array.as_ref(), pattern, case_insensitive, negated);
+                    let got = compiled_like(array.as_ref(), pattern, case_insensitive, negated);
+                    assert_eq!(
+                        got, want,
+                        "{layout} pattern={pattern:?} case_insensitive={case_insensitive} \
+                         negated={negated} rows={rows:?}"
+                    );
+                }
+            }
+        }
+        // Scalar evaluation takes a separate code path.
+        for case_insensitive in [false, true] {
+            let matcher = CompiledMatcher::try_new(pattern, case_insensitive).unwrap();
+            let want = arrow_like(
+                &StringArray::from(refs.clone()),
+                pattern,
+                case_insensitive,
+                false,
+            );
+            for (i, row) in refs.iter().enumerate() {
+                if let Some(row) = row {
+                    assert_eq!(
+                        matcher.is_match(row).unwrap(),
+                        want.value(i),
+                        "scalar pattern={pattern:?} case_insensitive={case_insensitive} row={row:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Patterns covering every matcher kind in both case modes.
+    const LIKE_PATTERNS: &[&str] = &[
+        // literal-only with escapes
+        r"%done\_now%",
+        r"%100\%%",
+        r"%end\\%",
+        r"%\\end",
+        r"a\",
+        r"\%",
+        r"\_",
+        r"%\%\_\\%",
+        r"status\_ok",
+        r"status\_ok%",
+        r"%status\_ok",
+        r"%status\_ok%",
+        // several fragments
+        "%err%xyz%",
+        "%long%suffix%",
+        "err%xyz",
+        "%err%xyz",
+        "err%xyz%",
+        "e%r%r%o%r",
+        "%a%a%",
+        "a%a",
+        "%ab%b",
+        "%%a%%b%%",
+        "%disk%kelvin%",
+        // `_` wildcards
+        "e_ror",
+        "%e_r%",
+        "%needle_994821%",
+        "%status_ok%",
+        "_",
+        "__",
+        "%_",
+        "_%",
+        "%_%",
+        "%___%",
+        "_rror",
+        "%a_\u{00E9}%",
+        "%\u{65E5}_\u{8A9E}%",
+        "%line_two%",
+        // plain shapes
+        "",
+        "%",
+        "%%",
+        "error",
+        "%error%",
+        "error%",
+        "%error",
+        "%k%",
+        "%s%",
+        "%disk%",
+        "%long-needle-over-twelve-bytes%",
+        // non-ASCII literals
+        "%caf\u{00E9}%",
+        "%\u{212A}%",
+        "%\u{017F}%",
+        "\u{00FC}ber%",
+        "%\u{1F680}",
+        // regex metacharacters must stay literal
+        "%a.b+c*%",
+        "%[%",
+        "%(x)|y%",
+        "%^$%",
+        "%.%",
+        "%.*%",
+    ];
+
+    fn like_corpus() -> Vec<Option<String>> {
+        let mut rows = corpus_values();
+        for extra in [
+            "done_now",
+            "doneXnow",
+            "all done_now here, more than twelve bytes",
+            "100% sure",
+            "100 percent",
+            r"path\end",
+            r"path\\end",
+            r"\end",
+            r"a\",
+            "%",
+            "_",
+            r"%_\",
+            "status_ok",
+            "statusXok",
+            "STATUS_OK and more text to leave the inline view",
+            "an error then xyz, in that order, long enough",
+            "xyz before err",
+            "errxyz",
+            "err",
+            "error",
+            "eror",
+            "e\u{00E9}ror",
+            "e\nror",
+            "aba",
+            "ab",
+            "abb",
+            "a",
+            "aa",
+            "needle_994821",
+            "needle-994821",
+            "needle\u{00E9}994821",
+            "needle994821",
+            "xx needle\n994821 yy across a newline, long row",
+            "disk then kelvin",
+            "DISK then \u{212A}elvin",
+            "di\u{017F}k then kelvin",
+            "kelvin then disk",
+            "a_\u{00E9}",
+            "a\u{00E9}\u{00E9}",
+            "\u{65E5}\u{672C}\u{8A9E}",
+            "line\ntwo",
+            "a.b+c*",
+            "aXb+c*",
+            "(x)|y",
+            "^$",
+            ".*",
+            "\u{00DC}BER alles",
+            "caf\u{00C9} au lait, a longer row with an accent",
+        ] {
+            rows.push(Some(extra.to_owned()));
+        }
+        rows
+    }
+
+    #[test]
+    fn compiled_matcher_agrees_with_arrow_for_every_pattern_class() {
+        let rows = like_corpus();
+        for pattern in LIKE_PATTERNS {
+            assert_matches_arrow(&rows, pattern);
+        }
+    }
+
+    #[test]
+    fn patterns_are_classified_onto_the_expected_kernels() {
+        let kind = |pattern: &str, ci: bool| CompiledMatcher::try_new(pattern, ci).unwrap().kind;
+
+        // Escaped literals are plain literals: no regex is ever compiled for them.
+        for (pattern, core) in [
+            (r"%needle\_994821%", "needle_994821"),
+            (r"%100\%%", "100%"),
+            (r"%c:\\tmp\\a\_b%", r"c:\tmp\a_b"),
+        ] {
+            let before = regex_compile_count(pattern);
+            match kind(pattern, true) {
+                MatcherKind::AsciiContains(needle) => {
+                    assert_eq!(&*needle.lower, core.as_bytes(), "{pattern}")
+                }
+                other => panic!("{pattern}: expected AsciiContains, got {other:?}"),
+            }
+            assert!(matches!(kind(pattern, false), MatcherKind::LiteralChain(_)));
+            assert_eq!(regex_compile_count(pattern), before, "{pattern}");
+        }
+        assert!(matches!(
+            kind(r"status\_ok", true),
+            MatcherKind::AsciiExact(_)
+        ));
+        assert!(matches!(
+            kind(r"status\_ok%", true),
+            MatcherKind::AsciiStartsWith(_)
+        ));
+        assert!(matches!(
+            kind(r"%status\_ok", true),
+            MatcherKind::AsciiEndsWith(_)
+        ));
+        assert!(matches!(kind("%a%b%", false), MatcherKind::LiteralChain(_)));
+        assert!(matches!(
+            kind("%caf\u{00E9} au lait%", false),
+            MatcherKind::LiteralChain(_)
+        ));
+        assert!(matches!(
+            kind("%caf\u{00E9}%", false),
+            MatcherKind::LiteralChain(_)
+        ));
+
+        // `_`, several case-insensitive fragments and non-ASCII ILIKE keep the
+        // exact regex, behind the longest literal run.
+        for (pattern, ci, run) in [
+            ("%needle_994821%", false, "needle"),
+            ("%needle_994821%", true, "needle"),
+            ("%ab_994821%", false, "994821"),
+            ("%connection%peer%", true, "connection"),
+            ("%caf\u{00E9} au lait%", true, " au lait"),
+        ] {
+            match kind(pattern, ci) {
+                MatcherKind::Prefiltered {
+                    prefilter: Prefilter::Bytes(finder),
+                    ..
+                } => assert_eq!(finder.needle(), run.as_bytes(), "{pattern}"),
+                MatcherKind::Prefiltered {
+                    prefilter: Prefilter::AsciiCi(needle),
+                    ..
+                } => assert_eq!(
+                    &*needle.lower,
+                    run.to_ascii_lowercase().as_bytes(),
+                    "{pattern}"
+                ),
+                other => panic!("{pattern}: expected Prefiltered, got {other:?}"),
+            }
+        }
+        // A long case-insensitive literal keeps a 64-byte prefilter.
+        let long = format!("%{}%", "abcdefgh".repeat(12));
+        match kind(&long, true) {
+            MatcherKind::Prefiltered {
+                prefilter: Prefilter::AsciiCi(needle),
+                ..
+            } => assert_eq!(needle.lower.len(), 64),
+            other => panic!("expected Prefiltered, got {other:?}"),
+        }
+        // Nothing literal enough to filter on.
+        for pattern in ["%_%", "%a_b%", "__", "%\u{00E9}_\u{00E9}%"] {
+            assert!(
+                matches!(kind(pattern, true), MatcherKind::Regex(_)),
+                "{pattern}"
+            );
+        }
+        assert!(matches!(kind("%a_b%", false), MatcherKind::Regex(_)));
+        assert!(matches!(kind("%%", false), MatcherKind::MatchAll));
+    }
+
+    #[test]
+    fn only_wildcard_led_regex_class_case_sensitive_patterns_are_rewritten() {
+        for pattern in [
+            "%needle_994821%",
+            r"%needle\_994821%",
+            "%connection%peer%",
+            "%a%b",
+            "_rror",
+            "_",
+            r"%\%",
+        ] {
+            assert!(case_sensitive_like_is_rewritable(pattern), "{pattern}");
+        }
+        for pattern in [
+            // Arrow's own regex-free kernels.
+            "",
+            "error",
+            "%error%",
+            "%error",
+            "error%",
+            "%",
+            "%%",
+            // A constant prefix: the shape DataFusion prunes row groups with.
+            "err%xyz",
+            "err_r",
+            r"status\_ok%",
+            r"a\%%b",
+        ] {
+            assert!(!case_sensitive_like_is_rewritable(pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn fold_partner_scan_finds_only_kelvin_sign_and_long_s() {
+        assert!(has_unicode_ascii_fold_partner("x\u{212A}".as_bytes()));
+        assert!(has_unicode_ascii_fold_partner("\u{017F}x".as_bytes()));
+        assert!(has_unicode_ascii_fold_partner(
+            "\u{2014}\u{0141}\u{2705} then \u{212A}".as_bytes()
+        ));
+        // Same lead bytes (0xE2 / 0xC5), different characters.
+        for other in [
+            "",
+            "plain",
+            "\u{2014}",
+            "\u{2705}",
+            "\u{0141}ukasz",
+            "\u{212B}",
+            "\u{017E}",
+        ] {
+            assert!(
+                !has_unicode_ascii_fold_partner(other.as_bytes()),
+                "{other:?}"
+            );
+        }
+        // Every scalar value: exactly the two partners are reported.
+        let mut buf = [0u8; 4];
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            assert_eq!(
+                has_unicode_ascii_fold_partner(c.encode_utf8(&mut buf).as_bytes()),
+                c == '\u{212A}' || c == '\u{017F}',
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn prefilter_bypass_and_view_memo_keep_results_exact_on_large_batches() {
+        // More rows than the prefilter probe (1024) and many memo windows (128),
+        // with three regimes: the literal run is everywhere, nowhere, and mixed.
+        let mut rows: Vec<Option<String>> = Vec::new();
+        for i in 0..6000usize {
+            rows.push(match i % 7 {
+                0 => None,
+                1 => Some(format!(
+                    "needle_994821 seq={i} with the needle and the id present"
+                )),
+                2 => Some(format!(
+                    "needle-994821 seq={i} decoy, still has both literal runs"
+                )),
+                3 => Some(format!("needle only, without the number, row {i}")),
+                4 => Some(format!("994821 only, row number {i}, no first fragment")),
+                5 => Some("a repeated base message without either run".to_owned()),
+                _ => Some(format!(
+                    "N\u{00C9}EDLE_994821 mixed case and accent, row {i}"
+                )),
+            });
+        }
+        for pattern in [
+            "%needle_994821%",
+            "%needle_99482_%",
+            "%needle%994821%",
+            "%row%",
+            "%e%",
+            "%_e%",
+            "%zzz_zzz%",
+            r"%needle\_994821%",
+        ] {
+            assert_matches_arrow(&rows, pattern);
+        }
+        // Dictionary-like batches: few distinct values, each repeated many times.
+        let repeated: Vec<Option<String>> = (0..5000usize)
+            .map(|i| rows[(i * 31) % 40].clone())
+            .collect();
+        for pattern in ["%needle_994821%", "%needle%seq%", "%ROW%", r"%needle\_9%"] {
+            assert_matches_arrow(&repeated, pattern);
+        }
+    }
+
+    #[test]
+    fn view_memo_reuses_results_and_switches_off_without_repeats() {
+        use like_kernels::ViewMemo;
+
+        // Repeats: the predicate runs once per distinct view.
+        let mut memo = ViewMemo::new();
+        let mut calls = 0;
+        for round in 0..1000u32 {
+            for view in [1u128, 2, 3, u128::MAX] {
+                let got = memo.eval(view, || {
+                    calls += 1;
+                    view % 2 == 0
+                });
+                assert_eq!(got, view % 2 == 0, "round {round} view {view}");
+            }
+        }
+        assert_eq!(calls, 4);
+
+        // No repeats: after the first window every lookup goes straight through.
+        let mut memo = ViewMemo::new();
+        let mut calls = 0;
+        for view in 0..10_000u128 {
+            assert!(memo.eval(view << 64 | view, || {
+                calls += 1;
+                true
+            }));
+        }
+        assert_eq!(calls, 10_000);
+        // Once off, a repeated view is evaluated again rather than remembered.
+        let mut calls = 0;
+        for _ in 0..3 {
+            memo.eval(7, || {
+                calls += 1;
+                false
+            });
+        }
+        assert_eq!(calls, 3);
+
+        // Colliding views never return each other's answer.
+        let mut memo = ViewMemo::new();
+        for view in 0..100_000u128 {
+            let want = view % 3 == 0;
+            assert_eq!(
+                memo.eval(view % 257, || (view % 257) % 3 == 0),
+                (view % 257) % 3 == 0
+            );
+            assert_eq!(memo.eval(view, || want), want);
+        }
+
+        // A failed predicate is reported and not remembered as a result.
+        let mut memo = ViewMemo::new();
+        assert_eq!(memo.try_eval(9, || Err::<bool, &str>("boom")), Err("boom"));
+        assert_eq!(memo.try_eval(9, || Ok::<bool, &str>(true)), Ok(true));
+    }
+
+    #[test]
+    fn regexes_are_cloned_per_thread_and_survive_eviction() {
+        let rows: Vec<Option<String>> = (0..300)
+            .map(|i| Some(format!("row {i} a{}b tail text beyond inline", i % 10)))
+            .collect();
+        let refs: Vec<Option<&str>> = rows.iter().map(|r| r.as_deref()).collect();
+        let array = Arc::new(StringViewArray::from(refs));
+        // More regex-only patterns than a thread keeps clones for, interleaved.
+        let patterns: Vec<String> = (0..10).map(|d| format!("%a_b%{d}%")).collect();
+        let matchers: Vec<Arc<CompiledMatcher>> = patterns
+            .iter()
+            .map(|p| Arc::new(CompiledMatcher::try_new(p, false).unwrap()))
+            .collect();
+        let want: Vec<BooleanArray> = patterns
+            .iter()
+            .map(|p| arrow_like(array.as_ref(), p, false, false))
+            .collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for round in 0..20 {
+                        for (i, pattern) in patterns.iter().enumerate() {
+                            let udf = CompiledILikeUdf::new(
+                                pattern.clone(),
+                                false,
+                                false,
+                                Arc::clone(&matchers[i]),
+                            );
+                            assert_eq!(
+                                udf.eval_array(array.as_ref()).unwrap(),
+                                want[i],
+                                "{pattern} round {round}"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn regex_free_kernels_allocate_only_their_result() {
+        let rows: Vec<Option<String>> = (0..20_000usize)
+            .map(|i| {
+                Some(format!(
+                    "GET /api/v2/orders/{i} completed status_ok=true shard={}",
+                    i % 16
+                ))
+            })
+            .collect();
+        let refs: Vec<Option<&str>> = rows.iter().map(|r| r.as_deref()).collect();
+        let array = StringViewArray::from(refs);
+        // One bit per row, rounded up to Arrow's 64-byte buffer granularity.
+        let result_bytes = 20_000 / 8 + 64;
+        for (pattern, case_insensitive) in [
+            (r"%status\_ok%", false),
+            (r"%status\_ok%", true),
+            ("%orders%shard%", false),
+            ("%orders_1%", false),
+            ("%Orders_1%", true),
+        ] {
+            let matcher = Arc::new(CompiledMatcher::try_new(pattern, case_insensitive).unwrap());
+            let udf = CompiledILikeUdf::new(pattern.to_owned(), case_insensitive, false, matcher);
+            // The first call on a thread may clone a regex into the thread-local cache.
+            drop(udf.eval_array(&array).unwrap());
+            let ((), allocated) = parseable_test_util::measure(|| {
+                drop(udf.eval_array(&array).unwrap());
+            });
+            assert!(
+                allocated.peak <= result_bytes + 1024 && allocated.retained == 0,
+                "{pattern} case_insensitive={case_insensitive}: {allocated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_chain_and_prefilter_scale_linearly_on_adversarial_input() {
+        // Many near-misses of every fragment: work must stay proportional to the
+        // haystack, not to haystack x needle.
+        let elapsed = |n: usize| {
+            let haystack = "ab".repeat(n);
+            let pattern = format!("%{}c%{}c%", "ab".repeat(16), "ab".repeat(16));
+            let chain = CompiledMatcher::try_new(&pattern, false).unwrap();
+            let ci = CompiledMatcher::try_new(&format!("%{}_c%", "ab".repeat(40)), true).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                assert!(!chain.is_match(&haystack).unwrap());
+                assert!(!ci.is_match(&haystack).unwrap());
+            }
+            start.elapsed()
+        };
+        let _warm = elapsed(1_000);
+        let (small, large) = (elapsed(2_000), elapsed(40_000));
+        // 20x the input: allow 60x before calling it quadratic (400x).
+        assert!(
+            large <= small * 60 + std::time::Duration::from_millis(20),
+            "superlinear scaling: {small:?} -> {large:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn differential_case_sensitive_like_matches_native_datafusion() {
+        let types = [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+        ];
+        for dt in &types {
+            let (schema, batches) = build_batches_for_type(dt);
+            let native_ctx = make_session(false, 16);
+            let opt_ctx = make_session(true, 16);
+            for ctx in [&native_ctx, &opt_ctx] {
+                ctx.register_table(
+                    "t",
+                    Arc::new(
+                        MemTable::try_new(Arc::clone(&schema), vec![batches.clone()]).unwrap(),
+                    ),
+                )
+                .unwrap();
+            }
+            for pattern in LIKE_PATTERNS {
+                let sql_lit = pattern.replace('\'', "''");
+                for op in ["LIKE", "NOT LIKE", "ILIKE", "NOT ILIKE"] {
+                    for escape in ["", r" ESCAPE '\'"] {
+                        let proj_sql = format!("SELECT id, s {op} '{sql_lit}'{escape} FROM t");
+                        let native_df = native_ctx.sql(&proj_sql).await.unwrap();
+                        let opt_df = opt_ctx.sql(&proj_sql).await.unwrap();
+                        assert_eq!(
+                            native_df.schema().fields(),
+                            opt_df.schema().fields(),
+                            "schema mismatch for {dt:?} / `{proj_sql}`"
+                        );
+                        assert_eq!(
+                            collect_id_bool(&native_df.collect().await.unwrap()),
+                            collect_id_bool(&opt_df.collect().await.unwrap()),
+                            "projection mismatch for {dt:?} / `{proj_sql}`"
+                        );
+
+                        let where_sql =
+                            format!("SELECT id FROM t WHERE s {op} '{sql_lit}'{escape}");
+                        let native_ids = collect_ids(
+                            &native_ctx
+                                .sql(&where_sql)
+                                .await
+                                .unwrap()
+                                .collect()
+                                .await
+                                .unwrap(),
+                        );
+                        let opt_ids = collect_ids(
+                            &opt_ctx
+                                .sql(&where_sql)
+                                .await
+                                .unwrap()
+                                .collect()
+                                .await
+                                .unwrap(),
+                        );
+                        assert_eq!(
+                            native_ids, opt_ids,
+                            "filter mismatch for {dt:?} / `{where_sql}`"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn case_sensitive_rewrite_keeps_prunable_and_fast_shapes_on_the_stock_path() {
+        let (schema, batches) = build_batches_for_type(&DataType::Utf8View);
+        let ctx = make_session(true, 16);
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(schema, vec![batches]).unwrap()),
+        )
+        .unwrap();
+        let explain = |sql: String| {
+            let ctx = ctx.clone();
+            async move {
+                datafusion::arrow::util::pretty::pretty_format_batches(
+                    &ctx.sql(&format!("EXPLAIN {sql}"))
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap(),
+                )
+                .unwrap()
+                .to_string()
+            }
+        };
+
+        for (pattern, udf) in [
+            ("%needle_994821%", "compiled_like("),
+            (r"%needle\_994821%", "compiled_like("),
+            ("%connection%peer%", "compiled_like("),
+            ("_rror", "compiled_like("),
+        ] {
+            let plan = explain(format!("SELECT id FROM t WHERE s LIKE '{pattern}'")).await;
+            assert!(plan.contains(udf), "{pattern} should be rewritten:\n{plan}");
+            let plan = explain(format!("SELECT id FROM t WHERE s NOT LIKE '{pattern}'")).await;
+            assert!(
+                plan.contains("compiled_not_like("),
+                "NOT LIKE {pattern} should be rewritten:\n{plan}"
+            );
+        }
+        for pattern in [
+            "err%",
+            "err%xyz",
+            "err_r%",
+            r"status\_ok%",
+            "%error%",
+            "%error",
+        ] {
+            let plan = explain(format!("SELECT id FROM t WHERE s LIKE '{pattern}'")).await;
+            assert!(
+                !plan.contains("compiled_"),
+                "{pattern} must stay a stock LIKE:\n{plan}"
+            );
+        }
+    }
+
+    fn pattern_strategy() -> impl Strategy<Value = String> {
+        let atom = prop_oneof![
+            8 => prop::sample::select(vec![
+                "a", "b", "A", "B", "k", "K", "s", "S", "e", "x", "1", "9", " ", "-", ".", "*",
+                "(", "[", "^", "$", "|", "+", "?", "{", "}", "'",
+            ])
+            .prop_map(str::to_owned),
+            5 => Just("%".to_owned()),
+            3 => Just("_".to_owned()),
+            1 => Just(r"\".to_owned()),
+            1 => Just(r"\%".to_owned()),
+            1 => Just(r"\_".to_owned()),
+            1 => Just(r"\\".to_owned()),
+            2 => prop::sample::select(vec![
+                "\u{212A}", "\u{017F}", "\u{00E9}", "\u{00C9}", "\u{65E5}", "\n", "\u{00DF}",
+                "\u{0130}", "\u{0131}", "\u{1F680}", "\u{0141}", "\u{2014}", "\0",
+            ])
+            .prop_map(str::to_owned),
+        ];
+        prop::collection::vec(atom, 0..10).prop_map(|atoms| atoms.concat())
+    }
+
+    fn haystack_strategy() -> impl Strategy<Value = Option<String>> {
+        let atom = prop::sample::select(vec![
+            "a",
+            "b",
+            "A",
+            "B",
+            "k",
+            "K",
+            "s",
+            "S",
+            "e",
+            "x",
+            "1",
+            "9",
+            " ",
+            "-",
+            ".",
+            "*",
+            "(",
+            "[",
+            "^",
+            "$",
+            "|",
+            "+",
+            "?",
+            "{",
+            "}",
+            "'",
+            "%",
+            "_",
+            "\\",
+            "\u{212A}",
+            "\u{017F}",
+            "\u{00E9}",
+            "\u{00C9}",
+            "\u{65E5}",
+            "\n",
+            "\u{00DF}",
+            "\u{0130}",
+            "\u{0131}",
+            "\u{1F680}",
+            "\u{0141}",
+            "\u{2014}",
+            "\0",
+        ]);
+        prop_oneof![
+            1 => Just(None),
+            12 => prop::collection::vec(atom, 0..24).prop_map(|atoms| Some(atoms.concat())),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(600))]
+
+        /// Random patterns over wildcards, escapes, regex metacharacters and the
+        /// case-folding edge characters, against random haystacks.
+        #[test]
+        fn compiled_matcher_agrees_with_arrow_on_random_patterns(
+            pattern in pattern_strategy(),
+            rows in prop::collection::vec(haystack_strategy(), 1..40),
+        ) {
+            assert_matches_arrow(&rows, &pattern);
+        }
+
+        /// The pattern is cut out of a haystack (then partly replaced by
+        /// wildcards), so matches are common, and rows repeat, so the memo and
+        /// the prefilter bypass both engage.
+        #[test]
+        fn compiled_matcher_agrees_with_arrow_on_patterns_derived_from_rows(
+            pool in prop::collection::vec(haystack_strategy(), 1..8),
+            picks in prop::collection::vec(any::<prop::sample::Index>(), 1..400),
+            cut in any::<(prop::sample::Index, prop::sample::Index)>(),
+            edits in prop::collection::vec((any::<prop::sample::Index>(), 0..4u8), 0..4),
+            lead in any::<bool>(),
+            trail in any::<bool>(),
+        ) {
+            let rows: Vec<Option<String>> =
+                picks.iter().map(|pick| pool[pick.index(pool.len())].clone()).collect();
+            let source: Vec<char> = pool
+                .iter()
+                .flatten()
+                .max_by_key(|row| row.len())
+                .map(|row| row.chars().collect())
+                .unwrap_or_default();
+            let (from, to) = if source.is_empty() {
+                (0, 0)
+            } else {
+                let (a, b) = (cut.0.index(source.len() + 1), cut.1.index(source.len() + 1));
+                (a.min(b), a.max(b))
+            };
+            // Escape the slice so it is literal, then punch wildcards into it.
+            let mut atoms: Vec<String> = source[from..to]
+                .iter()
+                .map(|c| match c {
+                    '%' | '_' | '\\' => format!("\\{c}"),
+                    c => c.to_string(),
+                })
+                .collect();
+            for (at, edit) in &edits {
+                if atoms.is_empty() {
+                    break;
+                }
+                let at = at.index(atoms.len());
+                match edit {
+                    0 => atoms[at] = "_".to_owned(),
+                    1 => atoms[at] = "%".to_owned(),
+                    2 => atoms.insert(at, "%".to_owned()),
+                    _ => atoms[at] = atoms[at].to_uppercase(),
+                }
+            }
+            let pattern = format!(
+                "{}{}{}",
+                if lead { "%" } else { "" },
+                atoms.concat(),
+                if trail { "%" } else { "" }
+            );
+            assert_matches_arrow(&rows, &pattern);
         }
     }
 
