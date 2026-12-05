@@ -823,28 +823,25 @@ impl CompiledMatcher {
                 Ok(BooleanArray::new(values, nulls))
             }
             MatcherKind::Regex(regex) => {
-                let mut memo = ViewMemo::new();
                 let values = regex.with_local(|regex| {
-                    eval_null_aware(len, nulls.as_ref(), |i| {
-                        memo.eval(views[i], || regex.is_match(array.value(i))) != negated
+                    eval_views(views, nulls.as_ref(), negated, |i| {
+                        regex.is_match(array.value(i))
                     })
                 });
                 Ok(BooleanArray::new(values, nulls))
             }
             MatcherKind::Prefiltered { prefilter, regex } => {
-                let mut memo = ViewMemo::new();
                 let values = regex.with_local(|regex| {
                     let mut eval = PrefilteredEval::new(prefilter, regex);
-                    eval_null_aware(len, nulls.as_ref(), |i| {
-                        memo.eval(views[i], || eval.is_match(array.value(i))) != negated
+                    eval_views(views, nulls.as_ref(), negated, |i| {
+                        eval.is_match(array.value(i))
                     })
                 });
                 Ok(BooleanArray::new(values, nulls))
             }
             MatcherKind::LiteralChain(chain) => {
-                let mut memo = ViewMemo::new();
-                let values = eval_null_aware(len, nulls.as_ref(), |i| {
-                    memo.eval(views[i], || chain.is_match(array.value(i).as_bytes())) != negated
+                let values = eval_views(views, nulls.as_ref(), negated, |i| {
+                    chain.is_match(array.value(i).as_bytes())
                 });
                 Ok(BooleanArray::new(values, nulls))
             }
@@ -1029,29 +1026,26 @@ impl CompiledMatcher {
             }
             MatcherKind::AsciiContains(needle) if !needle.needs_unicode_fallback => {
                 let needle_len = needle.lower.len();
-                let mut memo = ViewMemo::new();
-                let values = eval_null_aware(len, nulls.as_ref(), |i| {
+                let values = eval_views(views, nulls.as_ref(), negated, |i| {
                     let v = views[i];
                     let row_len = (v as u32) as usize;
-                    let matched = if row_len < needle_len {
+                    if row_len < needle_len {
                         false
                     } else if row_len <= 12 {
                         let vb = v.to_le_bytes();
                         needle.contains_ascii_ci(&vb[4..4 + row_len])
                     } else {
-                        memo.eval(v, || needle.contains_ascii_ci(array.value(i).as_bytes()))
-                    };
-                    matched != negated
+                        needle.contains_ascii_ci(array.value(i).as_bytes())
+                    }
                 });
                 Ok(BooleanArray::new(values, nulls))
             }
             MatcherKind::AsciiContains(needle) => {
                 let needle_len = needle.lower.len();
-                let mut memo = ViewMemo::new();
-                let values = eval_null_aware_result(len, nulls.as_ref(), |i| {
+                let values = try_eval_views(views, nulls.as_ref(), negated, |i| {
                     let v = views[i];
                     let row_len = (v as u32) as usize;
-                    let matched = if row_len < needle_len {
+                    Ok(if row_len < needle_len {
                         false
                     } else if row_len <= 12 {
                         let vb = v.to_le_bytes();
@@ -1064,9 +1058,8 @@ impl CompiledMatcher {
                             needle.fallback_regex()?.is_match(array.value(i))
                         }
                     } else {
-                        memo.try_eval(v, || needle.matches_contains(array.value(i)))?
-                    };
-                    Ok(matched != negated)
+                        needle.matches_contains(array.value(i))?
+                    })
                 })?;
                 Ok(BooleanArray::new(values, nulls))
             }
@@ -1084,6 +1077,41 @@ fn eval_null_aware(
         BooleanBuffer::collect_bool(len, |i| nb.is_valid(i) && f(i))
     } else {
         BooleanBuffer::collect_bool(len, f)
+    }
+}
+
+/// Evaluates `row` for every non-null slot of a `StringViewArray` and applies
+/// `negated`. When the batch's views repeat (dictionary-encoded pages), each
+/// distinct view is evaluated once per [`ViewMemo`] slot lifetime; otherwise
+/// this is exactly [`eval_null_aware`].
+#[inline]
+fn eval_views(
+    views: &[u128],
+    nulls: Option<&datafusion::arrow::buffer::NullBuffer>,
+    negated: bool,
+    mut row: impl FnMut(usize) -> bool,
+) -> BooleanBuffer {
+    match ViewMemo::for_views(views) {
+        None => eval_null_aware(views.len(), nulls, |i| row(i) != negated),
+        Some(mut memo) => eval_null_aware(views.len(), nulls, |i| {
+            memo.eval(views[i], || row(i)) != negated
+        }),
+    }
+}
+
+/// Fallible [`eval_views`].
+#[inline]
+fn try_eval_views(
+    views: &[u128],
+    nulls: Option<&datafusion::arrow::buffer::NullBuffer>,
+    negated: bool,
+    mut row: impl FnMut(usize) -> Result<bool>,
+) -> Result<BooleanBuffer> {
+    match ViewMemo::for_views(views) {
+        None => eval_null_aware_result(views.len(), nulls, |i| Ok(row(i)? != negated)),
+        Some(mut memo) => eval_null_aware_result(views.len(), nulls, |i| {
+            Ok(memo.try_eval(views[i], || row(i))? != negated)
+        }),
     }
 }
 
@@ -3486,29 +3514,54 @@ mod tests {
         }
     }
 
+    /// An out-of-line view: 100 bytes at `offset` of buffer 0.
+    fn long_view(offset: u32) -> u128 {
+        100 | (u128::from(offset) << 96)
+    }
+
     #[test]
     fn view_memo_reuses_results_and_switches_off_without_repeats() {
-        use like_kernels::ViewMemo;
-
-        // Repeats: the predicate runs once per distinct view.
+        // A repeated view: the predicate runs once.
         let mut memo = ViewMemo::new();
         let mut calls = 0;
+        for _ in 0..1000 {
+            assert!(memo.eval(long_view(77), || {
+                calls += 1;
+                true
+            }));
+        }
+        assert_eq!(calls, 1);
+        // Several repeated views: each answer is its own (two views may share
+        // a slot and evict each other, which costs calls but never correctness).
+        let mut calls = 0;
         for round in 0..1000u32 {
-            for view in [1u128, 2, 3, u128::MAX] {
-                let got = memo.eval(view, || {
+            for offset in [1u32, 2, 3, u32::MAX] {
+                let got = memo.eval(long_view(offset), || {
                     calls += 1;
-                    view % 2 == 0
+                    offset % 2 == 0
                 });
-                assert_eq!(got, view % 2 == 0, "round {round} view {view}");
+                assert_eq!(got, offset % 2 == 0, "round {round} offset {offset}");
             }
         }
-        assert_eq!(calls, 4);
+        assert!((4..=4000).contains(&calls));
+
+        // Inline views (the string is in the view) always run the predicate.
+        let mut calls = 0;
+        for _ in 0..10 {
+            for len in 0..=12u128 {
+                memo.eval(len | (0xABCD << 32), || {
+                    calls += 1;
+                    true
+                });
+            }
+        }
+        assert_eq!(calls, 130);
 
         // No repeats: after the first window every lookup goes straight through.
         let mut memo = ViewMemo::new();
         let mut calls = 0;
-        for view in 0..10_000u128 {
-            assert!(memo.eval(view << 64 | view, || {
+        for offset in 0..10_000u32 {
+            assert!(memo.eval(long_view(offset), || {
                 calls += 1;
                 true
             }));
@@ -3517,7 +3570,7 @@ mod tests {
         // Once off, a repeated view is evaluated again rather than remembered.
         let mut calls = 0;
         for _ in 0..3 {
-            memo.eval(7, || {
+            memo.eval(long_view(7), || {
                 calls += 1;
                 false
             });
@@ -3526,19 +3579,93 @@ mod tests {
 
         // Colliding views never return each other's answer.
         let mut memo = ViewMemo::new();
-        for view in 0..100_000u128 {
-            let want = view % 3 == 0;
+        for offset in 0..100_000u32 {
+            let small = offset % 257;
             assert_eq!(
-                memo.eval(view % 257, || (view % 257) % 3 == 0),
-                (view % 257) % 3 == 0
+                memo.eval(long_view(small), || small % 3 == 0),
+                small % 3 == 0
             );
-            assert_eq!(memo.eval(view, || want), want);
+            assert_eq!(
+                memo.eval(long_view(offset), || offset % 3 == 0),
+                offset % 3 == 0
+            );
         }
 
         // A failed predicate is reported and not remembered as a result.
         let mut memo = ViewMemo::new();
-        assert_eq!(memo.try_eval(9, || Err::<bool, &str>("boom")), Err("boom"));
-        assert_eq!(memo.try_eval(9, || Ok::<bool, &str>(true)), Ok(true));
+        assert_eq!(
+            memo.try_eval(long_view(9), || Err::<bool, &str>("boom")),
+            Err("boom")
+        );
+        assert_eq!(
+            memo.try_eval(long_view(9), || Ok::<bool, &str>(true)),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn view_memo_is_only_handed_out_for_batches_with_repeated_views() {
+        let distinct: Vec<u128> = (0..2000).map(long_view).collect();
+        assert!(ViewMemo::for_views(&distinct).is_none());
+        let repeated: Vec<u128> = (0..2000).map(|i| long_view(i % 10)).collect();
+        assert!(ViewMemo::for_views(&repeated).is_some());
+        // Too few out-of-line views to judge, however often they repeat.
+        assert!(ViewMemo::for_views(&repeated[..15]).is_none());
+        let inline: Vec<u128> = (0..2000u32).map(|i| u128::from(i % 3 + 1)).collect();
+        assert!(ViewMemo::for_views(&inline).is_none());
+        assert!(ViewMemo::for_views(&[]).is_none());
+
+        // Real arrays: one string per row vs. deduplicated (dictionary-like) views.
+        let rows: Vec<String> = (0..1000)
+            .map(|i| format!("a row that is longer than twelve bytes {}", i % 5))
+            .collect();
+        let plain = StringViewArray::from(rows.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(ViewMemo::for_views(plain.views()).is_none());
+        let mut deduplicated = StringViewBuilder::new().with_deduplicate_strings();
+        for row in &rows {
+            deduplicated.append_value(row);
+        }
+        assert!(ViewMemo::for_views(deduplicated.finish().views()).is_some());
+    }
+
+    #[test]
+    fn prefilter_is_bypassed_only_when_most_rows_pass_it() {
+        let shape = LikeShape::parse("%needle_994821%");
+        let prefilter = Prefilter::for_shape(&shape, false).unwrap();
+        let regex = compile_like_regex("%needle_994821%", false).unwrap();
+        let hit = "xx needle_994821 yy";
+        // Holds the literal run but not the pattern (`_` is exactly one character).
+        let near = "xx needle--994821 yy";
+        let miss = "nothing to see here";
+
+        // Mostly rows without the literal run: the prefilter stays on.
+        let mut eval = PrefilteredEval::new(&prefilter, &regex);
+        for i in 0..5000 {
+            let row = if i % 3 == 0 { near } else { miss };
+            assert!(!eval.is_match(row));
+        }
+        assert!(eval.is_match(hit));
+        assert!(!eval.bypassed());
+
+        // Mostly rows with the literal run: it is switched off after the probe,
+        // and results stay exact either way.
+        let mut eval = PrefilteredEval::new(&prefilter, &regex);
+        for i in 0..5000 {
+            assert!(!eval.is_match(near), "row {i}");
+            assert_eq!(eval.bypassed(), i >= 1023, "row {i}");
+        }
+        assert!(eval.is_match(hit));
+        assert!(!eval.is_match(miss));
+
+        // Exactly half is not "most".
+        let mut eval = PrefilteredEval::new(&prefilter, &regex);
+        for i in 0..5000 {
+            assert_eq!(
+                eval.is_match(if i % 2 == 0 { hit } else { miss }),
+                i % 2 == 0
+            );
+        }
+        assert!(!eval.bypassed());
     }
 
     #[test]

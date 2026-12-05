@@ -311,6 +311,12 @@ impl<'a> PrefilteredEval<'a> {
         }
     }
 
+    /// True once the prefilter has been switched off for the rest of the batch.
+    #[cfg(test)]
+    pub(super) fn bypassed(&self) -> bool {
+        self.bypass
+    }
+
     #[inline]
     pub(super) fn is_match(&mut self, haystack: &str) -> bool {
         if self.bypass {
@@ -340,7 +346,7 @@ pub(super) struct SharedRegex {
 }
 
 /// Clones kept per thread; the least recently used one is dropped beyond this.
-const MAX_LOCAL_REGEXES: usize = 4;
+const MAX_LOCAL_REGEXES: usize = 8;
 
 static NEXT_REGEX_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -379,7 +385,7 @@ impl SharedRegex {
         let result = f(&local);
         let _ = LOCAL_REGEXES.try_with(|cache| {
             let mut cache = cache.borrow_mut();
-            // PERF-ALLOW(vec-front-shift): the cache holds at most MAX_LOCAL_REGEXES (4) entries.
+            // PERF-ALLOW(vec-front-shift): the cache holds at most MAX_LOCAL_REGEXES (8) entries.
             cache.insert(0, (self.id, local));
             cache.truncate(MAX_LOCAL_REGEXES);
         });
@@ -387,8 +393,16 @@ impl SharedRegex {
     }
 }
 
-/// Slots in a [`ViewMemo`].
-const VIEW_MEMO_SLOTS: usize = 64;
+/// Leading rows of a batch inspected to decide whether its views repeat.
+const VIEW_MEMO_SAMPLE_ROWS: usize = 512;
+/// Fewer out-of-line views than this among them and no memo is used.
+const VIEW_MEMO_MIN_SAMPLE: u32 = 16;
+/// Slots in a [`ViewMemo`] (direct-mapped; a multiple of 64).
+const VIEW_MEMO_SLOTS: usize = 256;
+const _: () = assert!(
+    VIEW_MEMO_SLOTS == 256,
+    "`ViewMemo::slot` takes the top 8 hash bits"
+);
 /// The memo's hit rate is judged once per this many lookups.
 const VIEW_MEMO_WINDOW: u32 = 128;
 /// Fewer hits than this per window and the memo is switched off for the batch.
@@ -398,27 +412,69 @@ const VIEW_MEMO_MIN_HITS: u32 = VIEW_MEMO_WINDOW / 4;
 /// one `StringViewArray`.
 ///
 /// Two equal views in the same array denote the same bytes (same length and
-/// either the same inline data or the same buffer and offset). Parquet
-/// dictionary pages decode to exactly such repeated views, so on
-/// low-cardinality columns most rows are answered from the memo. On batches
-/// without repeats the memo switches itself off after the first window.
+/// the same buffer and offset). Parquet dictionary pages decode to exactly
+/// such repeated views, so on dictionary-encoded columns most rows are
+/// answered from the memo. [`ViewMemo::for_views`] only hands out a memo when
+/// a batch starts with repeated views, and a memo switches itself off for the
+/// rest of the batch once a window of lookups stops hitting.
 pub(super) struct ViewMemo {
     keys: [u128; VIEW_MEMO_SLOTS],
     /// Bit `i` set: slot `i` holds a key.
-    known: u64,
+    known: [u64; VIEW_MEMO_SLOTS / 64],
     /// Bit `i`: the predicate result for the key in slot `i`.
-    results: u64,
+    results: [u64; VIEW_MEMO_SLOTS / 64],
     lookups: u32,
     hits: u32,
     enabled: bool,
 }
 
+/// Inline views (at most 12 bytes) hold the string itself; evaluating them is
+/// as cheap as a memo lookup, so they bypass the memo.
+#[inline]
+fn view_is_inline(view: u128) -> bool {
+    view as u32 <= 12
+}
+
 impl ViewMemo {
+    /// A memo for a batch with these views, or `None` when its leading
+    /// out-of-line views do not repeat. Columns whose strings are stored once
+    /// per row (plain-encoded pages, freshly built arrays) then run exactly
+    /// the loop they would run without a memo.
+    pub(super) fn for_views(views: &[u128]) -> Option<Self> {
+        let mut probe = Self::new();
+        let (mut sampled, mut repeats) = (0u32, 0u32);
+        for &view in views.iter().take(VIEW_MEMO_SAMPLE_ROWS) {
+            if view_is_inline(view) {
+                continue;
+            }
+            let (slot, word, bit) = Self::slot(view);
+            if probe.known[word] & bit != 0 && probe.keys[slot] == view {
+                repeats += 1;
+            } else {
+                probe.keys[slot] = view;
+                probe.known[word] |= bit;
+            }
+            sampled += 1;
+            if sampled == VIEW_MEMO_WINDOW {
+                break;
+            }
+        }
+        (sampled >= VIEW_MEMO_MIN_SAMPLE && repeats * 4 >= sampled).then(Self::new)
+    }
+
+    /// Slot of a view, with the word and bit of its flags.
+    #[inline]
+    fn slot(view: u128) -> (usize, usize, u64) {
+        let folded = (view as u64) ^ ((view >> 64) as u64);
+        let slot = (folded.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        (slot, slot >> 6, 1u64 << (slot & 63))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             keys: [0; VIEW_MEMO_SLOTS],
-            known: 0,
-            results: 0,
+            known: [0; VIEW_MEMO_SLOTS / 64],
+            results: [0; VIEW_MEMO_SLOTS / 64],
             lookups: 0,
             hits: 0,
             enabled: true,
@@ -429,21 +485,23 @@ impl ViewMemo {
     /// of an earlier row with the same view when it is still in the memo.
     #[inline]
     pub(super) fn eval(&mut self, view: u128, predicate: impl FnOnce() -> bool) -> bool {
-        if !self.enabled {
+        if !self.enabled || view_is_inline(view) {
             return predicate();
         }
-        let folded = (view as u64) ^ ((view >> 64) as u64);
-        let slot = (folded.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
-        let bit = 1u64 << slot;
-        let hit = self.known & bit != 0 && self.keys[slot] == view;
+        let (slot, word, bit) = Self::slot(view);
+        let hit = self.known[word] & bit != 0 && self.keys[slot] == view;
         let result = if hit {
             self.hits += 1;
-            self.results & bit != 0
+            self.results[word] & bit != 0
         } else {
             let result = predicate();
             self.keys[slot] = view;
-            self.known |= bit;
-            self.results = (self.results & !bit) | (u64::from(result) << slot);
+            self.known[word] |= bit;
+            if result {
+                self.results[word] |= bit;
+            } else {
+                self.results[word] &= !bit;
+            }
             result
         };
         self.lookups += 1;
@@ -473,7 +531,7 @@ impl ViewMemo {
         match error {
             // The slot now holds a placeholder for this view: forget it.
             Some(e) => {
-                self.known = 0;
+                self.known = [0; VIEW_MEMO_SLOTS / 64];
                 Err(e)
             }
             None => Ok(result),

@@ -26,8 +26,13 @@
 //!
 //! ```text
 //! cargo run --release -p parseable-query-core --example like_kernel_bench -- \
-//!     [--rows N] [--iters N] [--data dict|unique] [--mode stock|compiled] [--only SUBSTR]
+//!     [--rows N] [--iters N] [--data dict|lowcard|unique] [--mode stock|compiled] [--only SUBSTR]
 //! ```
+//!
+//! Datasets: `dict` = few distinct messages with repeated views (what a
+//! dictionary-encoded Parquet column decodes to), `lowcard` = the same
+//! messages stored once per row (plain-encoded pages), `unique` = mostly
+//! distinct ~100-byte messages, a tenth of them with non-ASCII text.
 //!
 //! Output columns: p50 and p99 per execution, allocated bytes and allocation
 //! count per execution, peak live bytes above the resting level. `VmHWM` of
@@ -170,7 +175,7 @@ const BASE_MESSAGES: [&str; 10] = [
     "background compaction finished for partition",
 ];
 
-/// Few distinct messages: what a dictionary-encoded Parquet column decodes to.
+/// Few distinct messages (the `dict` and `lowcard` datasets).
 fn dict_message(r: u64, out: &mut String) {
     if !planted(r, out) {
         out.push_str(BASE_MESSAGES[(r % 10) as usize]);
@@ -284,7 +289,7 @@ fn build_batches(data: &str, rows: usize) -> (Arc<Schema>, Vec<RecordBatch>) {
         for _ in 0..n {
             message.clear();
             match data {
-                "dict" => dict_message(row, &mut message),
+                "dict" | "lowcard" => dict_message(row, &mut message),
                 _ => unique_message(row, &mut message),
             }
             builder.append_value(&message);
@@ -385,7 +390,7 @@ fn vm_hwm_kb() -> u64 {
 fn main() {
     let mut rows = 2_000_000usize;
     let mut iters = 30usize;
-    let mut datasets = vec!["dict", "unique"];
+    let mut datasets = vec!["dict", "lowcard", "unique"];
     let mut modes = vec!["stock", "compiled"];
     let mut only: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
