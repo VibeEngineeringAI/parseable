@@ -64,12 +64,13 @@ fn make_session(with_rule: bool, batch_size: usize) -> SessionContext {
     SessionContext::new_with_state(builder.build())
 }
 
-fn all_types() -> [DataType; 5] {
+fn all_types() -> [DataType; 6] {
     [
         DataType::Utf8,
         DataType::LargeUtf8,
         DataType::Utf8View,
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::LargeUtf8)),
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
     ]
 }
@@ -591,6 +592,21 @@ fn empty_null_and_scalar_inputs() {
             .evaluate(&Int32Array::from(vec![1, 2]), false)
             .is_err()
     );
+    // An all-NULL array of an unsupported type is still a type error.
+    assert!(
+        compiled
+            .evaluate(&Int32Array::from(vec![None, None]), false)
+            .is_err()
+    );
+    // One huge literal is not analysed for a prefilter, and a long but light
+    // pattern is charged for its text so it is never retained.
+    let huge_literal = "a".repeat(MAX_PREFILTER_ATOMS + 1);
+    let huge = CompiledRegex::try_new(&huge_literal, false).unwrap();
+    assert!(huge.is_match(&huge_literal) && !huge.is_match("aaa"));
+    let long_light = format!("(?x)a{}", " ".repeat(40_000));
+    let long_light = CompiledRegex::try_new(&long_light, false).unwrap();
+    assert!(!long_light.is_retainable());
+    assert!(long_light.is_match("xax") && !long_light.is_match("xbx"));
 
     for (negated, expected) in [(false, true), (true, false)] {
         let udf = CompiledRegexUdf::new(Arc::clone(&compiled), negated);

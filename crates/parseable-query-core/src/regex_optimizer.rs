@@ -575,7 +575,9 @@ impl CompiledRegex {
     /// Whether this pattern is light enough to be kept in the process-wide
     /// cache and in the per-thread clone maps.
     pub fn is_retainable(&self) -> bool {
-        self.weight <= MAX_RETAINED_HIR_WEIGHT
+        // The charged weight includes the pattern text, so that one retained
+        // entry can never exceed a per-thread or process-wide weight budget.
+        self.retained_weight() <= MAX_RETAINED_HIR_WEIGHT
     }
 
     /// Weight charged to a cache for keeping this pattern.
@@ -602,7 +604,11 @@ impl CompiledRegex {
         if array.is_empty() {
             return Ok(BooleanArray::new(BooleanBuffer::new_unset(0), None));
         }
-        if array.data_type() == &DataType::Null || array.null_count() == array.len() {
+        // An all-NULL array of an unsupported type still has to reach the type
+        // check below, like the stock kernel.
+        if array.data_type() == &DataType::Null
+            || (array.null_count() == array.len() && is_supported_string_type(array.data_type()))
+        {
             return Ok(BooleanArray::new_null(array.len()));
         }
 
@@ -927,6 +933,10 @@ fn flatten_required(hir: &Hir, out: &mut Vec<Atom>) -> bool {
     }
     match hir.kind() {
         HirKind::Literal(literal) => {
+            // The entry check alone would let one huge literal through.
+            if literal.0.len() > MAX_PREFILTER_ATOMS {
+                return false;
+            }
             out.extend(literal.0.iter().map(|&byte| Atom::Byte {
                 byte,
                 mask: 0,
