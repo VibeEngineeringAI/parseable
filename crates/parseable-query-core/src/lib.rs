@@ -31,5 +31,6 @@ pub mod dict_agg;
 pub mod filter_optimizer;
 pub mod ordered_topk;
 pub mod read_only;
+pub mod regex_optimizer;
 pub mod small_file_cache;
 pub mod staging_scan;

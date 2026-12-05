@@ -23,7 +23,9 @@ pub mod stream_schema_provider;
 // Server-independent planner/executor pieces live in `parseable-query-core`;
 // re-exported here so `crate::query::*` paths are unchanged.
 pub use parseable_query_core::read_only;
-pub(crate) use parseable_query_core::{dict_agg, filter_optimizer, ordered_topk, small_file_cache};
+pub(crate) use parseable_query_core::{
+    dict_agg, filter_optimizer, ordered_topk, regex_optimizer, small_file_cache,
+};
 
 #[cfg(test)]
 mod dict_agg_integration_tests;
@@ -884,6 +886,7 @@ impl Query {
             .with_config(config)
             .with_runtime_env(runtime)
             .with_optimizer_rule(Arc::new(filter_optimizer::CompiledILikeRule))
+            .with_optimizer_rule(Arc::new(regex_optimizer::CompiledRegexRule))
             .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule))
             .with_physical_optimizer_rule(Arc::new(dict_agg::ParquetDictAggRule));
 

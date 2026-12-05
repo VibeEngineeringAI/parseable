@@ -28,6 +28,8 @@ once_cell = "1.20"
 parquet = "59.3.0"
 path-clean = "1.0.1"
 regex = "1.12.2"
+# Same parser `regex` uses; needed to read required literals out of a pattern.
+regex-syntax = "0.8.10"
 rustc-hash = "2.1.2"
 # `test-support` fixtures only.
 tempfile = { version = "3.20.0", optional = true }
@@ -68,3 +70,9 @@ path = "perf/like_kernel_bench.rs"
 # for the server's own integration tests. Strictly additive: enabling it only
 # adds counters and accessors; it never swaps a production code path.
 test-support = ["dep:chrono", "dep:tempfile"]
+
+# The repository ignores `examples` directories, so the source lives next to
+# them under an explicit path (same approach as the root `otlp_stage` example).
+[[example]]
+name = "regex_kernel_bench"
+path = "bench-examples/regex_kernel_bench.rs"

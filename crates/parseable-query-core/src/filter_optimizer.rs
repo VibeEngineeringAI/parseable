@@ -199,7 +199,7 @@ fn plan_has_rewritable_like(plan: &LogicalPlan) -> bool {
     found
 }
 
-fn input_schema_for_plan(plan: &LogicalPlan) -> Result<DFSchemaRef> {
+pub(crate) fn input_schema_for_plan(plan: &LogicalPlan) -> Result<DFSchemaRef> {
     if !plan.inputs().is_empty() {
         Ok(DFSchemaRef::new(merge_schema(&plan.inputs())))
     } else if let LogicalPlan::TableScan(scan) = plan {
@@ -393,7 +393,7 @@ fn arrow_like_uses_regex(pattern: &str) -> bool {
         || (starts && ends && pattern.len() >= 2 && plain(&pattern[1..pattern.len() - 1])))
 }
 
-fn unwrap_dictionary_string_cast(expr: Expr, schema: &DFSchema) -> Expr {
+pub(crate) fn unwrap_dictionary_string_cast(expr: Expr, schema: &DFSchema) -> Expr {
     if let Expr::Cast(Cast {
         expr: inner,
         ref field,
@@ -416,7 +416,7 @@ fn unwrap_dictionary_string_cast(expr: Expr, schema: &DFSchema) -> Expr {
     expr
 }
 
-fn extract_constant_pattern(expr: &Expr) -> Option<&str> {
+pub(crate) fn extract_constant_pattern(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Literal(scalar, _) => extract_scalar_str(scalar),
         Expr::Cast(Cast { expr, field })
@@ -441,7 +441,7 @@ fn extract_scalar_str(scalar: &ScalarValue) -> Option<&str> {
     }
 }
 
-fn is_supported_string_type(dt: &DataType) -> bool {
+pub(crate) fn is_supported_string_type(dt: &DataType) -> bool {
     match dt {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => true,
         DataType::Dictionary(_, inner) => matches!(
@@ -1245,7 +1245,7 @@ fn eval_null_aware_result(
 
 /// Pre-processed ASCII literal needle for exact case-insensitive matching.
 #[derive(Debug)]
-struct AsciiNeedle {
+pub(crate) struct AsciiNeedle {
     /// Pre-lowercased ASCII bytes of the literal needle.
     lower: Box<[u8]>,
     /// Per-byte bitmask: `0x20` for `b'a'..=b'z'`, `0x00` otherwise.
@@ -1302,7 +1302,7 @@ const fn byte_freq_rank(b: u8) -> u8 {
 }
 
 impl AsciiNeedle {
-    fn new(core: &str, original_pattern: &str) -> Self {
+    pub(crate) fn new(core: &str, original_pattern: &str) -> Self {
         debug_assert!(core.is_ascii());
         let lower: Box<[u8]> = core.as_bytes().iter().map(u8::to_ascii_lowercase).collect();
         let mask: Box<[u8]> = lower
@@ -1457,7 +1457,7 @@ impl AsciiNeedle {
     }
 
     #[inline]
-    fn contains_ascii_ci(&self, haystack: &[u8]) -> bool {
+    pub(crate) fn contains_ascii_ci(&self, haystack: &[u8]) -> bool {
         let m = self.lower.len();
         if m == 0 {
             return true;
@@ -1716,7 +1716,7 @@ fn select_rare_positions(lower: &[u8]) -> (usize, usize) {
 /// Uses SIMD `memchr2` so non-ASCII UTF-8 rows without `K`/`ſ` (e.g. CJK,
 /// Cyrillic, Arabic, emoji, accented Latin) never compile or run the regex fallback.
 #[inline]
-fn has_unicode_ascii_fold_lead(bytes: &[u8]) -> bool {
+pub(crate) fn has_unicode_ascii_fold_lead(bytes: &[u8]) -> bool {
     memchr2(0xE2, 0xC5, bytes).is_some()
 }
 
