@@ -11,7 +11,12 @@ describe('query construction', () => {
     ]);
     expect(sql).toContain('FROM "a""; DROP TABLE x;--"');
     expect(sql).toContain('"user""name" = \'x\'\' OR 1=1--\'');
-    expect(sql).toContain("ILIKE '%50!%!_!! O''Reilly%' ESCAPE '!'");
+    // DataFusion rejects every LIKE escape character except the backslash.
+    expect(sql).toContain("ILIKE '%50\\%\\_! O''Reilly%' ESCAPE '\\'");
+    expect(buildLogQuery('logs', 'C:\\tmp\\a_b', [])).toContain(
+      "ILIKE '%C:\\\\tmp\\\\a\\_b%' ESCAPE '\\'",
+    );
+    expect(buildLogQuery('logs', 'plain text', [])).toContain("ILIKE '%plain text%' ESCAPE '\\'");
   });
   it('validates and normalizes absolute ranges independently of refresh time', () => {
     const range = { startTime: '2026-10-06T11:00:00Z', endTime: '2026-10-06T12:00:00Z' };
@@ -79,6 +84,14 @@ describe('demo query semantics', () => {
     expect(executeDemoQuery({ sql, ...bounds }, records)).toHaveLength(1);
     expect(
       executeDemoQuery({ sql, ...bounds }, [{ ...records[0], message: 'Paid 50 other' }]),
+    ).toHaveLength(0);
+    const path = [{ ...records[0], message: 'open C:\\tmp\\a_b failed' }];
+    const pathSql = buildLogQuery('application_logs', 'c:\\tmp\\a_b', []);
+    expect(executeDemoQuery({ sql: pathSql, ...bounds }, path)).toHaveLength(1);
+    expect(
+      executeDemoQuery({ sql: pathSql, ...bounds }, [
+        { ...records[0], message: 'open C:\\tmp\\axb failed' },
+      ]),
     ).toHaveLength(0);
   });
   it('rejects unsupported statements rather than silently approximating them', () => {

@@ -1,4 +1,4 @@
-import { quoteIdentifier, quoteLiteral, timeBounds } from './query';
+import { messageSearchPredicate, quoteIdentifier, quoteLiteral, timeBounds } from './query';
 import { parseEventTimestamp } from '../components/explorer/timestamp';
 import type { LogRecord } from './types';
 import {
@@ -47,10 +47,7 @@ export function compileLogCriteria(
     expression.combinator,
   );
   const conditions = grouped ? [grouped] : [];
-  if (search.trim()) {
-    const pattern = `%${search.trim().replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_')}%`;
-    conditions.push(`CAST("message" AS VARCHAR) ILIKE ${quoteLiteral(pattern)} ESCAPE '!'`);
-  }
+  if (search.trim()) conditions.push(messageSearchPredicate(search.trim()));
   return {
     source: quoteIdentifier(dataset),
     predicate: conditions.join(' AND '),

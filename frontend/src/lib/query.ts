@@ -53,6 +53,16 @@ export function quoteLiteral(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
+/**
+ * Predicate matching `search` as a literal, case-insensitive substring of the message field.
+ * DataFusion accepts only the backslash as the LIKE escape character, so `\`, `%` and `_` are
+ * backslash-escaped and the escape character is stated explicitly.
+ */
+export function messageSearchPredicate(search: string): string {
+  const literal = search.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
+  return `CAST("message" AS VARCHAR) ILIKE ${quoteLiteral(`%${literal}%`)} ESCAPE '\\'`;
+}
+
 /** Search is a literal case-insensitive substring of the message field. */
 export function buildLogQuery(
   dataset: string,
@@ -66,9 +76,6 @@ export function buildLogQuery(
     if (operator !== '=' && operator !== '!=') throw new Error('Unsupported filter operator');
     return `${quoteIdentifier(field)} ${operator} ${quoteLiteral(value)}`;
   });
-  if (search.trim()) {
-    const pattern = `%${search.trim().replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_')}%`;
-    conditions.push(`CAST("message" AS VARCHAR) ILIKE ${quoteLiteral(pattern)} ESCAPE '!'`);
-  }
+  if (search.trim()) conditions.push(messageSearchPredicate(search.trim()));
   return `SELECT * FROM ${quoteIdentifier(dataset)}${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''} ORDER BY "p_timestamp" DESC LIMIT ${limit}`;
 }
