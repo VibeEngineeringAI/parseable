@@ -254,8 +254,10 @@ fn normalize_escape_char(mut like: Like, schema: &DFSchema) -> (Like, bool) {
 
 /// Translates a `LIKE` pattern written for `escape` into the same pattern
 /// written for the backslash escape: `<escape><x>` is the literal character
-/// `x`, and a backslash is an ordinary character. `None` if the pattern ends
-/// in a dangling escape character.
+/// `x` for any `x` (PostgreSQL's reading; the SQL standard only defines it
+/// for `%`, `_` and the escape character itself), and a backslash is an
+/// ordinary character. `None` if the pattern ends in a dangling escape
+/// character.
 fn backslash_escaped_pattern(pattern: &str, escape: char) -> Option<String> {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut chars = pattern.chars();
@@ -4182,13 +4184,12 @@ mod tests {
                     assert_eq!(got, want, "{dt:?} / `{sql}`");
                 }
 
-                // The output column keeps the name stock DataFusion gives it.
+                // The optimized plan keeps the column name of the unoptimized one.
                 let proj = format!("SELECT s LIKE '{literal}' ESCAPE '{escape}' FROM t");
-                assert_eq!(
-                    native_ctx.sql(&proj).await.unwrap().schema().fields(),
-                    opt_ctx.sql(&proj).await.unwrap().schema().fields(),
-                    "{proj}"
-                );
+                let df = opt_ctx.sql(&proj).await.unwrap();
+                let unoptimized = df.schema().fields().clone();
+                let optimized = df.into_optimized_plan().unwrap();
+                assert_eq!(optimized.schema().fields(), &unoptimized, "{proj}");
             }
 
             // The predicate older UI builds generated for a search runs again and
@@ -4570,4 +4571,5 @@ mod tests {
     }
 
     mod adversarial;
+    mod escape_char;
 }
