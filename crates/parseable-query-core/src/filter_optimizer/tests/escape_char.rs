@@ -251,11 +251,19 @@ async fn idempotent_and_name_preserving() {
             again.display_indent().to_string(),
             "{sql}"
         );
-        assert!(
-            !plan.display_indent().to_string().contains("ESCAPE"),
-            "{sql}:\n{}",
-            plan.display_indent()
-        );
+        // No LIKE in the optimized plan still carries the escape character
+        // (the preserved output names do, so the rendered plan cannot be used).
+        let mut live_escape = false;
+        plan.apply(|node| {
+            for expr in node.expressions() {
+                live_escape |= expr.exists(|e| {
+                    Ok(matches!(e, Expr::Like(like) if like.escape_char.is_some_and(|c| c != '\\')))
+                })?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert!(!live_escape, "{sql}:\n{}", plan.display_indent());
     }
 }
 
@@ -373,6 +381,7 @@ async fn edge_cases() {
         Some("axb"),
         Some("a%b"),
         Some("aé%b"),
+        Some("aéxyb"),
         Some(r"a\b"),
         None,
         Some(""),
@@ -459,7 +468,7 @@ async fn edge_cases() {
         .table("t")
         .await
         .unwrap()
-        .filter(mk(None, r"aé\%b"))
+        .filter(mk(None, "aé%b"))
         .unwrap()
         .collect()
         .await
@@ -472,7 +481,10 @@ async fn edge_cases() {
     let err = run(&opt, "SELECT id FROM t WHERE s LIKE 'a!' ESCAPE '!'")
         .await
         .unwrap_err();
-    eprintln!("dangling escape error: {err}");
+    assert!(
+        err.to_string().to_lowercase().contains("escape"),
+        "dangling escape error: {err}"
+    );
 }
 
 proptest! {

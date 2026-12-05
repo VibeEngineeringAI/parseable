@@ -360,6 +360,11 @@ fn rewrite_like(like: Like, schema: &DFSchema) -> Result<Transformed<Expr>> {
 /// hundred kilobytes they would return rows where stock DataFusion reports
 /// "Compiled regex exceeds size limit"; below this length the stock regex
 /// always compiles.
+///
+/// This is a rewrite-safety limit that happens to equal the cache-retention
+/// limit; if the cache limit is ever raised for other reasons, keep this one
+/// where the stock regex is known to compile. It also applies to wildcard-free
+/// `ILIKE` literals, which above this length stay on the stock path.
 const MAX_REWRITE_PATTERN_LEN: usize = MAX_CACHED_PATTERN_LEN;
 
 /// True if the rule takes over `[NOT] LIKE` / `[NOT] ILIKE` with this pattern.
