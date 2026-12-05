@@ -568,7 +568,7 @@ fn shared_regex_panic_nesting_and_eviction() {
         inner && outer.is_match("abc") && !outer.is_match("abd")
     });
     assert!(nested);
-    // Many regexes cycled on one thread (cache holds 4).
+    // Many regexes cycled on one thread (cache holds 8).
     let many: Vec<SharedRegex> = (0..9)
         .map(|d| SharedRegex::new(Regex::new(&format!("^{d}.$")).unwrap()))
         .collect();

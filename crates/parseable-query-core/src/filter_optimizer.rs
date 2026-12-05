@@ -61,6 +61,12 @@
 //! `Expr::Like` because that is the shape DataFusion prunes row groups with.
 //! Literal-only patterns then run as ordered `memmem` searches, the rest
 //! behind the same prefilter.
+//!
+//! `LIKE ... ESCAPE '<c>'` with an escape character other than the backslash is
+//! rejected by DataFusion's physical planner. The rule rewrites such constant
+//! patterns to the equivalent backslash-escaped pattern first, so standard SQL
+//! (and search predicates saved by older UI builds, which used `ESCAPE '!'`)
+//! executes instead of failing.
 
 mod like_kernels;
 
@@ -79,7 +85,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, exec_err, internal_err, plan_err,
 };
-use datafusion::logical_expr::expr::{BinaryExpr, Cast, ScalarFunction};
+use datafusion::logical_expr::expr::{BinaryExpr, Cast, Like, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
@@ -175,9 +181,9 @@ fn plan_has_rewritable_like(plan: &LogicalPlan) -> bool {
         }
         let _ = expr.apply(|node| {
             if let Expr::Like(like) = node
-                && like.escape_char.unwrap_or('\\') == '\\'
                 && let Some(pattern) = extract_constant_pattern(&like.pattern)
-                && like_is_rewritable(pattern, like.case_insensitive)
+                && (like.escape_char.unwrap_or('\\') != '\\'
+                    || like_is_rewritable(pattern, like.case_insensitive))
             {
                 found = true;
                 return Ok(TreeNodeRecursion::Stop);
@@ -211,8 +217,71 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
         let Expr::Like(like) = node else {
             return Ok(Transformed::no(node));
         };
+        let (like, normalized) = normalize_escape_char(like, schema);
+        let mut rewritten = rewrite_like(like, schema)?;
+        rewritten.transformed |= normalized;
+        Ok(rewritten)
+    })
+}
 
-        // Leave non-backslash escape chars untouched so DataFusion emits its standard error.
+/// Rewrites `pattern ESCAPE '<c>'` (`c` not a backslash) to the equivalent
+/// pattern under the backslash escape, the only one DataFusion's physical
+/// planner accepts. Returns the expression and whether it changed.
+///
+/// Anything unusual is left alone so DataFusion keeps reporting its own error:
+/// a non-constant or NULL pattern, a pattern that ends in a dangling escape
+/// character, or a pattern type other than a plain string scalar.
+fn normalize_escape_char(mut like: Like, schema: &DFSchema) -> (Like, bool) {
+    let Some(escape) = like.escape_char.filter(|c| *c != '\\') else {
+        return (like, false);
+    };
+    let Some(pattern) = extract_constant_pattern(&like.pattern) else {
+        return (like, false);
+    };
+    let Some(translated) = backslash_escaped_pattern(pattern, escape) else {
+        return (like, false);
+    };
+    let Ok(pattern_type) = like.pattern.get_type(schema) else {
+        return (like, false);
+    };
+    let Some(scalar) = string_scalar_for_type(&pattern_type, translated) else {
+        return (like, false);
+    };
+    like.pattern = Box::new(Expr::Literal(scalar, None));
+    like.escape_char = None;
+    (like, true)
+}
+
+/// Translates a `LIKE` pattern written for `escape` into the same pattern
+/// written for the backslash escape: `<escape><x>` is the literal character
+/// `x` for any `x` (PostgreSQL's reading; the SQL standard only defines it
+/// for `%`, `_` and the escape character itself), and a backslash is an
+/// ordinary character. `None` if the pattern ends in a dangling escape
+/// character.
+fn backslash_escaped_pattern(pattern: &str, escape: char) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        let literal = if c == escape {
+            chars.next()?
+        } else if c == '\\' {
+            c
+        } else {
+            out.push(c);
+            continue;
+        };
+        if matches!(literal, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(literal);
+    }
+    Some(out)
+}
+
+fn rewrite_like(like: Like, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    {
+        // Non-backslash escape chars that could not be normalized stay untouched
+        // so DataFusion emits its standard error.
         if like.escape_char.unwrap_or('\\') != '\\' {
             return Ok(Transformed::no(Expr::Like(like)));
         }
@@ -283,7 +352,7 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
         Ok(Transformed::yes(Expr::ScalarFunction(
             ScalarFunction::new_udf(udf, vec![input_expr]),
         )))
-    })
+    }
 }
 
 /// Patterns longer than this are left to stock DataFusion. The regex-free
@@ -291,6 +360,11 @@ fn rewrite_ilike_in_expr(expr: Expr, schema: &DFSchema) -> Result<Transformed<Ex
 /// hundred kilobytes they would return rows where stock DataFusion reports
 /// "Compiled regex exceeds size limit"; below this length the stock regex
 /// always compiles.
+///
+/// This is a rewrite-safety limit that happens to equal the cache-retention
+/// limit; if the cache limit is ever raised for other reasons, keep this one
+/// where the stock regex is known to compile. It also applies to wildcard-free
+/// `ILIKE` literals, which above this length stay on the stock path.
 const MAX_REWRITE_PATTERN_LEN: usize = MAX_CACHED_PATTERN_LEN;
 
 /// True if the rule takes over `[NOT] LIKE` / `[NOT] ILIKE` with this pattern.
@@ -2329,18 +2403,40 @@ mod tests {
             assert_eq!(native_pretty, opt_pretty, "mismatch for `{sql}`");
         }
 
-        // Non-backslash ESCAPE must still produce DataFusion's standard error.
-        let err = opt_ctx
-            .sql("SELECT id FROM t WHERE s ILIKE '%error%' ESCAPE '/'")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("escape_char"),
-            "unexpected error for non-backslash ESCAPE: {err}"
+        // A non-backslash ESCAPE is normalized by the rule; stock DataFusion
+        // rejects it, and so does the rule when the pattern cannot be translated.
+        let ids = |sql: &'static str| {
+            let ctx = opt_ctx.clone();
+            async move { ctx.sql(sql).await.unwrap().collect().await }
+        };
+        assert_eq!(
+            collect_ids(
+                &ids("SELECT id FROM t WHERE s ILIKE '%error%' ESCAPE '/' ORDER BY id")
+                    .await
+                    .unwrap()
+            ),
+            collect_ids(
+                &ids("SELECT id FROM t WHERE s ILIKE '%error%' ORDER BY id")
+                    .await
+                    .unwrap()
+            ),
         );
+        for (ctx, sql) in [
+            (
+                &native_ctx,
+                "SELECT id FROM t WHERE s ILIKE '%error%' ESCAPE '/'",
+            ),
+            (
+                &opt_ctx,
+                "SELECT id FROM t WHERE s ILIKE '%error/' ESCAPE '/'",
+            ),
+        ] {
+            let err = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
+            assert!(
+                err.to_string().contains("escape_char"),
+                "unexpected error for `{sql}`: {err}"
+            );
+        }
     }
 
     #[test]
@@ -3908,6 +4004,316 @@ mod tests {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // `ESCAPE '<c>'` with a character other than the backslash.
+    // ---------------------------------------------------------------------
+
+    /// Independent reference for `haystack LIKE pattern ESCAPE escape`, on
+    /// characters. `None` for a pattern ending in a dangling escape character.
+    fn reference_like(
+        pattern: &str,
+        escape: char,
+        haystack: &str,
+        case_insensitive: bool,
+    ) -> Option<bool> {
+        #[derive(Clone, Copy)]
+        enum Token {
+            Literal(char),
+            One,
+            Many,
+        }
+        let fold = |c: char| {
+            if case_insensitive {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            }
+        };
+        let mut tokens = Vec::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            tokens.push(if c == escape {
+                Token::Literal(chars.next()?)
+            } else if c == '%' {
+                Token::Many
+            } else if c == '_' {
+                Token::One
+            } else {
+                Token::Literal(c)
+            });
+        }
+        let text: Vec<char> = haystack.chars().collect();
+        // reachable[i]: the tokens consumed so far can match the first i characters.
+        let mut reachable = vec![false; text.len() + 1];
+        reachable[0] = true;
+        for token in tokens {
+            let mut next = vec![false; text.len() + 1];
+            match token {
+                Token::Many => {
+                    let mut seen = false;
+                    for i in 0..=text.len() {
+                        seen |= reachable[i];
+                        next[i] = seen;
+                    }
+                }
+                Token::One => next[1..].copy_from_slice(&reachable[..text.len()]),
+                Token::Literal(c) => {
+                    for i in 0..text.len() {
+                        next[i + 1] = reachable[i] && fold(text[i]) == fold(c);
+                    }
+                }
+            }
+            reachable = next;
+        }
+        Some(reachable[text.len()])
+    }
+
+    #[test]
+    fn escape_char_patterns_translate_to_backslash_escapes() {
+        for (pattern, escape, want) in [
+            ("%50!%!_!! O'Reilly%", '!', Some(r"%50\%\_! O'Reilly%")),
+            ("a!b", '!', Some("ab")),
+            (r"C:\tmp!_x", '!', Some(r"C:\\tmp\_x")),
+            (r"a!\b", '!', Some(r"a\\b")),
+            (r"\%", '!', Some(r"\\%")),
+            ("%a_b%", '!', Some("%a_b%")),
+            ("", '!', Some("")),
+            ("abc!", '!', None),
+            ("!", '!', None),
+            ("!!!", '!', None),
+            ("%%x", '%', Some(r"\%x")),
+            ("_%a", '_', Some(r"\%a")),
+            ("x\u{00E9}%y_", '\u{00E9}', Some(r"x\%y_")),
+            ("aab", 'a', Some("ab")),
+        ] {
+            assert_eq!(
+                backslash_escaped_pattern(pattern, escape).as_deref(),
+                want,
+                "{pattern:?} ESCAPE {escape:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_backslash_escape_char_executes_with_literal_semantics() {
+        let rows = [
+            "50%_! O'Reilly",
+            "x 50%_! o'reilly y, long enough to leave the inline view",
+            "50x_! O'Reilly",
+            "50%x! O'Reilly",
+            r"C:\tmp\a_b.log",
+            r"C:\tmpXa_b.log",
+            r"C:\tmp\aXb.log",
+            "100% sure",
+            "100 percent",
+            "a_b",
+            "aXb",
+            "a!b",
+            "ab",
+            "",
+        ];
+        // (pattern, escape, rows a case-sensitive LIKE must return)
+        let cases: [(&str, char, &[usize]); 9] = [
+            ("%50!%!_!! O'Reilly%", '!', &[0]),
+            (r"%C:\tmp\a!_b%", '!', &[4]),
+            ("100#%%", '#', &[7]),
+            ("a!_b", '!', &[9]),
+            ("a_b", '!', &[9, 10, 11]),
+            ("a!!b", '!', &[11]),
+            ("a$b", '$', &[12]),
+            ("100%% sure", '%', &[7]),
+            ("", '!', &[13]),
+        ];
+        for dt in [DataType::Utf8, DataType::Utf8View, DataType::LargeUtf8] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("s", dt.clone(), true),
+            ]));
+            let ids = Arc::new(Int32Array::from_iter_values(0..rows.len() as i32)) as ArrayRef;
+            let values: ArrayRef = match dt {
+                DataType::Utf8 => Arc::new(StringArray::from(rows.to_vec())),
+                DataType::LargeUtf8 => Arc::new(LargeStringArray::from(rows.to_vec())),
+                _ => Arc::new(StringViewArray::from(rows.to_vec())),
+            };
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, values]).unwrap();
+            let native_ctx = make_session(false, 16);
+            let opt_ctx = make_session(true, 16);
+            for ctx in [&native_ctx, &opt_ctx] {
+                ctx.register_table(
+                    "t",
+                    Arc::new(
+                        MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap(),
+                    ),
+                )
+                .unwrap();
+            }
+            for (pattern, escape, want) in cases {
+                let literal = pattern.replace('\'', "''");
+                let sql = format!(
+                    "SELECT id FROM t WHERE s LIKE '{literal}' ESCAPE '{escape}' ORDER BY id"
+                );
+                // Stock DataFusion cannot plan this (unless its simplifier already
+                // turned a wildcard-free, escape-free pattern into `=`).
+                if pattern.contains(['%', '_', escape]) {
+                    let native = native_ctx.sql(&sql).await.unwrap().collect().await;
+                    assert!(
+                        native.unwrap_err().to_string().contains("escape_char"),
+                        "{sql}"
+                    );
+                }
+                let got = collect_ids(&opt_ctx.sql(&sql).await.unwrap().collect().await.unwrap());
+                let want: Vec<i32> = want.iter().map(|i| *i as i32).collect();
+                assert_eq!(got, want, "{dt:?} / `{sql}`");
+
+                // Every polarity and case mode agrees with the reference matcher.
+                for (op, case_insensitive, negated) in [
+                    ("LIKE", false, false),
+                    ("NOT LIKE", false, true),
+                    ("ILIKE", true, false),
+                    ("NOT ILIKE", true, true),
+                ] {
+                    let sql = format!(
+                        "SELECT id FROM t WHERE s {op} '{literal}' ESCAPE '{escape}' ORDER BY id"
+                    );
+                    let got =
+                        collect_ids(&opt_ctx.sql(&sql).await.unwrap().collect().await.unwrap());
+                    let want: Vec<i32> = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| {
+                            reference_like(pattern, escape, row, case_insensitive).unwrap()
+                                != negated
+                        })
+                        .map(|(i, _)| i as i32)
+                        .collect();
+                    assert_eq!(got, want, "{dt:?} / `{sql}`");
+                }
+
+                // The optimized plan keeps the column name of the unoptimized one.
+                let proj = format!("SELECT s LIKE '{literal}' ESCAPE '{escape}' FROM t");
+                let df = opt_ctx.sql(&proj).await.unwrap();
+                let unoptimized = df.schema().fields().clone();
+                let optimized = df.into_optimized_plan().unwrap();
+                assert_eq!(optimized.schema().fields(), &unoptimized, "{proj}");
+            }
+
+            // The predicate older UI builds generated for a search runs again and
+            // means the same as the current shape.
+            for search in ["50%_! O'Reilly", r"C:\tmp\a_b", "a_b", "100%", "!"] {
+                let old = search
+                    .replace('!', "!!")
+                    .replace('%', "!%")
+                    .replace('_', "!_")
+                    .replace('\'', "''");
+                let new = search
+                    .replace('\\', r"\\")
+                    .replace('%', r"\%")
+                    .replace('_', r"\_")
+                    .replace('\'', "''");
+                let old_sql = format!(
+                    "SELECT id FROM t WHERE CAST(\"s\" AS VARCHAR) ILIKE '%{old}%' ESCAPE '!' ORDER BY id"
+                );
+                let new_sql = format!(
+                    "SELECT id FROM t WHERE CAST(\"s\" AS VARCHAR) ILIKE '%{new}%' ESCAPE '\\' ORDER BY id"
+                );
+                let old_ids = collect_ids(
+                    &opt_ctx
+                        .sql(&old_sql)
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap(),
+                );
+                let new_ids = collect_ids(
+                    &opt_ctx
+                        .sql(&new_sql)
+                        .await
+                        .unwrap()
+                        .collect()
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(old_ids, new_ids, "{dt:?} / {search:?}");
+                assert!(
+                    !old_ids.is_empty(),
+                    "{dt:?} / {search:?} should match a row"
+                );
+            }
+
+            // What cannot be translated keeps DataFusion's own error.
+            for sql in [
+                "SELECT id FROM t WHERE s LIKE 'abc!' ESCAPE '!'",
+                "SELECT id FROM t WHERE s ILIKE '!' ESCAPE '!'",
+                "SELECT id FROM t WHERE s LIKE s ESCAPE '!'",
+            ] {
+                let err = opt_ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
+                assert!(err.to_string().contains("escape_char"), "{sql}: {err}");
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        /// A pattern written for any escape character, once translated, matches
+        /// exactly the rows the reference matcher accepts — through Arrow's
+        /// kernels and through the compiled matcher.
+        #[test]
+        fn translated_escape_patterns_agree_with_reference(
+            escape in prop::sample::select(vec!['!', '#', '%', '_', 'a', '\u{00E9}', '\\']),
+            atoms in prop::collection::vec(
+                prop::sample::select(vec![
+                    "a", "b", "A", "B", "k", "S", "%", "%", "_", "\\", "!", "!", "#", "1", " ",
+                    "\u{00E9}", "\u{65E5}", "\n", ".", "*",
+                ]),
+                0..10,
+            ),
+            rows in prop::collection::vec(
+                prop::collection::vec(
+                    prop::sample::select(vec![
+                        "a", "b", "A", "B", "k", "S", "%", "_", "\\", "!", "#", "1", " ",
+                        "\u{00E9}", "\u{65E5}", "\n", ".", "*",
+                    ]),
+                    0..12,
+                ),
+                1..24,
+            ),
+        ) {
+            let pattern = atoms.concat();
+            let rows: Vec<String> = rows.iter().map(|row| row.concat()).collect();
+            let translated = backslash_escaped_pattern(&pattern, escape);
+            // A dangling escape character is exactly what cannot be translated.
+            prop_assert_eq!(
+                translated.is_some(),
+                reference_like(&pattern, escape, "", false).is_some(),
+                "{:?} ESCAPE {:?}", pattern, escape
+            );
+            let Some(translated) = translated else { return Ok(()); };
+            let array = StringViewArray::from(rows.iter().map(String::as_str).collect::<Vec<_>>());
+            for case_insensitive in [false, true] {
+                let want: Vec<bool> = rows
+                    .iter()
+                    .map(|row| reference_like(&pattern, escape, row, case_insensitive).unwrap())
+                    .collect();
+                let arrow = arrow_like(&array, &translated, case_insensitive, false);
+                let compiled = compiled_like(&array, &translated, case_insensitive, false);
+                for (i, want) in want.iter().enumerate() {
+                    prop_assert_eq!(
+                        arrow.value(i), *want,
+                        "arrow: {:?} ESCAPE {:?} -> {:?} on {:?} ci={}",
+                        pattern, escape, translated, rows[i], case_insensitive
+                    );
+                    prop_assert_eq!(
+                        compiled.value(i), *want,
+                        "compiled: {:?} ESCAPE {:?} -> {:?} on {:?} ci={}",
+                        pattern, escape, translated, rows[i], case_insensitive
+                    );
+                }
+            }
+        }
+    }
+
     fn pattern_strategy() -> impl Strategy<Value = String> {
         let atom = prop_oneof![
             8 => prop::sample::select(vec![
@@ -4137,19 +4543,38 @@ mod tests {
                     assert_eq!(got, want, "{dt:?} with_rule={with_rule} `{sql}`");
                 }
 
-                // The shape the UI generated before the fix is rejected by DataFusion,
-                // which accepts the backslash as the only LIKE escape character.
-                let old_shape = r#"SELECT id FROM logs WHERE CAST("message" AS VARCHAR) ILIKE '%50!%!_%' ESCAPE '!'"#;
-                let err = match ctx.sql(old_shape).await {
-                    Ok(df) => df.collect().await.err(),
-                    Err(e) => Some(e),
+                // The shape the UI generated before the fix (`ESCAPE '!'`) is rejected
+                // by stock DataFusion, which accepts the backslash as the only LIKE
+                // escape character; the rule normalizes it, so searches saved by
+                // older UI builds keep working.
+                let old_shape = r#"SELECT id FROM logs WHERE CAST("message" AS VARCHAR) ILIKE '%50!%!_%' ESCAPE '!' ORDER BY id"#;
+                let old_result = match ctx.sql(old_shape).await {
+                    Ok(df) => df.collect().await,
+                    Err(e) => Err(e),
+                };
+                if with_rule {
+                    let want: Vec<i32> = messages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.is_some_and(|m| m.contains("50%_")))
+                        .map(|(i, _)| i as i32)
+                        .collect();
+                    assert!(!want.is_empty());
+                    assert_eq!(
+                        collect_ids(&old_result.unwrap()),
+                        want,
+                        "{dt:?} old UI shape"
+                    );
+                } else {
+                    let err = old_result
+                        .expect_err("non-backslash ESCAPE must be rejected")
+                        .to_string();
+                    assert!(err.contains("escape_char"), "unexpected error: {err}");
                 }
-                .expect("non-backslash ESCAPE must be rejected")
-                .to_string();
-                assert!(err.contains("escape_char"), "unexpected error: {err}");
             }
         }
     }
 
     mod adversarial;
+    mod escape_char;
 }
