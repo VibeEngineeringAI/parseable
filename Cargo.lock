@@ -5035,6 +5035,7 @@ dependencies = [
  "path-clean",
  "proptest",
  "regex",
+ "regex-syntax",
  "rustc-hash",
  "serde_json",
  "tempfile",
