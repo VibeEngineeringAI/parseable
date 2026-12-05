@@ -2934,16 +2934,19 @@ mod tests {
         }
     }
 
-    /// Mirrors `messageSearchPredicate` in `frontend/src/lib/query.ts`: the text
-    /// typed into the log explorer's search box is a literal, case-insensitive
-    /// substring, with `\`, `%` and `_` backslash-escaped and `'` doubled.
-    fn ui_search_predicate(search: &str) -> String {
-        let literal = search
-            .replace('\\', r"\\")
-            .replace('%', r"\%")
-            .replace('_', r"\_")
-            .replace('\'', "''");
-        format!(r#"CAST("message" AS VARCHAR) ILIKE '%{literal}%' ESCAPE '\'"#)
+    /// `(search, predicate)` pairs from `frontend/src/lib/__fixtures__/message-search.json`. The
+    /// frontend test asserts that `messageSearchPredicate(search)` produces exactly `predicate`, so
+    /// this test runs the SQL the log explorer's search box really sends.
+    fn ui_search_fixture() -> Vec<(String, String)> {
+        let raw = include_str!("../../../frontend/src/lib/__fixtures__/message-search.json");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap();
+        entries
+            .iter()
+            .map(|entry| {
+                let field = |name: &str| entry[name].as_str().unwrap().to_owned();
+                (field("search"), field("predicate"))
+            })
+            .collect()
     }
 
     #[tokio::test]
@@ -2965,23 +2968,20 @@ mod tests {
             Some(r"trailing backslash \"),
             Some(r"escaped percent \% here"),
             Some("multi\nline 50%_! O'REILLY\ntail"),
+            Some("Café opened"),
+            Some("CAFÉ closed"),
+            Some("cafe without accent"),
+            Some("emoji 😀 here"),
+            Some("line a\nb end"),
+            Some("line ab end"),
+            Some("Kelvin scale"),
+            Some("ÜNÏCODE_ß ok"),
+            Some("ünïcodexß no"),
             Some(""),
             None,
         ];
-        let searches = [
-            "50%_! O'Reilly",
-            r"c:\tmp\a_b",
-            "100%",
-            "a_b",
-            "it's",
-            r"\",
-            "%",
-            "_",
-            "'",
-            r"\%",
-            "done",
-            "no such text",
-        ];
+        let searches = ui_search_fixture();
+        assert!(searches.len() >= 17, "fixture lost entries");
 
         for dt in [DataType::Utf8, DataType::Utf8View] {
             let schema = Arc::new(Schema::new(vec![
@@ -3005,21 +3005,18 @@ mod tests {
                 )
                 .unwrap();
 
-                for search in searches {
-                    // The corpus is ASCII, so ASCII lowercasing is exact case folding.
-                    let needle = search.to_ascii_lowercase();
+                for (search, predicate) in &searches {
+                    // Lowercasing equals simple case folding for every character in this corpus
+                    // and fixture (no ſ, ẞ or final sigma), so it is an exact oracle here.
+                    let needle = search.to_lowercase();
                     let want: Vec<i32> = messages
                         .iter()
                         .enumerate()
-                        .filter(|(_, m)| {
-                            m.is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
-                        })
+                        .filter(|(_, m)| m.is_some_and(|m| m.to_lowercase().contains(&needle)))
                         .map(|(i, _)| i as i32)
                         .collect();
-                    let sql = format!(
-                        "SELECT id FROM logs WHERE {} ORDER BY id LIMIT 1000",
-                        ui_search_predicate(search)
-                    );
+                    let sql =
+                        format!("SELECT id FROM logs WHERE {predicate} ORDER BY id LIMIT 1000");
                     let got = collect_ids(&ctx.sql(&sql).await.unwrap().collect().await.unwrap());
                     assert_eq!(got, want, "{dt:?} with_rule={with_rule} `{sql}`");
                 }

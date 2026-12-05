@@ -12,6 +12,7 @@ import {
   type LogFilterGroup,
 } from '../../lib/logFilters';
 import type { LogFilter } from '../../lib/types';
+import { MAX_LOG_SEARCH_LENGTH, queryInputText } from './logViewState';
 import './grouped-filter-bar.css';
 
 type Draft = { groupId?: string; rule?: LogFilter };
@@ -110,7 +111,8 @@ export function GroupedFilterBar({
             aria-label="Search messages"
             placeholder="Search log messages…"
             value={search}
-            onChange={(event) => onSearch(event.target.value)}
+            maxLength={MAX_LOG_SEARCH_LENGTH}
+            onChange={(event) => onSearch(queryInputText(event.target.value))}
           />
         </div>
         <Button
@@ -268,7 +270,8 @@ export function GroupedFilterBar({
           <Input
             label="Value"
             value={value}
-            onChange={(event) => setValue(event.target.value)}
+            maxLength={MAX_LOG_SEARCH_LENGTH}
+            onChange={(event) => setValue(queryInputText(event.target.value))}
             required
           />
           {error && <p role="alert">{error}</p>}

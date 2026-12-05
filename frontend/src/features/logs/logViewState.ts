@@ -7,6 +7,18 @@ import {
   type LogFilterExpression,
 } from '../../lib/logFilters';
 
+/** Longest search text or filter value a log view can store, share or restore (UTF-16 code units). */
+export const MAX_LOG_SEARCH_LENGTH = 8192;
+
+const unpairedSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+/**
+ * Cleans text typed or pasted into a search or filter-value box. SQL literals cannot carry NUL,
+ * and an unpaired surrogate (e.g. an emoji cut in half by `maxLength`) makes the JSON request body
+ * invalid, so both are dropped instead of blocking every query.
+ */
+export const queryInputText = (value: string) =>
+  value.replaceAll('\0', '').replace(unpairedSurrogate, '');
+
 export type LogViewState = {
   version: 1;
   dataset: string;
@@ -131,7 +143,7 @@ export function validateLogView(value: unknown): LogViewState {
     version: 1,
     dataset,
     range,
-    search: text(raw.search, 'search'),
+    search: text(raw.search, 'search', MAX_LOG_SEARCH_LENGTH),
     expression: { combinator: combinator(expressionRaw.combinator), groups },
     ...(columns !== undefined ? { columns } : {}),
     timezone,
