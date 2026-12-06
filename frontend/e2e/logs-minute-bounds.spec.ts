@@ -34,7 +34,12 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: origin
           ? [{ bucket_start: origin, count: 42 }]
-          : [{ p_timestamp: '2026-12-06T03:32:10.000Z', message: 'last minute' }],
+          : // A full page (the view's limit), so the histogram comes from
+            // the server rather than from the rows.
+            Array.from({ length: 100 }, () => ({
+              p_timestamp: '2026-12-06T03:32:10.000Z',
+              message: 'last minute',
+            })),
       });
     }
     return route.fulfill({ json: {} });
@@ -47,7 +52,7 @@ async function load(page: Page, startTime: string, endTime: string) {
     `/logs/explore/events?${new URLSearchParams({ logView: JSON.stringify(view(startTime, endTime)) })}`,
   );
   await expect(page.getByText('42 matching events', { exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: /1 records/ })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /100 records/ })).toBeVisible();
   const rows = queries.find((q) => q.query.startsWith('SELECT *'))!,
     histogram = queries.find((q) => q.query.includes('DATE_BIN'))!;
   const href = await page.getByRole('link', { name: 'Open in SQL editor' }).getAttribute('href');
