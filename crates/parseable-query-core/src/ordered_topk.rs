@@ -58,7 +58,10 @@
 //!   `target_partitions` running partitions. Unbounded units start first;
 //!   bounded units start in best-bound order once the unbounded units finish
 //!   or have run for [`OVERLAP_DELAY`] (so slow unbounded work does not
-//!   serialize sparse queries), ramping 1, 2, then the full budget.
+//!   serialize sparse queries). The first bounded unit runs alone; later
+//!   launches are sized from the rows completed units returned (see
+//!   `launch::LaunchWidth`): just enough units for the missing rows when
+//!   matches are common, the full budget when nothing has matched yet.
 //! * Each execution drives its own fresh copy of the scans' TopK dynamic filter
 //!   (pushed down by DataFusion for the original `SortExec`) from the global
 //!   threshold, so in-flight scans keep pruning row groups, and marks it
@@ -144,6 +147,8 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parseable_common::DEFAULT_TIMESTAMP_KEY;
 
 use crate::staging_scan::StagingDiskScanExec;
+
+mod launch;
 
 /// Largest `fetch` (LIMIT + OFFSET) the progressive TopK handles. It holds at
 /// most `fetch` rows plus one in-flight batch per running unit. Above 1,000 rows,
@@ -1817,12 +1822,13 @@ impl ProgressiveRun {
         let mut running_unbounded = 0;
         // Every unit counts its partitions against one budget of
         // `max_concurrency` (`target_partitions`) running partitions. A unit
-        // larger than the budget runs alone. Bounded units additionally ramp
-        // 1, 2, then the full budget, so a query that cannot prune still
-        // reaches full parallelism after two completions.
+        // larger than the budget runs alone. Bounded units additionally stay
+        // within a launch width sized from the rows they return (see
+        // [`launch::LaunchWidth`]): one unit first, then as many as the
+        // missing rows need, or the full budget when nothing matches.
         let mut running_partitions = 0;
         let mut bounded_partitions = 0;
-        let mut ramp = 1;
+        let mut width = launch::LaunchWidth::new(self.fetch, self.max_concurrency);
         // Bounded units may overlap still-running unbounded units once those
         // have had `overlap_delay` to fill the limit on their own.
         let overlap_at = tokio::time::Instant::now() + self.overlap_delay;
@@ -1933,7 +1939,8 @@ impl ProgressiveRun {
                     let needed = self.partitions(index);
                     let fits = running_partitions == 0
                         || (running_partitions + needed <= self.max_concurrency
-                            && (bounded_partitions == 0 || bounded_partitions + needed <= ramp));
+                            && (bounded_partitions == 0
+                                || bounded_partitions + needed <= width.width()));
                     if !fits {
                         break;
                     }
@@ -1990,13 +1997,9 @@ impl ProgressiveRun {
             };
             let needed = self.partitions(index);
             running_partitions -= needed;
-            if self.units[index].bound.is_some() {
+            let bounded = self.units[index].bound.is_some();
+            if bounded {
                 bounded_partitions -= needed;
-                ramp = if ramp < 2 {
-                    2
-                } else {
-                    self.max_concurrency.max(2)
-                };
             } else {
                 running_unbounded -= 1;
             }
@@ -2007,8 +2010,13 @@ impl ProgressiveRun {
             if let Some(version) = version {
                 versions.insert(index, version);
             }
+            let unit_rows = batch.as_ref().map_or(0, RecordBatch::num_rows);
             if let Some(batch) = batch {
                 held.push(batch)?;
+            }
+            if bounded {
+                let held_rows = held.rows().map_or(0, RecordBatch::num_rows);
+                width.completed(needed, unit_rows, held_rows);
             }
             // Keep snapshots bounded even when thousands of overlapping files
             // contribute candidates but only a handful survive the merge.
@@ -5981,4 +5989,6 @@ mod tests {
         ];
         assert!(coalesce_full_file_ranges(&dup).is_none());
     }
+
+    mod adaptive_launch;
 }
