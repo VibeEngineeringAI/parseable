@@ -25,15 +25,21 @@
 //! * The first bounded unit runs alone. Nothing is known about the predicate
 //!   yet, and a unit that fills the limit prunes every older unit unopened.
 //! * While fewer than `fetch` rows are held, every completed bounded unit
-//!   refines the observed rate (rows returned per partition run). The width is
-//!   the number of partitions expected to return the missing rows, plus a
-//!   quarter for headroom, clamped to `[2, budget]`. A common term launches
-//!   only the few units it needs instead of every remaining unit.
+//!   refines a *recent* rate (rows returned per partition run, decayed so the
+//!   last few units dominate). The width is the number of partitions expected
+//!   to return the missing rows at that rate, plus a quarter for headroom,
+//!   clamped to `[2, budget]`. A common term launches only the few units it
+//!   needs instead of every remaining unit.
+//! * A unit that returns less than half the recent rate shows the estimate is
+//!   stale (a burst in the newest files, then a sparse tail): the width jumps
+//!   to the whole budget, as the old ramp did on its second completion, so a
+//!   burst never pins the rest of the scan at a narrow width.
 //! * When no completed bounded unit returned a row, the predicate is rare or
 //!   absent and nothing can be pruned soon: the width is the whole budget, so
 //!   every core stays busy.
 //! * Once `fetch` rows are held, the threshold prunes, and only units that may
-//!   still beat it remain. They ramp 2, then the whole budget, as before.
+//!   still beat it remain. The width is 2 if the threshold formed on the first
+//!   completion (the old ramp's second step), and the whole budget otherwise.
 
 /// Extra launch headroom over the observed rate, as `HEADROOM_NUM /
 /// HEADROOM_DEN`: a unit returning slightly fewer rows than its predecessors
@@ -45,16 +51,28 @@ const HEADROOM_DEN: usize = 4;
 /// step), so no query starts slower than before.
 const MIN_WIDTH: usize = 2;
 
+/// Fixed-point scale of the decayed rate sums, so the decay keeps fractions of
+/// a single partition.
+const RATE_SCALE: usize = 16;
+
+/// Each completion keeps `1 - 1 / RATE_DECAY` of the previous rate sums: the
+/// rate mostly reflects the last few units, not the whole query.
+const RATE_DECAY: usize = 4;
+
 #[derive(Debug)]
 pub(super) struct LaunchWidth {
     fetch: usize,
     budget: usize,
     /// Completed bounded units.
     completed: usize,
-    /// Partitions of the completed bounded units.
-    completed_partitions: usize,
-    /// Rows the completed bounded units returned (each at most `fetch`).
-    rows: usize,
+    /// Whether any completed bounded unit returned a row.
+    matched: bool,
+    /// Decayed rows returned by recent completed bounded units, times
+    /// `RATE_SCALE` (each unit's rows capped at `fetch`).
+    rate_rows: usize,
+    /// Decayed partitions of recent completed bounded units, times
+    /// `RATE_SCALE`; the recent rate is `rate_rows / rate_partitions`.
+    rate_partitions: usize,
     width: usize,
 }
 
@@ -65,8 +83,9 @@ impl LaunchWidth {
             fetch,
             budget: budget.max(MIN_WIDTH),
             completed: 0,
-            completed_partitions: 0,
-            rows: 0,
+            matched: false,
+            rate_rows: 0,
+            rate_partitions: 0,
             width: 1,
         }
     }
@@ -81,9 +100,19 @@ impl LaunchWidth {
     /// partitions and returned `rows` rows, when `held` rows (from every unit,
     /// at most `fetch`) are held after merging them.
     pub(super) fn completed(&mut self, partitions: usize, rows: usize, held: usize) {
+        let partitions = partitions.max(1);
+        let rows = rows.min(self.fetch);
+        // Short: under half the recent per-partition rate, i.e.
+        // rows / partitions < rate_rows / rate_partitions / 2.
+        let short = self.matched
+            && rows.saturating_mul(2).saturating_mul(self.rate_partitions)
+                < self.rate_rows.saturating_mul(partitions);
         self.completed += 1;
-        self.completed_partitions = self.completed_partitions.saturating_add(partitions.max(1));
-        self.rows = self.rows.saturating_add(rows.min(self.fetch));
+        self.matched |= rows > 0;
+        self.rate_rows = (self.rate_rows - self.rate_rows / RATE_DECAY)
+            .saturating_add(rows.saturating_mul(RATE_SCALE));
+        self.rate_partitions = (self.rate_partitions - self.rate_partitions / RATE_DECAY)
+            .saturating_add(partitions.saturating_mul(RATE_SCALE));
         self.width = if held >= self.fetch {
             // A threshold exists; keep the previous ramp for the remaining
             // units that may still beat it.
@@ -92,16 +121,20 @@ impl LaunchWidth {
             } else {
                 self.budget
             }
-        } else if self.rows == 0 {
+        } else if !self.matched || short {
+            // Nothing matched yet, or the recent rate overstates what the
+            // remaining units return: no basis to hold cores back.
             self.budget
         } else {
-            // Partitions expected to return the missing rows at the observed
-            // rate: missing / (rows / completed_partitions), with headroom.
+            // Partitions expected to return the missing rows at the recent
+            // rate: missing / (rate_rows / rate_partitions), with headroom.
+            // `matched` keeps `rate_rows` positive: the decay never takes a
+            // positive sum to zero.
             let missing = self.fetch - held;
             let wanted = missing
-                .saturating_mul(self.completed_partitions)
+                .saturating_mul(self.rate_partitions)
                 .saturating_mul(HEADROOM_NUM)
-                .div_ceil(self.rows.saturating_mul(HEADROOM_DEN));
+                .div_ceil(self.rate_rows.saturating_mul(HEADROOM_DEN).max(1));
             wanted.clamp(MIN_WIDTH, self.budget)
         };
     }
@@ -238,10 +271,17 @@ mod tests {
         policy.completed(1, 400, 400);
         // ceil(600 / 400 * 5 / 4) = 2.
         assert_eq!(policy.width(), 2);
-        // A sparse second unit lowers the rate: 410 rows in 2 units.
+        // A sparse second unit (under half the rate) shows the estimate is
+        // stale: the whole budget.
         policy.completed(1, 10, 410);
-        // ceil(590 * 2 / 410 * 5 / 4) = 4.
-        assert_eq!(policy.width(), 4);
+        assert_eq!(policy.width(), 80);
+        // A unit near the recent rate narrows again from the decayed rate.
+        let mut policy = LaunchWidth::new(1000, 80);
+        policy.completed(1, 100, 100);
+        policy.completed(1, 60, 160);
+        // rate (100*16*3/4 + 60*16) / (16*3/4 + 16) = 2160 / 28 rows per
+        // partition: ceil(840 * 28 * 5 / (2160 * 4)) = 14.
+        assert_eq!(policy.width(), 14);
     }
 
     #[test]
