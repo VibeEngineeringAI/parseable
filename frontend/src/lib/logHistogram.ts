@@ -168,7 +168,7 @@ export function loadHistogram(
     entry?.criteria === criteria &&
     entry.bounds === bounds &&
     !entry.controller.signal.aborted &&
-    (entry.settled || !derived)
+    !derived
   )
     return untilAborted(entry.result, signal);
   releaseHistogram(store);

@@ -646,7 +646,9 @@ export function LogsPage() {
                       loaded
                       {histogram.data
                         ? ` of ${histogram.data.total.toLocaleString()} matching`
-                        : ''}
+                        : !showHistogram && results.data.length >= limit
+                          ? ' · limit reached, more may match'
+                          : ''}
                     </span>
                   </h2>
                   <div className="inline wrap results-actions">
