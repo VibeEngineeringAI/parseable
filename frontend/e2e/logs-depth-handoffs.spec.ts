@@ -34,9 +34,12 @@ async function fixture(page: Page, partition = 'p_timestamp') {
     if (path.endsWith('/query')) {
       const body = request.postDataJSON() as Query;
       queries.push(body);
+      // The histogram's first bucket starts at the DATE_BIN origin (the exact
+      // start), not at the body's start, which is rounded down to the minute.
+      const origin = /TIMESTAMP '([^']+)'\) AS "bucket_start"/.exec(body.query)?.[1];
       return route.fulfill({
-        json: body.query.includes('DATE_BIN')
-          ? [{ bucket_start: body.startTime, count: 250 }]
+        json: origin
+          ? [{ bucket_start: origin, count: 250 }]
           : [
               {
                 p_timestamp: '2026-10-12T12:30:00.000Z',

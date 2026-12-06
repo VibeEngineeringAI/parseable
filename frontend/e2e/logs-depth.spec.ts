@@ -64,10 +64,13 @@ async function mocked(page: Page, options: { histogramError?: boolean; large?: b
     if (path.endsWith('/query')) {
       const body = request.postDataJSON() as Query;
       queries.push(body);
-      if (body.query.includes('DATE_BIN'))
+      // The first bucket starts at the DATE_BIN origin (the exact start); the
+      // body's start may be rounded down to the minute.
+      const origin = /TIMESTAMP '([^']+)'\) AS "bucket_start"/.exec(body.query)?.[1];
+      if (origin)
         return options.histogramError
           ? route.fulfill({ status: 503, body: 'Histogram unavailable' })
-          : route.fulfill({ json: [{ bucket_start: body.startTime, count: 731 }] });
+          : route.fulfill({ json: [{ bucket_start: origin, count: 731 }] });
       const limit = Number(/LIMIT (\d+)/.exec(body.query)?.[1] ?? 100);
       return route.fulfill({
         json: Array.from({ length: options.large ? limit : 100 }, (_, index) => ({
