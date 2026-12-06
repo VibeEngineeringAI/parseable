@@ -604,7 +604,7 @@ fn case_fold_udf(
 }
 
 /// `<lower|upper>(x) [NOT] LIKE pattern`, evaluated on `x` itself.
-struct CaseFoldLikeUdf {
+pub(super) struct CaseFoldLikeUdf {
     pattern: String,
     case_fn: CaseFn,
     negated: bool,

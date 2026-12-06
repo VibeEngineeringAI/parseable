@@ -92,7 +92,12 @@ fn production_session_registers_each_text_rule_once_in_order() {
                 .filter(|(_, n)| *n == name)
                 .map(|(i, _)| i)
                 .collect();
-            assert_eq!(hits.len(), 1, "{name} registered {} times: {names:?}", hits.len());
+            assert_eq!(
+                hits.len(),
+                1,
+                "{name} registered {} times: {names:?}",
+                hits.len()
+            );
             hits[0]
         })
         .collect();

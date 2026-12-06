@@ -945,3 +945,127 @@ async fn fuse_conjuncts_only_fuses_infallible_same_column_legs() {
     // A single leg twice is not a fusion.
     assert!(fuse(&[leg(0, &s), leg(0, &s)], allow_all).is_none());
 }
+
+/// Every text rule, in the server's order: the text-function rewrite before
+/// CSE, then the multi-literal OR, compiled LIKE, compiled regex and fusion.
+fn make_full_session(batch_size: usize) -> SessionContext {
+    let mut config = SessionConfig::default()
+        .with_batch_size(batch_size)
+        .with_target_partitions(2);
+    config.options_mut().execution.parquet.pushdown_filters = true;
+    config.options_mut().execution.parquet.reorder_filters = true;
+    config
+        .options_mut()
+        .execution
+        .parquet
+        .schema_force_view_types = true;
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(config)
+        .with_optimizer_rules(crate::filter_optimizer::with_text_func_rewrite_rule(
+            datafusion::optimizer::Optimizer::new().rules,
+        ))
+        .with_optimizer_rule(Arc::new(
+            crate::filter_optimizer::multi_literal::MultiLiteralOrRule,
+        ))
+        .with_optimizer_rule(Arc::new(CompiledILikeRule))
+        .with_optimizer_rule(Arc::new(CompiledRegexRule))
+        .with_optimizer_rule(Arc::new(FusedTextAndRule))
+        .build();
+    SessionContext::new_with_state(state)
+}
+
+/// True if any expression in `plan` calls a UDF named `name`.
+fn calls_udf(plan: &LogicalPlan, name: &str) -> bool {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                if let Expr::ScalarFunction(function) = e
+                    && function.func.name() == name
+                {
+                    found = true;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })
+    .unwrap();
+    found
+}
+
+/// A conjunct produced by the multi-literal OR rule (`compiled_any_of`) or the
+/// text-function rewrite (`compiled_lower_like` and friends) no longer blocks
+/// fusion of the other same-column legs, and results still match stock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fusion_sees_through_or_and_text_func_udfs() {
+    let dir = TempDir::new().unwrap();
+    let stock = make_session(Mode::Stock, 64);
+    let full = make_full_session(64);
+    for ctx in [&stock, &full] {
+        register_all(ctx, &dir).await;
+    }
+    let cases = [
+        (
+            "s ILIKE '%e%' AND (s ILIKE '%disk%' OR s ILIKE '%kelvin%') AND s NOT ILIKE '%x%'",
+            "compiled_any_of",
+        ),
+        (
+            // DataFusion pushes the NOT through the OR, so every conjunct is
+            // a plain leg and all of them fuse.
+            "s ILIKE '%e%' AND NOT (s ILIKE '%disk%' OR s ILIKE '%kelvin%') AND s NOT ILIKE '%x%'",
+            "fused_text_and",
+        ),
+        (
+            "(s LIKE '%err%' OR s LIKE '%DISK%' OR s ~ 'kelvin') AND s ILIKE '%r%' AND s ~* 'o'",
+            "compiled_any_of",
+        ),
+        (
+            "s ILIKE '%e%' AND lower(s) LIKE '%rr%' AND s NOT ILIKE '%x%'",
+            "compiled_lower_like",
+        ),
+        (
+            "s ILIKE '%e%' AND upper(s) NOT LIKE '%DISK%' AND s ~ 'r'",
+            "compiled_upper_not_like",
+        ),
+        (
+            "lower(o) LIKE '%e%' AND s ILIKE '%r%' AND s NOT ILIKE '%\u{212A}%' \
+             AND (o ILIKE '%a%' OR o ILIKE '%\u{017F}%')",
+            "compiled_lower_like",
+        ),
+    ];
+    for (predicate, udf) in cases {
+        for table in all_tables() {
+            let sql = format!("SELECT count(*) FROM {table} WHERE {predicate}");
+            let plan = optimized_plan(&full, &sql).await;
+            // The OR / text-function rules may leave dictionary columns to
+            // the per-leg rules; every other table must get the UDF.
+            assert!(
+                table.starts_with("t_dict") || calls_udf(&plan, udf),
+                "{predicate} on {table}: no {udf}\n{plan}"
+            );
+            assert!(
+                !fused_calls(&plan).is_empty(),
+                "{predicate} on {table} must fuse:\n{plan}"
+            );
+            for shape in 0..6 {
+                assert_same(&stock, &full, &query(shape, table, predicate)).await;
+            }
+        }
+    }
+
+    // An OR / text-function UDF over an input that may fail still blocks.
+    let blocked = [
+        "s ILIKE '%e%' AND lower(s || CAST(1 / (id - id) AS VARCHAR)) LIKE '%rr%' \
+         AND s NOT ILIKE '%x%'",
+        "s ILIKE '%e%' AND (s ~ o OR s ILIKE '%disk%') AND s NOT ILIKE '%x%'",
+    ];
+    for predicate in blocked {
+        let sql = format!("SELECT count(*) FROM t_utf8 WHERE {predicate}");
+        let plan = optimized_plan(&full, &sql).await;
+        assert!(
+            fused_calls(&plan).is_empty(),
+            "{predicate} must not fuse:\n{plan}"
+        );
+    }
+}
