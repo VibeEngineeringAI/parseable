@@ -5014,6 +5014,7 @@ dependencies = [
 name = "parseable-query-core"
 version = "3.2.5"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arrow-array",
  "arrow-schema",

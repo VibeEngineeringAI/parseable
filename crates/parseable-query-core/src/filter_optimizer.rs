@@ -70,6 +70,7 @@
 
 pub(crate) mod fusion;
 mod like_kernels;
+pub mod multi_literal;
 
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};

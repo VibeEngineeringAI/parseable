@@ -11,6 +11,9 @@ workspace = true
 [dependencies]
 parseable-common = { path = "../parseable-common" }
 anyhow = { version = "1.0", features = ["backtrace"] }
+# Multi-needle (Teddy) search for fused OR-ed text predicates; already in the
+# tree through `regex`.
+aho-corasick = "1.1.4"
 # `test-support` fixtures only.
 chrono = { version = "0.4", optional = true }
 arrow-array = "59.2.0"

@@ -885,6 +885,9 @@ impl Query {
             .with_default_features()
             .with_config(config)
             .with_runtime_env(runtime)
+            .with_optimizer_rule(Arc::new(
+                filter_optimizer::multi_literal::MultiLiteralOrRule,
+            ))
             .with_optimizer_rule(Arc::new(filter_optimizer::CompiledILikeRule))
             .with_optimizer_rule(Arc::new(regex_optimizer::CompiledRegexRule))
             // After the two rules above: fuses the UDFs they produce.
