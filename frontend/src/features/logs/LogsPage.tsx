@@ -32,10 +32,9 @@ import { emptyExpression, narrowLogExpression, MAX_LOG_ROWS } from '../../lib/lo
 import {
   compileLogCriteria,
   buildRowsFromCriteria,
-  buildHistogramFromCriteria,
-  histogramBuckets,
   type LogFilterExpression,
 } from '../../lib/logQuery';
+import { useLogHistogram } from './useLogHistogram';
 import { useApp } from '../../app/AppProvider';
 import { ApiError } from '../../lib/client';
 import { useAsync } from '../../hooks/useAsync';
@@ -390,22 +389,16 @@ export function LogsPage() {
       !nativeNavigation &&
       !restoreNavigation,
   });
-  const histogram = useAsync(
-    useCallback(
-      async (signal) => {
-        if (!ready || !criteria) return undefined;
-        const rows = await client.query(
-          {
-            sql: buildHistogramFromCriteria(criteria, bounds),
-            ...bounds,
-          },
-          signal,
-        );
-        return histogramBuckets(rows, bounds);
-      },
-      [client, ready, criteria, bounds],
-    ),
-  );
+  const histogram = useLogHistogram({
+    client,
+    ready,
+    criteria,
+    bounds,
+    timestampField,
+    limit,
+    show: showHistogram,
+    rows: results,
+  });
   if (results.data && rowFields.rows !== results.data)
     setRowFields({ rows: results.data, fields: [...new Set(results.data.flatMap(Object.keys))] });
   const fields = schema.data?.length ? schema.data : rowFields.fields;
@@ -653,7 +646,9 @@ export function LogsPage() {
                       loaded
                       {histogram.data
                         ? ` of ${histogram.data.total.toLocaleString()} matching`
-                        : ''}
+                        : !showHistogram && results.data.length >= limit
+                          ? ' · limit reached, more may match'
+                          : ''}
                     </span>
                   </h2>
                   <div className="inline wrap results-actions">

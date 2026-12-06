@@ -18,7 +18,7 @@ export type HistogramAggregate = {
   end: number;
   interval: number;
 };
-type Bounds = { startTime: string; endTime: string };
+export type Bounds = { startTime: string; endTime: string };
 function join(parts: string[], combinator: 'and' | 'or'): string {
   if (combinator !== 'and' && combinator !== 'or') throw new Error('Unsupported filter combinator');
   return parts.length ? `(${parts.join(` ${combinator.toUpperCase()} `)})` : '';
@@ -89,7 +89,7 @@ export function buildExplorerQuery(
   );
 }
 
-function histogramGeometry(bounds: Bounds) {
+export function histogramGeometry(bounds: Bounds) {
   const normalized = timeBounds(bounds);
   const start = Date.parse(normalized.startTime),
     end = Date.parse(normalized.endTime);

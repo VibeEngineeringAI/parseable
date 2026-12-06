@@ -123,6 +123,17 @@ test('custom partition formats selected timezone in rows and details', async ({ 
   expect(queries.find((q) => q.query.startsWith('SELECT *'))?.query).toContain(
     'ORDER BY "event_time" DESC',
   );
+  // One row under a limit of 100 is every match: the histogram bins it by the
+  // partition field without a second query.
+  await expect(page.getByText('1 matching events', { exact: true })).toBeVisible();
+  expect(queries.some((q) => q.query.includes('DATE_BIN'))).toBe(false);
+});
+test('custom partition bins the histogram query when the records fill the limit', async ({
+  page,
+}) => {
+  const queries = await fixture(page, 'event_time');
+  await page.goto(shared({ limit: 1, columns: ['event_time', 'message'] }));
+  await expect(page.getByText('250 matching events', { exact: true })).toBeVisible();
   expect(queries.find((q) => q.query.includes('DATE_BIN'))?.query).toContain(
     '"event_time", TIMESTAMP',
   );
