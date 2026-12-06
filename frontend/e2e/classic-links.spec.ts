@@ -1,5 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 
+type Query = { query: string; startTime: string; endTime: string };
+const MINUTE = 60_000;
+
 /** Only the preserved navigation context may remain after consuming a Logs link. */
 async function expectLogsURL(page: Page, target: string) {
   await expect(page).toHaveURL((url) => {
@@ -11,7 +14,7 @@ async function expectLogsURL(page: Page, target: string) {
 
 /** A live server with two datasets; returns the query requests it receives. */
 async function server(page: Page) {
-  const queries: { query: string; startTime: string; endTime: string }[] = [];
+  const queries: Query[] = [];
   await page.route('**/api/v1/**', async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -61,9 +64,26 @@ test('a classic quick range shows as that range', async ({ page }) => {
   await expectLogsURL(page, '/logs/explore/app');
   await expect(page.getByText('Not carried over')).toHaveCount(0);
   await expect.poll(() => queries.length).toBeGreaterThan(0);
-  const { startTime, endTime } = queries[0];
-  expect(Date.parse(endTime) - Date.parse(startTime)).toBe(10 * 60_000);
+  expectRelativeRange(queries[0], 10 * MINUTE);
 });
+
+/**
+ * Checks that a relative range of `ms` filtered exactly in the SQL, and that
+ * the body sent the same range widened to whole minutes (the server scans
+ * whole minutes; see `wholeMinuteBounds`).
+ */
+function expectRelativeRange(query: Query, ms: number) {
+  const start = /\s>= TIMESTAMP '([^']+)'/.exec(query.query)?.[1];
+  const end = /\s< TIMESTAMP '([^']+)'/.exec(query.query)?.[1];
+  expect(start, query.query).toBeDefined();
+  expect(end, query.query).toBeDefined();
+  const [s, e] = [Date.parse(start!), Date.parse(end!)];
+  expect(e - s).toBe(ms);
+  expect(query).toMatchObject({
+    startTime: new Date(Math.floor(s / MINUTE) * MINUTE).toISOString(),
+    endTime: new Date(Math.ceil(e / MINUTE) * MINUTE).toISOString(),
+  });
+}
 
 /** Opens `path` the way the router's own navigation does, without reloading. */
 async function navigateInApp(page: Page, path: string, usr?: unknown) {
@@ -106,7 +126,7 @@ test('each classic Logs link opened while Logs is open is applied', async ({ pag
   expect(await page.evaluate(() => window.history.state.usr)).toEqual({ from: 'test' });
   await expect.poll(async () => (await lastQuery()).query).toContain(`"level" = 'warn'`);
   const warn = await lastQuery();
-  expect(Date.parse(warn.endTime) - Date.parse(warn.startTime)).toBe(3 * 86_400_000);
+  expectRelativeRange(warn, 3 * 1_440 * MINUTE);
 
   // A link to another dataset is applied after the dataset's own reset.
   await navigateInApp(page, link('other', '30m', 'info'));
@@ -118,7 +138,7 @@ test('each classic Logs link opened while Logs is open is applied', async ({ pag
   await expect.poll(async () => (await lastQuery()).query).toContain('FROM "other"');
   const info = await lastQuery();
   expect(info.query).toContain(`"level" = 'info'`);
-  expect(Date.parse(info.endTime) - Date.parse(info.startTime)).toBe(30 * 60_000);
+  expectRelativeRange(info, 30 * MINUTE);
   // Every query of the other dataset used that link's filter.
   for (const query of queries.filter((q) => q.query.includes('FROM "other"')))
     expect(query.query).toContain(`"level" = 'info'`);
