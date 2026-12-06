@@ -357,6 +357,22 @@ describe('loadHistogram', () => {
     calls[0].settle(serverBins);
     expect((await pending)?.total).toBe(731);
   });
+  it('sends whole-minute body bounds while the SQL keeps the exact range', async () => {
+    const { client, calls } = fakeClient();
+    const exact = { startTime: '2026-10-06T00:00:30.500Z', endTime: '2026-10-06T00:59:10.250Z' };
+    const rows = Array.from({ length: 100 }, (_, i) => row(i % 59));
+    void loadHistogram(
+      {},
+      request(client, { bounds: exact, rows: { loading: false, data: rows } }),
+      live(),
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].request).toMatchObject({
+      startTime: '2026-10-06T00:00:00.000Z',
+      endTime: '2026-10-06T01:00:00.000Z',
+    });
+    expect(calls[0].request.sql).toContain('2026-10-06T00:59:10.250Z');
+  });
   it('waits for the rows, then runs at most one query', async () => {
     const { client, calls } = fakeClient();
     const store: HistogramStore = {};

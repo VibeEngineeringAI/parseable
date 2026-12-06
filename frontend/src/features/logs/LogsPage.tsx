@@ -39,6 +39,7 @@ import { useApp } from '../../app/AppProvider';
 import { ApiError } from '../../lib/client';
 import { useAsync } from '../../hooks/useAsync';
 import { timeBounds, quoteIdentifier, quoteLiteral } from '../../lib/query';
+import { wholeMinuteBounds } from '../../lib/queryBounds';
 import {
   observabilityRange,
   observabilityBounds,
@@ -343,6 +344,9 @@ export function LogsPage() {
       handoffBounds?.range === JSON.stringify(range) ? handoffBounds.bounds : timeBounds(range),
     [range, criteria, revision, handoffBounds],
   );
+  // The SQL filters the exact bounds; the body covers whole minutes so the
+  // server's minute-aligned scan keeps the last partial minute.
+  const transport = useMemo(() => wholeMinuteBounds(bounds), [bounds]);
   const sql = useMemo(
     () => (criteria ? buildRowsFromCriteria(criteria, limit, bounds) : ''),
     [criteria, limit, bounds],
@@ -355,8 +359,9 @@ export function LogsPage() {
     (!hasTraceFocus || appliedView === location.key);
   const results = useAsync(
     useCallback(
-      (signal) => (ready ? client.query({ sql, ...bounds }, signal) : Promise.resolve(undefined)),
-      [client, sql, bounds, ready],
+      (signal) =>
+        ready ? client.query({ sql, ...transport }, signal) : Promise.resolve(undefined),
+      [client, sql, transport, ready],
     ),
   );
   const authorizedDataset = useRef<string | undefined>(undefined);
@@ -535,7 +540,7 @@ export function LogsPage() {
                 className="text-link sql-handoff"
                 aria-label="Open in SQL editor"
                 title="Open in SQL editor"
-                to={`/sql-editor?${new URLSearchParams({ query: sql, start: bounds.startTime, end: bounds.endTime })}`}
+                to={`/sql-editor?${new URLSearchParams({ query: sql, start: transport.startTime, end: transport.endTime })}`}
               >
                 <Terminal size={15} />
               </Link>

@@ -8,6 +8,7 @@ import {
   type LogCriteria,
 } from './logQuery';
 import { quoteIdentifier } from './query';
+import { wholeMinuteBounds } from './queryBounds';
 import type { LogRecord, ParseableClient } from './types';
 
 // ISO 8601 as the server prints Arrow timestamps: naive UTC, or with a Z or
@@ -111,7 +112,12 @@ function query(
 ): Entry {
   const controller = new AbortController();
   const result = client
-    .query({ sql: buildHistogramFromCriteria(criteria, bounds), ...bounds }, controller.signal)
+    // The SQL filters the exact bounds; the body covers whole minutes so the
+    // server's minute-aligned scan keeps the last partial minute.
+    .query(
+      { sql: buildHistogramFromCriteria(criteria, bounds), ...wholeMinuteBounds(bounds) },
+      controller.signal,
+    )
     .then((data) => histogramBuckets(data, bounds));
   const entry: Entry = { criteria, bounds, controller, result, settled: false };
   store.entry = entry;
