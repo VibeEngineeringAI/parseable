@@ -76,6 +76,13 @@
 //! Patterns whose case does not match the function (`lower(x) LIKE '%Error%'`
 //! is false for every non-null row) are left alone.
 //!
+//! A cast around `lower(x)` / `upper(x)` is looked through only when it cannot
+//! fail: to `LargeUtf8` or `Utf8View`, or to `Utf8` from `Utf8`. A narrowing
+//! cast keeps stock's offset-overflow error. One residual difference is
+//! accepted: stock fails when `lower` grows a batch past `i32::MAX` bytes (e.g.
+//! U+023A, 2 bytes, lowercases to 3), while the rewrite never materialises
+//! `lower(x)` and returns the correct rows.
+//!
 //! # Regex functions
 //!
 //! Each function builds its regex from the pattern and flags itself; the
@@ -112,7 +119,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, BooleanArray, GenericStringArray, OffsetSizeTrait, cast::AsArray,
+    Array, BooleanArray, GenericStringArray, OffsetSizeTrait, StringViewArray, cast::AsArray,
 };
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::take;
@@ -150,13 +157,37 @@ const DOTTED_CAPITAL_I_LEAD: u8 = 0xC4;
 const DOTTED_CAPITAL_I_TAIL: u8 = 0xB0;
 const LONG_S_LEAD: u8 = 0xC5;
 const LONG_S_TAIL: u8 = 0xBF;
+/// Longest value a `Utf8View` view stores inline (after its 4-byte length).
+const MAX_INLINE_VIEW_LEN: usize = 12;
 
 /// Logical optimizer rule; register it before
 /// [`CompiledILikeRule`](super::CompiledILikeRule) and
 /// [`CompiledRegexRule`](crate::regex_optimizer::CompiledRegexRule), which
-/// then compile what it produces in the same optimizer pass.
+/// then compile what it produces in the same optimizer pass, and before
+/// DataFusion's common-subexpression elimination (see
+/// [`with_text_func_rewrite_rule`]).
 #[derive(Debug, Default)]
 pub struct TextFuncRewriteRule;
+
+/// Name of DataFusion's common-subexpression elimination rule.
+const COMMON_SUBEXPR_ELIMINATE: &str = "common_sub_expression_eliminate";
+
+/// `rules` (normally DataFusion's defaults, `Optimizer::new().rules`) with
+/// [`TextFuncRewriteRule`] inserted just before common-subexpression
+/// elimination, or appended if that rule is absent. CSE would otherwise hoist
+/// a repeated `lower(x)` (`lower(x) LIKE 'a' OR lower(x) LIKE 'b'`) into a
+/// projection the rule cannot see through. Register the compiled-matcher
+/// rules after the returned list.
+pub fn with_text_func_rewrite_rule(
+    mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
+) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+    let at = rules
+        .iter()
+        .position(|rule| rule.name() == COMMON_SUBEXPR_ELIMINATE)
+        .unwrap_or(rules.len());
+    rules.insert(at, Arc::new(TextFuncRewriteRule));
+    rules
+}
 
 impl OptimizerRule for TextFuncRewriteRule {
     fn name(&self) -> &str {
@@ -344,8 +375,10 @@ fn contains_fallback_char(bytes: &[u8], dotted_capital_i: bool, long_s: bool) ->
     }
 }
 
-/// `x` if `expr` is `lower(x)` / `upper(x)`, possibly behind a cast to a
-/// string type (casts between string types never change a value).
+/// `x` if `expr` may be `lower(x)` / `upper(x)`, possibly behind casts to a
+/// string type (casts between string types never change a value). A cheap,
+/// schema-free over-approximation for the pre-check; rewrites use
+/// [`checked_case_function_arg`].
 fn case_function_arg(expr: &Expr) -> Option<(CaseFn, &Expr)> {
     match expr {
         Expr::ScalarFunction(ScalarFunction { func, args }) if args.len() == 1 => {
@@ -365,6 +398,27 @@ fn case_function_arg(expr: &Expr) -> Option<(CaseFn, &Expr)> {
             case_function_arg(expr)
         }
         _ => None,
+    }
+}
+
+/// [`case_function_arg`], but looking through a cast only when it cannot fail:
+/// to `LargeUtf8` or `Utf8View`, or to `Utf8` from `Utf8`. A narrowing cast to
+/// `Utf8` fails (or panics, from `Utf8View`) once a batch exceeds `i32::MAX`
+/// bytes, and skipping it would turn that error into an answer.
+fn checked_case_function_arg<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<(CaseFn, &'a Expr)> {
+    match expr {
+        Expr::Cast(Cast { expr: inner, field }) => {
+            let infallible = match field.data_type() {
+                DataType::LargeUtf8 | DataType::Utf8View => true,
+                DataType::Utf8 => inner.get_type(schema).ok()? == DataType::Utf8,
+                _ => false,
+            };
+            if !infallible {
+                return None;
+            }
+            checked_case_function_arg(inner, schema)
+        }
+        _ => case_function_arg(expr),
     }
 }
 
@@ -468,7 +522,7 @@ fn rewrite_case_fold_like(like: &Like, schema: &DFSchema) -> Option<Expr> {
     if like.case_insensitive {
         return None;
     }
-    let (case_fn, arg) = case_function_arg(&like.expr)?;
+    let (case_fn, arg) = checked_case_function_arg(&like.expr, schema)?;
     // Same normalisation `CompiledILikeRule` applies: `ESCAPE '<c>'` becomes the
     // equivalent backslash-escaped pattern.
     let (like, _) = normalize_escape_char(like.clone(), schema);
@@ -491,12 +545,12 @@ fn rewrite_case_fold_equality(binary: &BinaryExpr, schema: &DFSchema) -> Option<
         Operator::NotEq => true,
         _ => return None,
     };
-    let (call, literal) = if case_function_arg(&binary.left).is_some() {
+    let (call, literal) = if checked_case_function_arg(&binary.left, schema).is_some() {
         (binary.left.as_ref(), binary.right.as_ref())
     } else {
         (binary.right.as_ref(), binary.left.as_ref())
     };
-    let (case_fn, arg) = case_function_arg(call)?;
+    let (case_fn, arg) = checked_case_function_arg(call, schema)?;
     let value = extract_constant_pattern(literal)?;
     if literal.nullable(schema).unwrap_or(true) {
         return None;
@@ -638,7 +692,7 @@ impl CaseFoldLikeUdf {
             DataType::Utf8View => {
                 let array = array.as_string_view();
                 let folded = self.folded.eval_string_view(array, self.negated)?;
-                if self.fallback.is_never() {
+                if self.fallback.is_never() || !self.view_array_may_need_fallback(array) {
                     return Ok(folded);
                 }
                 self.patch_fallback_rows(folded, |i| array.value(i))
@@ -659,6 +713,30 @@ impl CaseFoldLikeUdf {
             return Ok(folded);
         }
         self.patch_fallback_rows(folded, |i| array.value(i))
+    }
+
+    /// False only if no row of `array` needs the fallback, checked without a
+    /// per-row search: one scan per data buffer (which holds every value
+    /// longer than 12 bytes) plus the inline bytes of the short views. Bytes
+    /// the views do not reference can only cause a needless per-row pass. If
+    /// the buffers are much larger than the values they hold (a small slice
+    /// of a large batch), the per-row pass is cheaper and is used instead.
+    fn view_array_may_need_fallback(&self, array: &StringViewArray) -> bool {
+        let mut long_bytes = 0usize;
+        for &view in array.views().iter() {
+            let len = view as u32 as usize;
+            if len > MAX_INLINE_VIEW_LEN {
+                long_bytes += len;
+            } else if self.fallback.applies(&view.to_le_bytes()[4..4 + len]) {
+                return true;
+            }
+        }
+        let buffers = array.data_buffers();
+        let buffer_bytes: usize = buffers.iter().map(|b| b.len()).sum();
+        if buffer_bytes > long_bytes.saturating_mul(2).saturating_add(4096) {
+            return true;
+        }
+        buffers.iter().any(|b| self.fallback.applies(b.as_slice()))
     }
 
     /// Replaces the verdict of every non-null fallback row by the stock one.

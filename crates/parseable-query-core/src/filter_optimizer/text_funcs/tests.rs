@@ -70,7 +70,10 @@ fn make_session(mode: Mode, batch_size: usize) -> SessionContext {
         .with_default_features()
         .with_config(config);
     if matches!(mode, Mode::TextOnly | Mode::Full) {
-        builder = builder.with_optimizer_rule(Arc::new(TextFuncRewriteRule));
+        // As in production: before CSE, see `with_text_func_rewrite_rule`.
+        builder = builder.with_optimizer_rules(with_text_func_rewrite_rule(
+            datafusion::optimizer::Optimizer::new().rules,
+        ));
     }
     if matches!(mode, Mode::Fork | Mode::Full) {
         builder = builder
@@ -1515,5 +1518,888 @@ async fn parquet_filter_pushdown_is_preserved() {
                 "Parquet mismatch for `{sql}`"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent tester (fts round 2): adversarial differential tests
+// ---------------------------------------------------------------------------
+
+/// Deterministic xorshift64* so failures replay from `TFR_SEED`.
+struct TesterRng(u64);
+
+impl TesterRng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+fn tester_env(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Every scalar value with any case behaviour: a different lowercase or
+/// uppercase, or a non-trivial simple fold orbit.
+static TESTER_CASED: Lazy<Vec<char>> = Lazy::new(|| {
+    all_scalars()
+        .filter(|&c| {
+            let mut l = c.to_lowercase();
+            let mut u = c.to_uppercase();
+            let same_lower = l.next() == Some(c) && l.next().is_none();
+            let same_upper = u.next() == Some(c) && u.next().is_none();
+            !(same_lower && same_upper) || orbit(c).len() > 1
+        })
+        .collect()
+});
+
+/// Characters picked by hand: length-changing maps, final sigma, Turkish,
+/// ligatures, combining marks, the std/regex skew pairs.
+const TESTER_SPECIALS: &[&str] = &[
+    "\u{0130}",
+    "\u{0131}",
+    "i\u{0307}",
+    "\u{0307}",
+    "\u{017F}",
+    "\u{212A}",
+    "\u{212B}",
+    "\u{2126}",
+    "\u{00DF}",
+    "\u{1E9E}",
+    "SS",
+    "ss",
+    "\u{FB01}",
+    "\u{FB00}",
+    "\u{FB05}",
+    "\u{FB06}",
+    "\u{0149}",
+    "\u{01F0}",
+    "\u{0390}",
+    "\u{1FB3}",
+    "\u{1FBC}",
+    "\u{0345}",
+    "\u{03B9}",
+    "\u{1FBE}",
+    "\u{03A3}",
+    "\u{03C3}",
+    "\u{03C2}",
+    "\u{0391}\u{03A3}",
+    "\u{0391}\u{03A3} ",
+    "\u{0391}\u{03A3}\u{0391}",
+    " \u{03A3} ",
+    "\u{0391}.\u{03A3}",
+    "\u{0391}\u{03A3}\u{0307}",
+    "\u{01C4}",
+    "\u{01C5}",
+    "\u{01C6}",
+    "\u{03D1}",
+    "\u{03F4}",
+    "\u{00B5}",
+    "\u{A7CE}",
+    "\u{A7CF}",
+    "\u{A7D2}",
+    "\u{A7D3}",
+    "\u{A7D4}",
+    "\u{A7D5}",
+    "\u{16EA0}",
+    "\u{16EBB}",
+    "\u{13A0}",
+    "\u{AB70}",
+    "\u{1C90}",
+    "\u{10D0}",
+    "\u{10400}",
+    "\u{10428}",
+    "\u{1E900}",
+    "\u{1E922}",
+    "%",
+    "_",
+    "\\",
+];
+
+fn tester_random_char(rng: &mut TesterRng) -> char {
+    match rng.below(10) {
+        0..=3 => *rng.pick(TESTER_CASED.as_slice()),
+        4..=6 => char::from(b'a' + rng.below(26) as u8),
+        7 => char::from(b'A' + rng.below(26) as u8),
+        8 => *rng.pick(&[' ', '.', '-', '1', '\n', '\u{1F680}', '\u{65E5}']),
+        _ => rng.pick(TESTER_SPECIALS).chars().next().unwrap(),
+    }
+}
+
+fn tester_random_row(rng: &mut TesterRng) -> Option<String> {
+    if rng.below(12) == 0 {
+        return None;
+    }
+    let mut s = String::new();
+    let tokens = rng.below(9);
+    for _ in 0..tokens {
+        if rng.below(4) == 0 {
+            s.push_str(rng.pick(TESTER_SPECIALS));
+        } else {
+            s.push(tester_random_char(rng));
+        }
+    }
+    // Some rows long enough for out-of-line views and the SIMD kernels.
+    if rng.below(8) == 0 {
+        let pad = "x".repeat(16 + rng.below(40));
+        s = format!("{pad}{s}{pad}");
+    }
+    Some(s)
+}
+
+/// A pattern literal that the function's output could plausibly contain.
+fn tester_pattern_literal(rng: &mut TesterRng, case_fn: CaseFn) -> String {
+    let c = tester_random_char(rng);
+    let mapped: String = match (case_fn, rng.below(5)) {
+        (_, 0) => c.to_string(),
+        (CaseFn::Lower, _) => c.to_lowercase().collect(),
+        (CaseFn::Upper, _) => c.to_uppercase().collect(),
+    };
+    mapped
+        .chars()
+        .map(literal_pattern)
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+fn tester_random_pattern(rng: &mut TesterRng, case_fn: CaseFn) -> String {
+    let mut p = String::new();
+    for _ in 0..rng.below(6) {
+        match rng.below(10) {
+            0 | 1 => p.push('%'),
+            2 => p.push('_'),
+            3 => p.push_str(rng.pick(&["\\%", "\\_", "\\\\", "\\a", "\\A"])),
+            _ => p.push_str(&tester_pattern_literal(rng, case_fn)),
+        }
+    }
+    // A dangling escape now and then.
+    if rng.below(40) == 0 {
+        p.push('\\');
+    }
+    p
+}
+
+fn tester_arrays(rows: &[Option<String>]) -> Vec<ArrayRef> {
+    [
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+    ]
+    .iter()
+    .map(|dt| array_of(dt, rows))
+    .collect()
+}
+
+/// Massive randomized differential of the real kernels against stock
+/// `str::to_{lower,upper}case` + Arrow `like`. `TFR_ITERS` scales it up.
+#[test]
+fn tester_massive_random_case_fold_differential() {
+    let iters = tester_env("TFR_ITERS", 4_000);
+    let mut rng = TesterRng(tester_env("TFR_SEED", 0x5EED_CAFE_F00D_0001) | 1);
+    let (mut accepted, mut fallback_rows, mut compared_rows) = (0u64, 0u64, 0u64);
+    for iter in 0..iters {
+        let case_fn = if rng.below(3) == 0 {
+            CaseFn::Upper
+        } else {
+            CaseFn::Lower
+        };
+        let negated = rng.below(4) == 0;
+        let pattern = tester_random_pattern(&mut rng, case_fn);
+        let Some(udf) = udf_for(&pattern, case_fn, negated) else {
+            continue;
+        };
+        accepted += 1;
+        let rows: Vec<Option<String>> = (0..48).map(|_| tester_random_row(&mut rng)).collect();
+        let expected = stock_case_like(&rows, &pattern, case_fn, negated);
+        fallback_rows += rows
+            .iter()
+            .flatten()
+            .filter(|r| udf.fallback.applies(r.as_bytes()))
+            .count() as u64;
+        for array in tester_arrays(&rows) {
+            compared_rows += rows.len() as u64;
+            assert_eq!(
+                udf_result(&udf, array.as_ref()),
+                expected,
+                "iter {iter}: {case_fn:?} negated={negated} pattern={pattern:?} on {}\nrows={rows:?}",
+                array.data_type()
+            );
+        }
+    }
+    println!(
+        "tester random differential: {iters} patterns, {accepted} accepted, \
+         {compared_rows} row verdicts compared, {fallback_rows} fallback rows"
+    );
+    assert!(
+        accepted * 5 >= iters,
+        "too few accepted patterns: {accepted}"
+    );
+}
+
+/// Exhaustive over every cased scalar `c` as a pattern literal, in every
+/// kernel shape (exact, prefix, suffix, contains, literal chain, `_` next to
+/// it), on rows built from everything that lowercases or folds to `c`.
+#[test]
+fn tester_every_cased_literal_in_every_kernel_shape() {
+    let mut preimage: std::collections::HashMap<char, Vec<char>> = Default::default();
+    for y in all_scalars() {
+        let mut it = y.to_lowercase();
+        if let (Some(l), None) = (it.next(), it.next())
+            && l != y
+        {
+            preimage.entry(l).or_default().push(y);
+        }
+        let mut it = y.to_uppercase();
+        if let (Some(u), None) = (it.next(), it.next())
+            && u != y
+        {
+            preimage.entry(u).or_default().push(y);
+        }
+    }
+    let mut targets: std::collections::BTreeSet<char> = preimage.keys().copied().collect();
+    targets.extend(TESTER_CASED.iter().copied());
+    targets.extend(('A'..='Z').chain('a'..='z').chain(['%', '_', '\\', '1']));
+
+    let (mut accepted_lower, mut accepted_upper, mut verdicts) = (0u64, 0u64, 0u64);
+    for c in targets {
+        let mut related: Vec<char> = orbit(c);
+        related.push(c);
+        related.extend(preimage.get(&c).into_iter().flatten());
+        related.extend(c.to_lowercase());
+        related.extend(c.to_uppercase());
+        related.extend(['\u{0130}', '\u{017F}', '\u{0131}', '\u{0307}', '\u{03A3}']);
+        let snapshot = related.clone();
+        for r in snapshot {
+            related.extend(orbit(r));
+        }
+        related.sort_unstable();
+        related.dedup();
+
+        let mut rows: Vec<Option<String>> = vec![None, Some(String::new())];
+        for &r in &related {
+            for row in [
+                format!("{r}"),
+                format!("x{r}"),
+                format!("{r}x"),
+                format!("ab{r}cd"),
+                format!("{r}{r}"),
+                format!("x{r}z{r}"),
+                format!("{r}z"),
+                format!("{}{r}{}", "q".repeat(17), "w".repeat(17)),
+                format!("\u{0130}{r}"),
+                format!("{r}\u{03A3}"),
+            ] {
+                rows.push(Some(row));
+            }
+        }
+        let arrays = tester_arrays(&rows);
+        let lowered = stock_convert(&rows, CaseFn::Lower);
+        let uppered = stock_convert(&rows, CaseFn::Upper);
+
+        let l = literal_pattern(c);
+        let shapes = [
+            l.clone(),
+            format!("%{l}%"),
+            format!("{l}%"),
+            format!("%{l}"),
+            format!("_{l}%"),
+            format!("%{l}_"),
+            format!("%x{l}%"),
+            format!("%{l}x%"),
+            format!("%{l}%z%"),
+            format!("{l}{l}"),
+            format!("%{l}%{l}%"),
+            format!("{l}_"),
+            format!("x{l}z{l}"),
+            format!("%ab{l}cd%"),
+        ];
+        for pattern in &shapes {
+            for case_fn in [CaseFn::Lower, CaseFn::Upper] {
+                let converted = match case_fn {
+                    CaseFn::Lower => &lowered,
+                    CaseFn::Upper => &uppered,
+                };
+                for negated in [false, true] {
+                    let Some(udf) = udf_for(pattern, case_fn, negated) else {
+                        continue;
+                    };
+                    match case_fn {
+                        CaseFn::Lower => accepted_lower += 1,
+                        CaseFn::Upper => accepted_upper += 1,
+                    }
+                    let expected = stock_like(converted, pattern, negated);
+                    for array in &arrays {
+                        verdicts += rows.len() as u64;
+                        assert_eq!(
+                            udf_result(&udf, array.as_ref()),
+                            expected,
+                            "U+{:04X} pattern {pattern:?} {case_fn:?} negated={negated} on {}",
+                            c as u32,
+                            array.data_type()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "tester shapes: {accepted_lower} lower / {accepted_upper} upper UDFs, {verdicts} verdicts"
+    );
+    assert!(accepted_lower > 10_000, "{accepted_lower}");
+    assert!(accepted_upper > 500, "{accepted_upper}");
+}
+
+/// Tries to break the runtime-derived skew guard: for every scalar whose
+/// single-character lowercase differs from it, the lowercase used as a
+/// literal is either declined or matches that scalar through the real
+/// compiled ILIKE matcher (not regex-syntax's class folding).
+#[test]
+fn tester_skew_guard_agrees_with_the_compiled_matcher() {
+    let mut declined_skew = Vec::new();
+    for y in all_scalars() {
+        let mut it = y.to_lowercase();
+        let (Some(l), None) = (it.next(), it.next()) else {
+            continue;
+        };
+        if l == y {
+            continue;
+        }
+        let pattern = literal_pattern(l);
+        for p in [
+            pattern.clone(),
+            format!("%{pattern}%"),
+            format!("{pattern}%"),
+        ] {
+            let Some(udf) = udf_for(&p, CaseFn::Lower, false) else {
+                declined_skew.push(l);
+                continue;
+            };
+            let rows = vec![Some(y.to_string()), Some(format!("x{y}x"))];
+            let expected = stock_case_like(&rows, &p, CaseFn::Lower, false);
+            assert_eq!(
+                expected[0],
+                Some(true),
+                "stock: lower(U+{:04X}) LIKE {p:?}",
+                y as u32
+            );
+            for array in tester_arrays(&rows) {
+                assert_eq!(
+                    udf_result(&udf, array.as_ref()),
+                    expected,
+                    "U+{:04X} lowercases to U+{:04X}; pattern {p:?} on {}",
+                    y as u32,
+                    l as u32,
+                    array.data_type()
+                );
+            }
+        }
+    }
+    declined_skew.sort_unstable();
+    declined_skew.dedup();
+    // Every skew target is declined; other declines are for other reasons
+    // (uppercase partners that lowercase elsewhere, sigma, ...).
+    for skew in LOWERCASE_FOLD_SKEW.iter() {
+        assert!(
+            declined_skew.binary_search(skew).is_ok(),
+            "U+{:04X}",
+            *skew as u32
+        );
+    }
+    println!(
+        "tester skew: {} skew targets, {} declined lowercase literals",
+        LOWERCASE_FOLD_SKEW.len(),
+        declined_skew.len()
+    );
+}
+
+/// Extra rows for the SQL tests: final sigma, ligatures, length-changing maps.
+fn tester_sql_values() -> Vec<Option<String>> {
+    let mut values = corpus_values();
+    for s in [
+        "\u{0391}\u{03A3}",
+        "\u{0391}\u{03A3} \u{0391}",
+        "\u{03A3}",
+        "\u{0130}\u{03A3}\u{0391}\u{03A3}",
+        "\u{017F}\u{0391}\u{03A3}",
+        "\u{FB01}le",
+        "FILE",
+        "file",
+        "stra\u{00DF}e",
+        "STRASSE",
+        "SS",
+        "\u{00DF}",
+        "a%b",
+        "A%B",
+        "a_b",
+        "aXb",
+        "a\\b",
+        "A\\B",
+        "i\u{0307}stanbul",
+        "\u{0130}STANBUL",
+        "\u{A7CE}",
+        "\u{A7CF}",
+        "\u{16EA0}",
+        "\u{16EBB}",
+        "\u{1FB3}",
+        "\u{1FBC}",
+        "\u{0390}",
+        "error\u{0130}",
+    ] {
+        values.push(Some(s.to_owned()));
+    }
+    values.push(None);
+    values
+}
+
+/// `=` / `<>` / `IN` / ESCAPE / nested and cast-wrapped shapes, filters and
+/// projections, compared with stock on Utf8 and Utf8View.
+#[tokio::test]
+async fn tester_sql_equality_nesting_and_casts_match_stock() {
+    let values = tester_sql_values();
+    let predicates = [
+        "lower(s) = 'a%b'",
+        "lower(s) = 'a_b'",
+        "lower(s) = 'a\\b'",
+        "'a_b' = lower(s)",
+        "lower(s) <> 'a%b'",
+        "lower(s) = ''",
+        "lower(s) IN ('istanbul', 'i\u{0307}stanbul', 'file')",
+        "lower(s) NOT IN ('istanbul', 'i\u{0307}stanbul', 'file')",
+        "upper(s) = 'SS'",
+        "upper(s) = 'FILE'",
+        "upper(s) IN ('SS', 'STRASSE', 'FILE')",
+        "upper(s) LIKE 'S_'",
+        "upper(s) LIKE '_'",
+        "upper(s) LIKE 'FI%'",
+        "upper(s) LIKE 'A\\%B'",
+        "upper(s) LIKE 'A\\\\B'",
+        "lower(s) LIKE 'a\\\\b'",
+        "lower(s) LIKE 'a\\%b'",
+        "lower(s) LIKE '%\\'",
+        "lower(s) LIKE '\\'",
+        "lower(s) LIKE 'i%' ESCAPE '\\'",
+        "lower(s) LIKE '_stanbul'",
+        "lower(s) LIKE '__stanbul'",
+        "lower(s) LIKE '%\u{03B1}_'",
+        "lower(s) LIKE '\u{03B1}%'",
+        "lower(s) LIKE '%\u{1FB3}%'",
+        "lower(s) LIKE '%\u{0390}%'",
+        "lower(upper(s)) LIKE '%ss%'",
+        "lower(upper(s)) = 'file'",
+        "upper(lower(s)) LIKE '%I%'",
+        "upper(lower(s)) = 'SS'",
+        "lower(arrow_cast(s, 'LargeUtf8')) LIKE '%i%'",
+        "arrow_cast(lower(s), 'LargeUtf8') LIKE '%i%'",
+        "arrow_cast(lower(s), 'Utf8') LIKE '%i%'",
+        "arrow_cast(upper(s), 'Utf8View') LIKE '%S%'",
+        "CAST(lower(s) AS VARCHAR) LIKE '%s%'",
+        "lower(s) LIKE '%i%' OR lower(s) LIKE '%s%'",
+        "lower(s) LIKE '%i%' AND lower(s) NOT LIKE '%k%'",
+        "CASE WHEN lower(s) LIKE '%i%' THEN upper(s) = 'SS' ELSE lower(s) = 'file' END",
+        "coalesce(lower(s) LIKE '%e%', false)",
+    ];
+    for dt in [DataType::Utf8View, DataType::Utf8] {
+        let sessions = sessions_for(&dt, &values);
+        for predicate in predicates {
+            for sql in [
+                format!("SELECT id FROM t WHERE {predicate}"),
+                format!("SELECT id, {predicate} FROM t"),
+                format!("SELECT id FROM t WHERE ({predicate}) IS NOT TRUE"),
+                format!("SELECT CAST(count(*) FILTER (WHERE {predicate}) AS INT) AS id FROM t"),
+            ] {
+                assert_same_everywhere(&sessions, &sql, &format!("{dt}")).await;
+            }
+        }
+        // GROUP BY on a rewritten expression keeps its name and groups.
+        assert_same_everywhere(
+            &sessions,
+            "SELECT CAST(count(*) AS INT) AS id, lower(s) LIKE '%i%' AS m FROM t GROUP BY lower(s) LIKE '%i%'",
+            "group by",
+        )
+        .await;
+    }
+}
+
+const TESTER_REGEX_PATTERNS: &[&str] = &[
+    "",
+    "e",
+    "(a)|(b)",
+    "(x)?e",
+    "(?<n>e)(r)",
+    "e*",
+    "^",
+    "$",
+    "^$",
+    "\\b",
+    "(?m)^b$",
+    "(?s)a.b",
+    "a\\nb",
+    "\\d+",
+    "\\p{Greek}",
+    "\u{212A}",
+    "(?i)K",
+    "[[:alpha:]]+",
+    "(",
+    "[",
+    "\\p{NoSuchClass}",
+    "a{2000000}",
+    "\\",
+];
+
+const TESTER_REGEX_FLAGS: &[Option<&str>] = &[
+    None,
+    Some(""),
+    Some("i"),
+    Some("c"),
+    Some("n"),
+    Some("s"),
+    Some("m"),
+    Some("x"),
+    Some("U"),
+    Some("R"),
+    Some("u"),
+    Some("is"),
+    Some("si"),
+    Some("-i"),
+    Some("i-s"),
+    Some("ii"),
+    Some("I"),
+    Some(" "),
+    Some("g"),
+    Some("gi"),
+    Some("ig"),
+    Some("i)|(?s"),
+];
+
+fn tester_regex_predicates(p: &str, flags: Option<&str>) -> Vec<String> {
+    let p = quote(p);
+    match flags {
+        None => vec![
+            format!("regexp_match(s, {p}) IS NOT NULL"),
+            format!("regexp_match(s, {p}) IS NULL"),
+            format!("regexp_like(s, {p})"),
+            format!("regexp_count(s, {p}) > 0"),
+            format!("regexp_count(s, {p}) <= 0"),
+            format!("0 < regexp_count(s, {p}, 1)"),
+            format!("regexp_instr(s, {p}) >= 1"),
+            format!("regexp_instr(s, {p}, 1, 1) = 0"),
+        ],
+        Some(f) => {
+            let f = quote(f);
+            vec![
+                format!("regexp_match(s, {p}, {f}) IS NOT NULL"),
+                format!("regexp_match(s, {p}, {f}) IS NULL"),
+                format!("regexp_like(s, {p}, {f})"),
+                format!("regexp_count(s, {p}, 1, {f}) > 0"),
+                format!("regexp_count(s, {p}, 1, {f}) = 0"),
+                format!("regexp_instr(s, {p}, 1, 1, {f}) > 0"),
+                format!("regexp_instr(s, {p}, 1, 1, {f}, 0) <> 0"),
+                format!("1 > regexp_instr(s, {p}, 1, 1, {f})"),
+            ]
+        }
+    }
+}
+
+/// Every pattern x flag x shape, filter and projection, rows or error text
+/// identical to stock (NULL rows, empty rows, newlines included).
+#[tokio::test]
+async fn tester_regex_function_matrix_matches_stock() {
+    let mut values = tester_sql_values();
+    values.extend([
+        Some("a\nb".to_owned()),
+        Some("b".to_owned()),
+        Some("ab".to_owned()),
+    ]);
+    let mut rewritten = 0usize;
+    let mut total = 0usize;
+    for dt in [DataType::Utf8View, DataType::LargeUtf8] {
+        let stock = make_session(Mode::Stock, 7);
+        let full = make_session(Mode::Full, 7);
+        register_values(&stock, "t", &dt, &values);
+        register_values(&full, "t", &dt, &values);
+        // Full matrix on Utf8View, a cross-section on LargeUtf8.
+        let (patterns, flag_choices) = if dt == DataType::Utf8View {
+            (TESTER_REGEX_PATTERNS, TESTER_REGEX_FLAGS)
+        } else {
+            (&TESTER_REGEX_PATTERNS[..8], &TESTER_REGEX_FLAGS[..8])
+        };
+        for &pattern in patterns {
+            for &flags in flag_choices {
+                for predicate in tester_regex_predicates(pattern, flags) {
+                    for sql in [
+                        format!("SELECT id FROM t WHERE {predicate}"),
+                        format!("SELECT id, ({predicate}) IS NULL FROM t"),
+                    ] {
+                        total += 1;
+                        assert_eq!(
+                            run_sql(&stock, &sql).await,
+                            run_sql(&full, &sql).await,
+                            "`{sql}` on {dt}"
+                        );
+                    }
+                    if let Ok(df) = full
+                        .sql(&format!("SELECT id FROM t WHERE {predicate}"))
+                        .await
+                        && let Ok(plan) = df.into_optimized_plan()
+                        && !format!("{}", plan.display_indent()).contains("regexp_")
+                    {
+                        rewritten += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("tester regex matrix: {total} queries, {rewritten} rewritten predicates");
+    assert!(rewritten > 500, "{rewritten}");
+}
+
+/// Two `lower(s)` predicates on one column: DataFusion's common-subexpression
+/// elimination would hoist `lower(s)` into a projection the rule cannot see
+/// through, so the rule must run before it.
+#[tokio::test]
+async fn tester_repeated_lower_predicates_are_still_rewritten() {
+    let ctx = make_session(Mode::Full, 7);
+    register_values(&ctx, "t", &DataType::Utf8View, &corpus_values());
+    let mut missed = Vec::new();
+    for predicate in [
+        "lower(s) LIKE '%error%' OR lower(s) LIKE '%disk%'",
+        "lower(s) LIKE '%error%' AND lower(s) NOT LIKE '%disk%'",
+        "regexp_count(s, 'e') > 0 OR regexp_count(s, 'k') > 0",
+    ] {
+        let plan = explain(&ctx, &format!("SELECT id FROM t WHERE {predicate}")).await;
+        if plan.contains("__common_expr") || plan.contains("regexp_count") {
+            missed.push(format!("{predicate}\n{plan}"));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "not rewritten:\n{}",
+        missed.join("\n---\n")
+    );
+}
+
+/// The narrowing cast `case_function_arg` looks through. Stock fails with an
+/// offset overflow once one batch of `lower(s)` exceeds i32::MAX bytes; the
+/// rewrite answers. Needs about 5 GB of memory, so it is ignored by default:
+/// `cargo test -p parseable-query-core --lib tester_narrowing_cast -- --ignored`.
+#[tokio::test]
+#[ignore = "tester reproduction: needs ~5 GB RAM"]
+async fn tester_narrowing_cast_over_lower_hides_the_stock_overflow_error() {
+    let big = "a".repeat(1_200 * 1024 * 1024);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("s", DataType::LargeUtf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(LargeStringArray::from(vec![big.as_str(), big.as_str()])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    drop(big);
+    let sql = "SELECT id FROM t WHERE arrow_cast(lower(s), 'Utf8') LIKE '%b%'";
+    let mut outcomes = Vec::new();
+    for mode in [Mode::Stock, Mode::Full] {
+        let ctx = make_session(mode, 8192);
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap()),
+        )
+        .unwrap();
+        let plan = explain(&ctx, sql).await;
+        let outcome = match ctx.sql(sql).await.unwrap().collect().await {
+            Ok(batches) => format!(
+                "ok: {} rows",
+                batches.iter().map(|b| b.num_rows()).sum::<usize>()
+            ),
+            Err(e) => format!("error: {e}"),
+        };
+        println!("{mode:?}: {outcome}\n{plan}");
+        outcomes.push(outcome);
+    }
+    assert_eq!(
+        outcomes[0], outcomes[1],
+        "stock and rewritten outcomes differ"
+    );
+}
+
+/// Same class without any cast: `lower` itself grows U+023A (2 bytes) into
+/// U+2C65 (3 bytes), so a Utf8 batch under 2 GiB lowercases past i32::MAX and
+/// stock fails, while the rewrite never materialises `lower(s)`. Tightening
+/// the cast look-through cannot restore error parity here; this is the
+/// accepted residual difference (module docs): stock errors, the rewrite
+/// returns the correct rows.
+#[tokio::test]
+#[ignore = "tester reproduction: needs ~5 GB RAM"]
+async fn tester_lower_growth_overflow_is_also_hidden() {
+    let big = "\u{023A}".repeat(380 * 1024 * 1024);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("s", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(StringArray::from(vec![big.as_str(), big.as_str()])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    drop(big);
+    let sql = "SELECT id FROM t WHERE lower(s) LIKE '%b%'";
+    let mut outcomes = Vec::new();
+    for mode in [Mode::Stock, Mode::Full] {
+        let ctx = make_session(mode, 8192);
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap()),
+        )
+        .unwrap();
+        let outcome = match ctx.sql(sql).await.unwrap().collect().await {
+            Ok(batches) => format!(
+                "ok: {} rows",
+                batches.iter().map(|b| b.num_rows()).sum::<usize>()
+            ),
+            Err(e) => format!("error: {e}"),
+        };
+        println!("{mode:?}: {outcome}");
+        outcomes.push(outcome);
+    }
+    assert!(
+        outcomes[0].starts_with("error:") && outcomes[0].contains("overflow"),
+        "{outcomes:?}"
+    );
+    assert_eq!(outcomes[1], "ok: 0 rows", "{outcomes:?}");
+}
+
+/// Small-scale counterpart of the ignored overflow reproduction: a cast
+/// around `lower` / `upper` is looked through only when it cannot fail.
+#[tokio::test]
+async fn cast_look_through_only_for_casts_that_cannot_fail() {
+    // Stock's simplifier may unwrap a string cast compared with a literal
+    // (`lower(s) = 'b'`); then stock never casts either, and the rewrite is
+    // expected exactly when stock's plan has no cast left.
+    const EQ: Option<bool> = None;
+    for (column, predicate, rewritten) in [
+        (
+            DataType::LargeUtf8,
+            "arrow_cast(lower(s), 'Utf8') LIKE '%b%'",
+            Some(false),
+        ),
+        (
+            DataType::LargeUtf8,
+            "arrow_cast(lower(s), 'Utf8') = 'b'",
+            EQ,
+        ),
+        (
+            DataType::Utf8View,
+            "arrow_cast(lower(s), 'Utf8') LIKE '%b%'",
+            Some(false),
+        ),
+        (DataType::Utf8View, "arrow_cast(upper(s), 'Utf8') = 'B'", EQ),
+        (
+            DataType::LargeUtf8,
+            "arrow_cast(arrow_cast(lower(s), 'Utf8'), 'LargeUtf8') LIKE '%b%'",
+            Some(false),
+        ),
+        (
+            DataType::Utf8,
+            "arrow_cast(lower(s), 'Utf8') LIKE '%b%'",
+            Some(true),
+        ),
+        (
+            DataType::Utf8,
+            "arrow_cast(lower(s), 'LargeUtf8') LIKE '%b%'",
+            Some(true),
+        ),
+        (
+            DataType::Utf8View,
+            "arrow_cast(lower(s), 'LargeUtf8') = 'b'",
+            Some(true),
+        ),
+        (
+            DataType::LargeUtf8,
+            "arrow_cast(upper(s), 'Utf8View') LIKE '%B%'",
+            Some(true),
+        ),
+        (
+            DataType::Utf8,
+            "CAST(lower(s) AS VARCHAR) LIKE '%b%'",
+            Some(true),
+        ),
+    ] {
+        let values = corpus_values();
+        let stock = make_session(Mode::Stock, 7);
+        let full = make_session(Mode::Full, 7);
+        register_values(&stock, "t", &column, &values);
+        register_values(&full, "t", &column, &values);
+        let sql = format!("SELECT id FROM t WHERE {predicate} ORDER BY id");
+        let plan = explain(&full, &sql).await;
+        let stock_plan = explain(&stock, &sql).await;
+        let rewritten = rewritten.unwrap_or(!stock_plan.contains("CAST"));
+        assert_eq!(
+            plan.contains("compiled_lower_like") || plan.contains("compiled_upper_like"),
+            rewritten,
+            "{column} `{predicate}`:\n{plan}"
+        );
+        assert_eq!(
+            run_sql(&stock, &sql).await,
+            run_sql(&full, &sql).await,
+            "{column} `{predicate}`"
+        );
+    }
+}
+
+/// The Utf8View batch pre-check: a guard character inline (<= 12 bytes) or
+/// in a data buffer sends the batch to the per-row pass; sliced arrays and
+/// buffers much larger than their views stay correct.
+#[test]
+fn utf8view_fallback_precheck_finds_inline_and_buffered_guards() {
+    let udf = udf_for("%is%", CaseFn::Lower, false).unwrap();
+    assert!(!udf.fallback.is_never());
+    let long_plain = "plain text well over twelve bytes";
+    let check = |rows: Vec<Option<&str>>| {
+        let array = StringViewArray::from(rows);
+        udf.view_array_may_need_fallback(&array)
+    };
+    assert!(!check(vec![Some("short"), None, Some(long_plain)]));
+    assert!(check(vec![Some("\u{0130}s"), Some(long_plain)]));
+    assert!(check(vec![Some("x\u{017F}"), Some(long_plain)]));
+    assert!(check(vec![
+        Some("short"),
+        Some("a long row with \u{0130} in its buffer")
+    ]));
+
+    // A slice whose buffer holds a guard row outside the slice may take the
+    // per-row pass; its verdicts must still be right.
+    let mut rows: Vec<Option<String>> = vec![Some(format!("\u{0130}S {long_plain}"))];
+    rows.extend((0..300).map(|i| Some(format!("row {i} {long_plain} \u{017F}is"))));
+    rows.push(Some(format!("this {long_plain}")));
+    let full = StringViewArray::from(rows.clone());
+    for (offset, len) in [(0, rows.len()), (1, 3), (rows.len() - 1, 1), (2, 0)] {
+        let sliced = full.slice(offset, len);
+        let got: Vec<Option<bool>> = udf.eval_array(&sliced).unwrap().iter().collect();
+        let expected = stock_like(
+            &stock_convert(&rows[offset..offset + len], CaseFn::Lower),
+            "%is%",
+            false,
+        );
+        assert_eq!(got, expected, "slice {offset}+{len}");
     }
 }
