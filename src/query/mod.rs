@@ -887,6 +887,10 @@ impl Query {
             .with_runtime_env(runtime)
             .with_optimizer_rule(Arc::new(filter_optimizer::CompiledILikeRule))
             .with_optimizer_rule(Arc::new(regex_optimizer::CompiledRegexRule))
+            // After the two rules above: fuses the UDFs they produce.
+            .with_optimizer_rule(Arc::new(
+                parseable_query_core::text_and_fusion::FusedTextAndRule,
+            ))
             .with_physical_optimizer_rule(Arc::new(ordered_topk::ProgressiveTopKRule))
             .with_physical_optimizer_rule(Arc::new(dict_agg::ParquetDictAggRule));
 
