@@ -122,6 +122,8 @@ fn corpus_values() -> Vec<Option<String>> {
         "di\u{212A}",
         "disk",
         "DISK full",
+        "\u{A7CE}x", // lowercases to U+A7CF in std, not case-folded by `regex`
+        "\u{A7CF}x",
         "\u{03A3}", // Σ: final-sigma rule
         "\u{03C3}",
         "\u{03C2}",
@@ -407,6 +409,8 @@ const CASE_FOLD_CASES: &[(&str, bool)] = &[
     ("lower(s) LIKE '%\u{017F}%'", false),
     ("lower(s) LIKE '%\u{0130}%'", false),
     ("lower(s) LIKE '%\u{212A}%'", false),
+    ("lower(s) LIKE '%\u{A7CF}%'", false),
+    ("lower(s) = '\u{A7CF}x'", false),
     ("upper(s) LIKE '%error%'", false),
     ("upper(s) LIKE '%Error%'", false),
     ("upper(s) LIKE '%\u{00C9}%'", false),
@@ -682,9 +686,15 @@ fn pattern_acceptance_follows_the_derived_condition() {
         "\u{01C5}",
         "\u{1E9E}",
         "\u{00C9}",
+        // Lowercase targets std knows but `regex`'s fold tables do not link
+        // (`LOWERCASE_FOLD_SKEW`): U+A7CE -> U+A7CF, U+16EA0 -> U+16EBB.
+        "\u{A7CF}",
+        "%\u{16EBB}%",
     ] {
         assert_eq!(lower(rejected), None, "{rejected:?}");
     }
+    assert!(LOWERCASE_FOLD_SKEW.contains(&'\u{A7CF}'));
+    assert!(LOWERCASE_FOLD_SKEW.contains(&'\u{16EBB}'));
     assert_eq!(upper("%ERROR%"), Some(Fallback::NonAscii));
     assert_eq!(upper("%_%\\%"), Some(Fallback::NonAscii));
     assert_eq!(upper("123"), Some(Fallback::NonAscii));
