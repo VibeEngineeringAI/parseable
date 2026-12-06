@@ -68,6 +68,7 @@
 //! (and search predicates saved by older UI builds, which used `ESCAPE '!'`)
 //! executes instead of failing.
 
+pub(crate) mod fusion;
 mod like_kernels;
 
 use std::fmt::{self, Debug, Formatter};

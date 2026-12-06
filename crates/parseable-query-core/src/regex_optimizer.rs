@@ -1377,5 +1377,6 @@ impl ViewMemo {
     }
 }
 
+pub(crate) mod fusion;
 #[cfg(test)]
 mod tests;

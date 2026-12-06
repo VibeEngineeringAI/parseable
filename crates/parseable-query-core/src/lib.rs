@@ -34,3 +34,4 @@ pub mod read_only;
 pub mod regex_optimizer;
 pub mod small_file_cache;
 pub mod staging_scan;
+pub mod text_and_fusion;
