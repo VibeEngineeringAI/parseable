@@ -562,16 +562,38 @@ struct CaseFoldLikeUdf {
     signature: Signature,
 }
 
-/// Writes `case_fn(s)` into `out`, exactly as DataFusion's `lower` / `upper`.
+/// Writes `case_fn(s)` into `out`, exactly as DataFusion's `lower` / `upper`
+/// (`str::to_lowercase` / `str::to_uppercase`), reusing `out`'s buffer.
 fn convert_case_into(case_fn: CaseFn, s: &str, out: &mut String) {
     out.clear();
-    match case_fn {
-        // `str::to_uppercase` maps character by character.
-        CaseFn::Upper => out.extend(s.chars().flat_map(char::to_uppercase)),
-        // `str::to_lowercase` maps character by character except for the
-        // final-sigma rule, which only concerns U+03A3.
-        CaseFn::Lower if s.contains('\u{03A3}') => out.push_str(&s.to_lowercase()),
-        CaseFn::Lower => out.extend(s.chars().flat_map(char::to_lowercase)),
+    // `str::to_lowercase` maps character by character except for the
+    // final-sigma rule, which only concerns U+03A3.
+    if case_fn == CaseFn::Lower && s.contains('\u{03A3}') {
+        out.push_str(&s.to_lowercase());
+        return;
+    }
+    let mut rest = s;
+    while !rest.is_empty() {
+        // ASCII runs are converted in place, like std's own ASCII prefix path.
+        let ascii = rest
+            .bytes()
+            .position(|b| !b.is_ascii())
+            .unwrap_or(rest.len());
+        let start = out.len();
+        out.push_str(&rest[..ascii]);
+        match case_fn {
+            CaseFn::Lower => out[start..].make_ascii_lowercase(),
+            CaseFn::Upper => out[start..].make_ascii_uppercase(),
+        }
+        rest = &rest[ascii..];
+        let mut chars = rest.chars();
+        if let Some(c) = chars.next() {
+            match case_fn {
+                CaseFn::Lower => out.extend(c.to_lowercase()),
+                CaseFn::Upper => out.extend(c.to_uppercase()),
+            }
+            rest = chars.as_str();
+        }
     }
 }
 
