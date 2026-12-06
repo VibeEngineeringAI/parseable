@@ -300,15 +300,15 @@ async fn assert_same(
 
 /// Predicates the rule fuses (the plan must contain the fused UDF).
 const FUSED: &[&str] = &[
-    "s LIKE '%ab%' OR s LIKE '%abc%'",
-    "s LIKE '%abc%' OR s LIKE '%ab%'",
+    "s LIKE '%ab%' OR s LIKE '%abc%' OR s LIKE '%warn%'",
+    "s LIKE '%abc%' OR s LIKE '%ab%' OR s LIKE '%b%'",
     "s LIKE '%err%' OR s LIKE '%warn%' OR s LIKE '%timeout%' OR s LIKE '%reset%'",
     "s ILIKE '%err%' OR s ILIKE '%warn%'",
     "s ILIKE '%error%' OR s ILIKE '%disk%' OR s ILIKE '%kelvin%' OR s ILIKE '%refused%'",
     "s ILIKE '%k%' OR s ILIKE '%s%' OR s ILIKE '%i%'",
     "s ILIKE '%ab%' OR s LIKE '%ERR%'",
-    "s LIKE '%caf\u{00E9}%' OR s LIKE '%\u{65E5}%'",
-    r"s LIKE '%a\%b%' OR s LIKE '%\_c%'",
+    "s LIKE '%caf\u{00E9}%' OR s LIKE '%\u{65E5}%' OR s LIKE '%\u{212A}%'",
+    r"s LIKE '%a\%b%' OR s LIKE '%\_c%' OR s LIKE '%\\d%'",
     r"s LIKE '%\\d%' OR s ILIKE '%done\_now%'",
     r"s ILIKE '%done!_now%' ESCAPE '!' OR s ILIKE '%zz%' ESCAPE '!'",
     "s LIKE '%a%' OR s LIKE '%b%' OR s LIKE '%c%' OR s LIKE '%d%' OR s LIKE '%e%' OR s LIKE '%f%' OR s LIKE '%g%' OR s LIKE '%h%'",
@@ -316,10 +316,10 @@ const FUSED: &[&str] = &[
     "s ~ '(err|warn)' OR s LIKE '%reset%'",
     "s ~* '(err|warn)' OR s ILIKE '%DISK%'",
     "s ~ '(error)' OR s ~ '(ERROR)'",
-    "(s LIKE '%ab%' OR s LIKE '%warn%') AND id > 3",
+    "(s LIKE '%ab%' OR s LIKE '%warn%' OR s LIKE '%err%') AND id > 3",
     "id > 40 OR (s ILIKE '%ab%' OR s ILIKE '%warn%')",
-    "s LIKE '%ab%' OR s LIKE '%warn%' OR t LIKE '%err%'",
-    "(s LIKE '%ab%' OR s LIKE '%warn%') OR (t LIKE '%err%' OR t LIKE '%reset%')",
+    "s LIKE '%ab%' OR s LIKE '%warn%' OR s LIKE '%reset%' OR t LIKE '%err%'",
+    "(s ILIKE '%ab%' OR s ILIKE '%warn%') OR (t LIKE '%err%' OR t LIKE '%reset%' OR t LIKE '%a%')",
     // Regex alternations of literals on their own.
     "s ~ '(err|warn)'",
     "s ~ 'err|warn|reset|timeout|deadline'",
@@ -331,12 +331,7 @@ const FUSED: &[&str] = &[
     "s !~ '(err|warn)'",
     "s !~* '(error|kelvin)'",
     "s ~* '(?-i:ERR)|warn'",
-    // Regex alternations with a literal prefilter in front of the regex.
     r"s ~ '(timeout|reset) (after|by)'",
-    r"s ~ '(error|warn)\w*'",
-    r"s ~* '(timeout|reset).*(ms|peer)'",
-    r"s ~* '\b(kelvin|disk)\b'",
-    r"s !~* '(timeout|reset).*(ms|peer)'",
 ];
 
 /// Predicates whose fused shape depends on DataFusion's simplifier (which
@@ -369,6 +364,16 @@ const UNTOUCHED: &[&str] = &[
     "s ~ '(err|warn)$'",
     "s ~ '(e|w)\\d'",
     "upper(s) LIKE '%AB%' OR s LIKE '%warn%'",
+    // Two case-sensitive LIKE legs stay on the per-leg path.
+    "s LIKE '%ab%' OR s LIKE '%warn%'",
+    "s LIKE '%ab%' OR s LIKE '%abc%'",
+    // Regex alternations that are not a finite set of literals.
+    r"s ~ '(timeout|reset) (after|by)\d'",
+    r"s ~ '(error|warn)\w*'",
+    r"s ~* '(timeout|reset).*(ms|peer)'",
+    r"s ~* '\b(kelvin|disk)\b'",
+    r"s !~* '(timeout|reset).*(ms|peer)'",
+    r"s ~ '(err|warn)\d' OR s LIKE '%reset%' OR s LIKE '%ab%'",
 ];
 
 #[tokio::test]
@@ -622,7 +627,9 @@ fn stock_or(array: &dyn Array, legs: &[TestLeg]) -> Vec<Option<bool>> {
         .collect()
 }
 
-/// The needles the rule derives for `legs`, or `None` if it would not fuse them.
+/// The needles the rule derives for `legs`, or `None` if a leg is not
+/// fusible. Ignores the rule's minimum leg count, so the kernel is also
+/// checked on leg sets the rule leaves to stock.
 fn spec_for(legs: &[TestLeg]) -> Option<MatcherSpec> {
     let mut needles = Vec::new();
     for leg in legs {
@@ -630,13 +637,12 @@ fn spec_for(legs: &[TestLeg]) -> Option<MatcherSpec> {
             TestLeg::Like { pattern, ci } => {
                 needles.push(like_contains_needle(pattern, '\\', *ci)?)
             }
-            TestLeg::Regex { pattern, ci } => match analyze_regex(pattern, *ci)?.as_ref() {
-                RegexAnalysis::Exact(n) => needles.extend(n.iter().cloned()),
-                RegexAnalysis::Prefiltered { .. } => return None,
-            },
+            TestLeg::Regex { pattern, ci } => {
+                needles.extend(analyze_regex(pattern, *ci)?.iter().cloned())
+            }
         }
     }
-    MatcherSpec::new(needles, None)
+    MatcherSpec::new(needles)
 }
 
 fn as_options(array: &BooleanArray) -> Vec<Option<bool>> {
@@ -799,18 +805,7 @@ fn like_patterns_outside_the_contains_shape_are_rejected() {
 
 #[test]
 fn regex_analysis_classifies_patterns() {
-    let exact = |p: &str, ci: bool| {
-        matches!(
-            analyze_regex(p, ci).as_deref(),
-            Some(RegexAnalysis::Exact(_))
-        )
-    };
-    let prefiltered = |p: &str, ci: bool| {
-        matches!(
-            analyze_regex(p, ci).as_deref(),
-            Some(RegexAnalysis::Prefiltered { .. })
-        )
-    };
+    let exact = |p: &str, ci: bool| analyze_regex(p, ci).is_some();
     for (p, ci) in [
         ("a|b", false),
         ("(a|b)", false),
@@ -819,32 +814,26 @@ fn regex_analysis_classifies_patterns() {
         ("err(or|no)", false),
         ("[0-9]", false),
         ("a|", false),
+        ("(timeout|reset) (after|by)", false),
     ] {
         assert!(exact(p, ci), "{p} ci={ci} should be exact");
     }
     for (p, ci) in [
+        // Alternations that are not a finite set of literals.
         (r"(timeout|reset) (after|by)\d", false),
         (r"(error|warn)\w*", false),
         (r"(timeout|reset).*(ms|peer)", true),
         (r"\b(kelvin|disk)\b", true),
-    ] {
-        assert!(prefiltered(p, ci), "{p} ci={ci} should be prefiltered");
-    }
-    for (p, ci) in [
         ("^(err|warn)", false),
         ("(err|warn)$", false),
         (r"(e|w)\d", false),
         (".*", false),
         (r"\w+", false),
-        // The compiled regex rule already has a prefilter for this one.
         (r"connection (reset|refused)\d", false),
         ("(", false),
         ("", false),
     ] {
-        assert!(
-            !exact(p, ci) && !prefiltered(p, ci),
-            "{p} ci={ci} should be left alone"
-        );
+        assert!(!exact(p, ci), "{p} ci={ci} should be left alone");
     }
     // Too many alternatives / too long.
     let many = (0..MAX_NEEDLES + 1)
@@ -861,26 +850,23 @@ fn needle_sets_above_the_bounds_are_not_fused() {
     let too_many: Vec<Needle> = (0..=MAX_NEEDLES)
         .map(|i| Needle::exact(format!("n{i}").as_bytes()))
         .collect();
-    assert!(MatcherSpec::new(too_many, None).is_none());
+    assert!(MatcherSpec::new(too_many).is_none());
     let too_big: Vec<Needle> = (0..20)
         .map(|i| Needle::exact(format!("{i:>60}").as_bytes()))
         .collect();
-    assert!(MatcherSpec::new(too_big, None).is_none());
+    assert!(MatcherSpec::new(too_big).is_none());
 }
 
 #[test]
 fn implied_needles_are_dropped() {
-    let spec = MatcherSpec::new(
-        vec![
-            Needle::exact(b"abc"),
-            Needle::exact(b"ab"),
-            Needle::exact(b"ERRor"),
-            Needle::folded(b"err"),
-            Needle::folded(b"errno"),
-            Needle::exact(b"ab"),
-        ],
-        None,
-    )
+    let spec = MatcherSpec::new(vec![
+        Needle::exact(b"abc"),
+        Needle::exact(b"ab"),
+        Needle::exact(b"ERRor"),
+        Needle::folded(b"err"),
+        Needle::folded(b"errno"),
+        Needle::exact(b"ab"),
+    ])
     .unwrap();
     assert_eq!(
         spec.needles,
@@ -963,71 +949,40 @@ proptest! {
     }
 }
 
-#[test]
-fn prefiltered_regex_matches_stock() {
-    let rows = corpus();
-    for (pattern, ci) in [
-        (r"(timeout|reset) (after|by)\d", false),
-        (r"(error|warn)\w*", false),
-        (r"(timeout|reset).*(ms|peer)", true),
-        (r"\b(kelvin|disk)\b", true),
-        (r"(di\x{17F}k|kelvin)s?", true),
-    ] {
-        let Some(analysis) = analyze_regex(pattern, ci) else {
-            panic!("{pattern} not analysed")
-        };
-        let RegexAnalysis::Prefiltered { needles, complete } = analysis.as_ref() else {
-            panic!("{pattern}: expected a prefilter");
-        };
-        let spec = MatcherSpec::new(needles.to_vec(), Some(complete.clone())).unwrap();
-        let leg = re_leg(pattern, ci);
-        for (name, array) in layouts(&rows) {
-            let plain: ArrayRef = match array.as_any_dictionary_opt() {
-                Some(_) => string_array(&DataType::Utf8, &rows),
-                None => Arc::clone(&array),
-            };
-            let expected = stock_or(plain.as_ref(), std::slice::from_ref(&leg));
-            for lowered in [false, true] {
-                let matcher =
-                    AnyOfMatcher::with_strategy(&spec, spec.key(), Some(lowered), Some(lowered))
-                        .unwrap();
-                assert_eq!(
-                    as_options(&matcher.eval_array(array.as_ref(), false).unwrap()),
-                    expected,
-                    "{pattern} {name} lowered={lowered}"
-                );
-            }
-        }
+#[tokio::test]
+async fn leg_count_minimum_applies_to_case_sensitive_like_only() {
+    let (schema, batches) = batches_for(&DataType::Utf8View, &corpus());
+    let stock = make_session(Rules::Stock, 16);
+    let fused = make_session(Rules::ForkWithFusion, 16);
+    for ctx in [&stock, &fused] {
+        register(ctx, &schema, &batches).await;
     }
-}
-
-#[test]
-fn prefilter_switches_off_when_most_rows_pass_and_stays_exact() {
-    // Every row contains a needle, only some match the regex.
-    let rows: Vec<Option<String>> = (0..5_000)
-        .map(|i| {
-            Some(format!(
-                "timeout after {}{}",
-                i % 97,
-                if i % 3 == 0 { "ms" } else { "s" }
-            ))
-        })
-        .collect();
-    let pattern = r"(timeout|reset).*(ms|peer)";
-    let Some(analysis) = analyze_regex(pattern, false) else {
-        panic!("not analysed")
-    };
-    let RegexAnalysis::Prefiltered { needles, complete } = analysis.as_ref() else {
-        panic!("expected a prefilter")
-    };
-    let spec = MatcherSpec::new(needles.to_vec(), Some(complete.clone())).unwrap();
-    let matcher = AnyOfMatcher::new(&spec, spec.key()).unwrap();
-    let array = string_array(&DataType::Utf8View, &rows);
-    let expected = stock_or(array.as_ref(), &[re_leg(pattern, false)]);
-    assert_eq!(
-        as_options(&matcher.eval_array(array.as_ref(), false).unwrap()),
-        expected
-    );
+    for (predicate, expect_fused) in [
+        // Two case-sensitive LIKE legs: stock per-leg `memmem` is cheaper.
+        ("s LIKE '%ab%' OR s LIKE '%warn%'", false),
+        // DataFusion turns an ungrouped alternation of up to four literals
+        // into LIKE legs, so two of them stay unfused too.
+        ("s ~ 'ab|warn'", false),
+        // From three case-sensitive LIKE legs on, they are fused.
+        ("s LIKE '%ab%' OR s LIKE '%warn%' OR s LIKE '%err%'", true),
+        // Two legs fuse as soon as one is not a case-sensitive LIKE.
+        ("s ILIKE '%ab%' OR s ILIKE '%warn%'", true),
+        ("s LIKE '%ab%' OR s ILIKE '%warn%'", true),
+        ("s LIKE '%ab%' OR s ~ '(warn|err)'", true),
+        ("s ~ '(ab|warn)'", true),
+        ("s ~* '(ab|warn)'", true),
+        // Alternations that need the regex engine are never rewritten.
+        (r"s ~ '(timeout|reset) (after|by)\d'", false),
+        (r"s ~* '(timeout|reset).*(ms|peer)'", false),
+        (r"s !~ '(error|warn)\w*'", false),
+    ] {
+        assert_eq!(
+            assert_same(&stock, &fused, predicate, "leg minimum").await,
+            expect_fused,
+            "`{predicate}`:\n{}",
+            optimized_plan(&fused, &format!("SELECT id FROM t WHERE {predicate}")).await
+        );
+    }
 }
 
 #[test]

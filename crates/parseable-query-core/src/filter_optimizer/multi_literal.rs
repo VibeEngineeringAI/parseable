@@ -48,13 +48,13 @@
 //! Only an OR subtree whose every leaf takes part, on the same input
 //! expression, is fused; the rest of the expression keeps its shape, so the
 //! evaluation order of every other predicate (and therefore which errors can
-//! surface) is unchanged. A single `[I]LIKE` is never touched.
+//! surface) is unchanged. A single `[I]LIKE` is never touched, and neither is
+//! an OR of fewer than [`MIN_CASE_SENSITIVE_LIKE_LEGS`] case-sensitive `LIKE`s
+//! only (two `memmem` passes cost fewer instructions than one Teddy pass).
 //!
 //! A single `~` / `~*` / `!~` / `!~*` whose pattern contains `|` is rewritten
-//! too: exactly when it matches a finite set of literals, and otherwise, when
-//! every match has to contain one of a set of literals and the compiled regex
-//! rule would have no literal prefilter for it, as "any literal, then the
-//! regex".
+//! too, when it matches exactly a finite set of at least two literals. Any
+//! other regex keeps the compiled regex rule's evaluation.
 //!
 //! Semantics: every fused leg has the same strict input and a constant non-null
 //! pattern, so a NULL input row is NULL in every leg (and NULL out of the OR),
@@ -84,14 +84,13 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use memchr::memmem::Finder;
 use once_cell::sync::Lazy;
 use regex::{Regex, RegexBuilder};
-use regex_syntax::hir::{Class, Hir, HirKind, Look};
+use regex_syntax::hir::{Class, Hir, HirKind};
 
 use super::like_kernels::{SharedRegex, ViewMemo, has_unicode_ascii_fold_partner};
 use super::{
     AsciiNeedle, eval_null_aware, extract_constant_pattern, input_schema_for_plan,
     is_supported_string_type, unwrap_dictionary_string_cast,
 };
-use crate::regex_optimizer::CompiledRegex;
 
 /// Most needles one fused predicate holds (Teddy handles up to 64).
 const MAX_NEEDLES: usize = 32;
@@ -104,10 +103,9 @@ const MAX_TOTAL_NEEDLE_BYTES: usize = 1024;
 const MAX_REGEX_PATTERN_LEN: usize = 4096;
 /// Distinct code points a regex class may have to be expanded into needles.
 const MAX_CLASS_MEMBERS: usize = 16;
-/// Shortest required literal worth a prefilter in front of a regex.
-const MIN_PREFILTER_LEN: usize = 3;
-/// Rows evaluated through the prefilter before its pass rate is judged.
-const PREFILTER_PROBE_ROWS: u32 = 1024;
+/// An OR made only of case-sensitive `LIKE` legs is fused from this many
+/// legs: below it, stock's `memmem` per leg costs fewer instructions.
+const MIN_CASE_SENSITIVE_LIKE_LEGS: usize = 3;
 /// With at least this many case-insensitive needles, rows are lowercased once
 /// and searched with Teddy instead of running the ASCII-CI kernel per needle.
 const MIN_LOWERED_CI_NEEDLES: usize = 5;
@@ -122,10 +120,10 @@ const MAX_CACHED: usize = 256;
 const KELVIN_SIGN: u32 = 0x212A;
 const LONG_S: u32 = 0x017F;
 
-/// Analysed regex patterns keyed by `(case_insensitive, pattern)`; `None`
-/// records a pattern this rule does not take.
-static REGEX_ANALYSIS: Lazy<DashMap<RegexKey, Option<Arc<RegexAnalysis>>>> =
-    Lazy::new(DashMap::new);
+/// Exact needle sets of analysed regex patterns keyed by
+/// `(case_insensitive, pattern)`; `None` records a pattern this rule does not
+/// take.
+static REGEX_ANALYSIS: Lazy<DashMap<RegexKey, Option<Arc<[Needle]>>>> = Lazy::new(DashMap::new);
 /// `(case_insensitive, pattern)`.
 type RegexKey = (bool, String);
 /// Compiled matchers keyed by [`MatcherSpec::key`].
@@ -280,6 +278,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 struct Leg<'a> {
     input: &'a Expr,
     needles: Arc<[Needle]>,
+    /// A case-sensitive `LIKE`.
+    case_sensitive_like: bool,
 }
 
 /// Returns the single input expression if it is a string column type this
@@ -306,6 +306,7 @@ fn analyze_leg<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<Leg<'a>> {
             Some(Leg {
                 input: &like.expr,
                 needles: Arc::from([needle]),
+                case_sensitive_like: !like.case_insensitive,
             })
         }
         Expr::BinaryExpr(binary) => {
@@ -317,13 +318,11 @@ fn analyze_leg<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<Leg<'a>> {
             {
                 return None;
             }
-            match analyze_regex(pattern, case_insensitive)?.as_ref() {
-                RegexAnalysis::Exact(needles) => Some(Leg {
-                    input: &binary.left,
-                    needles: Arc::clone(needles),
-                }),
-                RegexAnalysis::Prefiltered { .. } => None,
-            }
+            Some(Leg {
+                input: &binary.left,
+                needles: analyze_regex(pattern, case_insensitive)?,
+                case_sensitive_like: false,
+            })
         }
         _ => None,
     }
@@ -384,19 +383,9 @@ fn like_contains_needle(pattern: &str, escape: char, case_insensitive: bool) -> 
     }
 }
 
-/// How a regex pattern can be evaluated with needles.
-enum RegexAnalysis {
-    /// The pattern matches a haystack exactly when it contains one of these.
-    Exact(Arc<[Needle]>),
-    /// Every match contains one of these; the regex decides.
-    Prefiltered {
-        needles: Arc<[Needle]>,
-        /// The complete pattern (with the `(?i)` prefix for `~*`).
-        complete: String,
-    },
-}
-
-fn analyze_regex(pattern: &str, case_insensitive: bool) -> Option<Arc<RegexAnalysis>> {
+/// The needles a regex pattern matches exactly: a haystack matches when it
+/// contains one of them.
+fn analyze_regex(pattern: &str, case_insensitive: bool) -> Option<Arc<[Needle]>> {
     if pattern.len() > MAX_REGEX_PATTERN_LEN {
         return None;
     }
@@ -404,7 +393,8 @@ fn analyze_regex(pattern: &str, case_insensitive: bool) -> Option<Arc<RegexAnaly
     if let Some(cached) = REGEX_ANALYSIS.get(&key) {
         return cached.value().clone();
     }
-    let analysis = analyze_regex_uncached(pattern, case_insensitive).map(Arc::new);
+    let analysis: Option<Arc<[Needle]>> =
+        analyze_regex_uncached(pattern, case_insensitive).map(Into::into);
     if REGEX_ANALYSIS.len() >= MAX_CACHED {
         REGEX_ANALYSIS.clear();
     }
@@ -412,7 +402,7 @@ fn analyze_regex(pattern: &str, case_insensitive: bool) -> Option<Arc<RegexAnaly
     analysis
 }
 
-fn analyze_regex_uncached(pattern: &str, case_insensitive: bool) -> Option<RegexAnalysis> {
+fn analyze_regex_uncached(pattern: &str, case_insensitive: bool) -> Option<Vec<Needle>> {
     // Same pattern text as the stock kernel and `CompiledRegex`.
     let complete = if case_insensitive {
         format!("(?i){pattern}")
@@ -432,31 +422,7 @@ fn analyze_regex_uncached(pattern: &str, case_insensitive: bool) -> Option<Regex
     // keeps reporting its own error.
     Regex::new(&complete).ok()?;
 
-    if let Some(needles) = expand(&hir).and_then(|seqs| needles_exact(&seqs)) {
-        return Some(RegexAnalysis::Exact(needles.into()));
-    }
-    // An anchored regex only looks at one end of the row; scanning the whole
-    // row for needles first would be slower.
-    let props = hir.properties();
-    if props.look_set_prefix().contains(Look::Start) || props.look_set_suffix().contains(Look::End)
-    {
-        return None;
-    }
-    let required = required_any(&hir)?;
-    let needles = needles_prefilter(&required)?;
-    if needles.len() < 2 || needles.iter().any(|n| n.bytes.len() < MIN_PREFILTER_LEN) {
-        return None;
-    }
-    // Only where the compiled regex rule has no literal prefilter of its own,
-    // and with a program small enough for it to be kept per thread.
-    let compiled = CompiledRegex::try_new(pattern, case_insensitive).ok()?;
-    if compiled.prefilter_description() != "none" || !compiled.is_retainable() {
-        return None;
-    }
-    Some(RegexAnalysis::Prefiltered {
-        needles: needles.into(),
-        complete,
-    })
+    expand(&hir).and_then(|seqs| needles_exact(&seqs))
 }
 
 /// One character of a needle.
@@ -621,90 +587,6 @@ fn needles_exact(seqs: &[Seq]) -> Option<Vec<Needle>> {
         .collect()
 }
 
-/// Needles for a prefilter: a necessary condition only, so a sequence with
-/// some folded letters is searched with all its letters folded.
-fn needles_prefilter(seqs: &[Seq]) -> Option<Vec<Needle>> {
-    seqs.iter()
-        .map(|seq| {
-            let bytes: Vec<u8> = seq.iter().map(|ch| ch.byte).collect();
-            if seq.iter().all(|ch| !ch.folded) {
-                Some(Needle::exact(&bytes))
-            } else {
-                bytes.is_ascii().then(|| Needle::folded(&bytes))
-            }
-        })
-        .collect()
-}
-
-/// A set of literal sequences at least one of which every match of `hir`
-/// contains, or `None` if none is known.
-fn required_any(hir: &Hir) -> Option<Vec<Seq>> {
-    if let Some(exact) = expand(hir) {
-        return Some(exact);
-    }
-    match hir.kind() {
-        HirKind::Capture(capture) => required_any(&capture.sub),
-        HirKind::Repetition(repetition) if repetition.min >= 1 => required_any(&repetition.sub),
-        HirKind::Alternation(subs) => {
-            let mut union = Vec::new();
-            for sub in subs {
-                union.extend(required_any(sub)?);
-                if union.len() > MAX_NEEDLES {
-                    return None;
-                }
-            }
-            Some(union)
-        }
-        HirKind::Concat(subs) => {
-            // Candidates: each window of consecutive finite parts (their
-            // concatenations are contiguous in every match), and the required
-            // set of each other part. Keep the one whose shortest needle is
-            // longest.
-            let mut best: Option<Vec<Seq>> = None;
-            let mut consider = |candidate: Vec<Seq>| {
-                if candidate.is_empty() {
-                    return;
-                }
-                if best
-                    .as_ref()
-                    .is_none_or(|b| prefilter_score(&candidate) > prefilter_score(b))
-                {
-                    best = Some(candidate);
-                }
-            };
-            let mut window: Vec<Seq> = vec![Vec::new()];
-            for sub in subs {
-                match expand(sub) {
-                    Some(alts) => match concat_product(&window, &alts) {
-                        Some(next) => window = next,
-                        None => {
-                            // The window is full: start a new one at this part
-                            // (`expand` already bounds `alts`).
-                            consider(std::mem::replace(&mut window, alts));
-                        }
-                    },
-                    None => {
-                        // PERF-ALLOW(hot-loop-alloc): plan-time regex analysis, bounded by MAX_NEEDLES
-                        consider(std::mem::replace(&mut window, vec![Vec::new()]));
-                        if let Some(required) = required_any(sub) {
-                            consider(required);
-                        }
-                    }
-                }
-            }
-            consider(window);
-            best
-        }
-        _ => None,
-    }
-}
-
-/// Higher is more selective: the length of the shortest needle, then fewer needles.
-fn prefilter_score(seqs: &[Seq]) -> (usize, std::cmp::Reverse<usize>) {
-    let shortest = seqs.iter().map(Vec::len).min().unwrap_or(0);
-    (shortest, std::cmp::Reverse(seqs.len()))
-}
-
 /// Fuses an OR subtree whose leaves are all fusible legs on one input.
 fn fuse_or(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
     let mut legs: Vec<Leg<'_>> = Vec::new();
@@ -733,14 +615,19 @@ fn fuse_or(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
         }
         legs.push(leg);
     }
-    if legs.len() < 2 {
+    let min_legs = if legs.iter().all(|leg| leg.case_sensitive_like) {
+        MIN_CASE_SENSITIVE_LIKE_LEGS
+    } else {
+        2
+    };
+    if legs.len() < min_legs {
         return None;
     }
     let needles: Vec<Needle> = legs
         .iter()
         .flat_map(|leg| leg.needles.iter().cloned())
         .collect();
-    let spec = MatcherSpec::new(needles, None)?;
+    let spec = MatcherSpec::new(needles)?;
     let input = legs[0].input.clone();
     build_udf(spec, false, input, schema)
 }
@@ -755,17 +642,11 @@ fn single_regex(binary: &BinaryExpr, schema: &DFSchema) -> Option<Expr> {
     {
         return None;
     }
-    let spec = match analyze_regex(pattern, case_insensitive)?.as_ref() {
-        RegexAnalysis::Exact(needles) => {
-            if needles.len() < 2 {
-                return None;
-            }
-            MatcherSpec::new(needles.to_vec(), None)?
-        }
-        RegexAnalysis::Prefiltered { needles, complete } => {
-            MatcherSpec::new(needles.to_vec(), Some(complete.clone()))?
-        }
-    };
+    let needles = analyze_regex(pattern, case_insensitive)?;
+    if needles.len() < 2 {
+        return None;
+    }
+    let spec = MatcherSpec::new(needles.to_vec())?;
     build_udf(spec, negated, (*binary.left).clone(), schema)
 }
 
@@ -780,17 +661,16 @@ fn build_udf(spec: MatcherSpec, negated: bool, input: Expr, schema: &DFSchema) -
     )))
 }
 
-/// The normalised needle set (and verifying regex) a matcher is built from.
+/// The normalised needle set a matcher is built from.
 struct MatcherSpec {
     /// Empty when some needle is empty (every string matches).
     needles: Vec<Needle>,
     match_all: bool,
-    verify: Option<String>,
 }
 
 impl MatcherSpec {
     /// `None` when the needles exceed the bounds.
-    fn new(mut needles: Vec<Needle>, verify: Option<String>) -> Option<Self> {
+    fn new(mut needles: Vec<Needle>) -> Option<Self> {
         if needles.len() > MAX_NEEDLES
             || needles.iter().map(|n| n.bytes.len()).sum::<usize>() > MAX_TOTAL_NEEDLE_BYTES
             || needles.iter().any(|n| n.bytes.len() > MAX_NEEDLE_LEN)
@@ -800,12 +680,10 @@ impl MatcherSpec {
         needles.sort();
         needles.dedup();
         if needles.iter().any(|n| n.bytes.is_empty()) {
-            // Every string contains the empty needle. A prefilter that passes
-            // everything is useless, so only an exact matcher takes it.
-            return verify.is_none().then(|| Self {
+            // Every string contains the empty needle.
+            return Some(Self {
                 needles: Vec::new(),
                 match_all: true,
-                verify: None,
             });
         }
         // Drop needles implied by another one (`abc` when `ab` is present).
@@ -827,7 +705,6 @@ impl MatcherSpec {
         Some(Self {
             needles,
             match_all: false,
-            verify,
         })
     }
 
@@ -839,9 +716,6 @@ impl MatcherSpec {
         for needle in &self.needles {
             let kind = if needle.case_insensitive { "ci" } else { "cs" };
             let _ = write!(key, "{kind}:{:?};", String::from_utf8_lossy(&needle.bytes));
-        }
-        if let Some(verify) = &self.verify {
-            let _ = write!(key, "verify:{verify:?}");
         }
         key
     }
@@ -958,7 +832,6 @@ fn ascii_lowercase_into(src: &[u8], dst: &mut Vec<u8>) {
 }
 
 /// Pre-compiled "any of these needles" matcher.
-// PERF-ALLOW(layout-niche-or-repr-c): built once per pattern set and only read per batch; never stored per row
 pub(super) struct AnyOfMatcher {
     key: String,
     /// Every non-null row matches.
@@ -968,18 +841,9 @@ pub(super) struct AnyOfMatcher {
     min_len: usize,
     exact: Option<ByteSet>,
     folded: Option<FoldedSet>,
-    /// Exact mode: a `(?i)` regex over the case-insensitive needles, for rows
-    /// that contain U+212A / U+017F when some needle has a `k` / `s`.
-    /// Prefilter mode: the regex that decides every row passing the needles.
-    regex: Option<SharedRegex>,
-    /// Exact mode only: `regex` is the fold-partner fallback.
-    partner_fallback: bool,
-    /// Prefilter mode: the needles are a necessary condition and `regex`
-    /// decides; rows with a fold partner always pass when a folded needle has
-    /// `k` / `s`.
-    prefilter: bool,
-    /// Prefilter mode: rows containing U+212A / U+017F pass the needles.
-    prefilter_partners: bool,
+    /// A `(?i)` regex over the case-insensitive needles, deciding rows that
+    /// contain U+212A / U+017F and no needle when some needle has a `k` / `s`.
+    partner_fallback: Option<SharedRegex>,
 }
 
 impl Debug for AnyOfMatcher {
@@ -1020,25 +884,19 @@ impl AnyOfMatcher {
             .any(|n| n.iter().any(|&b| b == b'k' || b == b's'));
         let lowered = lowered.unwrap_or(folded_needles.len() >= MIN_LOWERED_CI_NEEDLES);
 
-        let (regex, partner_fallback, prefilter) = match &spec.verify {
-            Some(complete) => (
-                Some(SharedRegex::new(Regex::new(complete).ok()?)),
-                false,
-                true,
-            ),
-            None if has_partner_letter && !spec.match_all => {
-                let alternation = folded_needles
-                    .iter()
-                    .map(|n| regex::escape(std::str::from_utf8(n).unwrap_or_default()))
-                    .collect::<Vec<_>>()
-                    .join("|");
-                let regex = RegexBuilder::new(&format!("(?:{alternation})"))
-                    .case_insensitive(true)
-                    .build()
-                    .ok()?;
-                (Some(SharedRegex::new(regex)), true, false)
-            }
-            None => (None, false, false),
+        let partner_fallback = if has_partner_letter && !spec.match_all {
+            let alternation = folded_needles
+                .iter()
+                .map(|n| regex::escape(std::str::from_utf8(n).unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join("|");
+            let regex = RegexBuilder::new(&format!("(?:{alternation})"))
+                .case_insensitive(true)
+                .build()
+                .ok()?;
+            Some(SharedRegex::new(regex))
+        } else {
+            None
         };
 
         Some(Self {
@@ -1052,10 +910,7 @@ impl AnyOfMatcher {
                 .unwrap_or(0),
             exact: ByteSet::new(&exact_needles, teddy),
             folded: FoldedSet::new(&folded_needles, lowered),
-            regex,
             partner_fallback,
-            prefilter,
-            prefilter_partners: prefilter && has_partner_letter,
         })
     }
 
@@ -1070,40 +925,26 @@ impl AnyOfMatcher {
                     .is_some_and(|s| s.is_match(haystack, scratch)))
     }
 
-    /// Exact-mode verdict for one row; `regex` is this thread's fallback.
+    /// Verdict for one row; `fallback` is this thread's partner fallback.
     #[inline]
-    fn exact_match(&self, haystack: &str, scratch: &mut Vec<u8>, regex: Option<&Regex>) -> bool {
+    fn row_match(&self, haystack: &str, scratch: &mut Vec<u8>, fallback: Option<&Regex>) -> bool {
         let bytes = haystack.as_bytes();
         if self.any_needle(bytes, scratch) {
             return true;
         }
-        match regex {
-            Some(regex) if self.partner_fallback && has_unicode_ascii_fold_partner(bytes) => {
-                regex.is_match(haystack)
-            }
+        match fallback {
+            Some(regex) if has_unicode_ascii_fold_partner(bytes) => regex.is_match(haystack),
             _ => false,
         }
     }
 
-    /// Prefilter-mode necessary condition for one row.
-    #[inline]
-    fn may_match(&self, haystack: &str, scratch: &mut Vec<u8>) -> bool {
-        let bytes = haystack.as_bytes();
-        self.any_needle(bytes, scratch)
-            || (self.prefilter_partners && has_unicode_ascii_fold_partner(bytes))
-    }
-
     fn eval_scalar(&self, haystack: &str) -> bool {
-        let mut scratch = Vec::new();
         if self.match_all {
             return true;
         }
-        let regex = self.regex.as_ref().map(SharedRegex::shared);
-        if self.prefilter {
-            return self.may_match(haystack, &mut scratch)
-                && regex.is_some_and(|r| r.is_match(haystack));
-        }
-        self.exact_match(haystack, &mut scratch, regex)
+        let mut scratch = Vec::new();
+        let fallback = self.partner_fallback.as_ref().map(SharedRegex::shared);
+        self.row_match(haystack, &mut scratch, fallback)
     }
 
     /// Evaluates a string array; NULL rows keep a false value bit.
@@ -1161,30 +1002,14 @@ impl AnyOfMatcher {
         value: impl Fn(usize) -> &'a str,
     ) -> BooleanBuffer {
         let mut scratch = Vec::new();
-        let run = |regex: Option<&Regex>, scratch: &mut Vec<u8>| {
-            let mut probe = Probe::new(self.prefilter);
+        let run = |fallback: Option<&Regex>, scratch: &mut Vec<u8>| {
             let mut row = |i: usize| -> bool {
                 if let Some(views) = views
                     && ((views.views()[i] as u32) as usize) < self.min_len
                 {
                     return false;
                 }
-                let haystack = value(i);
-                if !self.prefilter {
-                    return self.exact_match(haystack, scratch, regex);
-                }
-                let Some(regex) = regex else {
-                    return false;
-                };
-                match probe.mode {
-                    ProbeMode::Off => regex.is_match(haystack),
-                    ProbeMode::On => self.may_match(haystack, scratch) && regex.is_match(haystack),
-                    ProbeMode::Probing => {
-                        let pass = self.may_match(haystack, scratch);
-                        probe.record(pass);
-                        pass && regex.is_match(haystack)
-                    }
-                }
+                self.row_match(value(i), scratch, fallback)
             };
             let view_slice: Option<&[u128]> = views.map(|v| &v.views()[..]);
             match view_slice.and_then(|v| ViewMemo::for_views(v).map(|memo| (v, memo))) {
@@ -1194,59 +1019,15 @@ impl AnyOfMatcher {
                 None => eval_null_aware(len, nulls, |i| row(i) != negated),
             }
         };
-        match &self.regex {
+        match &self.partner_fallback {
             Some(regex) => regex.with_local(|local| run(Some(local), &mut scratch)),
             None => run(None, &mut scratch),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProbeMode {
-    /// The needles pass most rows of this batch: the regex alone decides.
-    Off,
-    /// Counting how often the needles pass.
-    Probing,
-    /// Selective on this batch: keep using them.
-    On,
-}
-
-/// Per-batch decision whether a prefilter pays.
-struct Probe {
-    mode: ProbeMode,
-    probed: u32,
-    passed: u32,
-}
-
-impl Probe {
-    fn new(prefilter: bool) -> Self {
-        Self {
-            mode: if prefilter {
-                ProbeMode::Probing
-            } else {
-                ProbeMode::Off
-            },
-            probed: 0,
-            passed: 0,
-        }
-    }
-
-    #[inline]
-    fn record(&mut self, pass: bool) {
-        self.probed += 1;
-        self.passed += u32::from(pass);
-        if self.probed == PREFILTER_PROBE_ROWS {
-            self.mode = if self.passed * 2 > PREFILTER_PROBE_ROWS {
-                ProbeMode::Off
-            } else {
-                ProbeMode::On
-            };
-        }
-    }
-}
-
 /// Scalar UDF: true for a non-null input that contains any of the matcher's
-/// needles (and, in prefilter mode, matches its regex); NULL for NULL.
+/// needles; NULL for NULL.
 pub(super) struct CompiledAnyOfUdf {
     matcher: Arc<AnyOfMatcher>,
     negated: bool,
@@ -1403,7 +1184,7 @@ pub mod bench {
             .map(|n| Needle::exact(n.as_bytes()))
             .chain(folded.iter().map(|n| Needle::folded(n.as_bytes())))
             .collect();
-        let spec = MatcherSpec::new(needles, None).expect("needles within bounds");
+        let spec = MatcherSpec::new(needles).expect("needles within bounds");
         let key = spec.key();
         BenchMatcher(AnyOfMatcher::with_strategy(&spec, key, lowered, teddy).expect("matcher"))
     }
