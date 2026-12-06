@@ -35,6 +35,8 @@ mod ordered_topk_integration_tests;
 mod read_only_integration_tests;
 #[cfg(test)]
 mod small_file_cache_integration_tests;
+#[cfg(test)]
+mod text_func_rule_order_tests;
 
 use actix_web::Either;
 use arrow_schema::SchemaRef;
@@ -885,6 +887,14 @@ impl Query {
             .with_default_features()
             .with_config(config)
             .with_runtime_env(runtime)
+            // The text-function rewrite goes before DataFusion's CSE (which
+            // would hide repeated `lower(x)`) and before the compiled-matcher
+            // rules appended below, which compile its output.
+            .with_optimizer_rules(filter_optimizer::with_text_func_rewrite_rule(
+                datafusion::optimizer::Optimizer::new().rules,
+            ))
+            // Before the compiled LIKE and regex rules, which would otherwise
+            // rewrite the OR legs one by one.
             .with_optimizer_rule(Arc::new(
                 filter_optimizer::multi_literal::MultiLiteralOrRule,
             ))

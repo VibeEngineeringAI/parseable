@@ -71,6 +71,7 @@
 pub(crate) mod fusion;
 mod like_kernels;
 pub mod multi_literal;
+mod text_funcs;
 
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -103,6 +104,7 @@ use like_kernels::{
     LikeShape, LiteralChain, Prefilter, PrefilteredEval, SharedRegex, ViewMemo,
     has_unicode_ascii_fold_partner,
 };
+pub use text_funcs::{TextFuncRewriteRule, with_text_func_rewrite_rule};
 
 /// Upper bound on process-wide cached compiled matchers (per case mode) to bound
 /// memory under arbitrary ad-hoc search traffic.

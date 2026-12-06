@@ -88,7 +88,8 @@ use datafusion::logical_expr::{
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
 use crate::filter_optimizer::fusion::{
-    case_sensitive_like_leg, compiled_like_leg_info, stock_like_is_infallible,
+    case_sensitive_like_leg, compiled_like_leg_info, is_infallible_text_udf,
+    stock_like_is_infallible,
 };
 use crate::filter_optimizer::{
     extract_constant_pattern, input_schema_for_plan, is_supported_string_type,
@@ -507,8 +508,16 @@ fn is_infallible(expr: &Expr, schema: &DFSchema) -> bool {
         }
         Expr::ScalarFunction(function) if function.args.len() == 1 => {
             let udf = function.func.as_ref();
-            (udf.inner().downcast_ref::<FusedTextAndUdf>().is_some() || leg_info(udf).is_some())
-                && is_infallible_input(&function.args[0], schema)
+            let input = &function.args[0];
+            ((udf.inner().downcast_ref::<FusedTextAndUdf>().is_some() || leg_info(udf).is_some())
+                && is_infallible_input(input, schema))
+                // The OR and text-function UDFs fail only on a non-string
+                // argument, so require one.
+                || (is_infallible_text_udf(udf)
+                    && is_infallible_input(input, schema)
+                    && input
+                        .get_type(schema)
+                        .is_ok_and(|t| is_supported_string_type(&t)))
         }
         _ => false,
     }

@@ -88,3 +88,19 @@ pub(crate) fn case_sensitive_like_leg(pattern: &str, negated: bool) -> Option<Ar
         matcher,
     ))))
 }
+
+/// True for the UDFs of the multi-literal OR rule (`compiled_any_of` /
+/// `compiled_none_of`) and the text-function rewrite
+/// (`compiled_{lower,upper}_[not_]like`). Like the compiled LIKE legs, they
+/// return an error only for a non-string argument or a wrong argument count:
+/// matching itself cannot fail (literal kernels, a compiled LIKE matcher, or
+/// a regex built at plan time). The caller checks the argument.
+pub(crate) fn is_infallible_text_udf(udf: &ScalarUDF) -> bool {
+    let inner = udf.inner();
+    inner
+        .downcast_ref::<super::multi_literal::CompiledAnyOfUdf>()
+        .is_some()
+        || inner
+            .downcast_ref::<super::text_funcs::CaseFoldLikeUdf>()
+            .is_some()
+}
