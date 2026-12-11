@@ -378,7 +378,7 @@ fn unsupported_features_and_invalid_inputs_fail_explicitly() {
         "cpu offset 5m",
         "cpu @ 100",
         "rate(cpu[5m:1m])",
-        "topk(2, cpu)",
+        "quantile(0.5, cpu)",
         "histogram_quantile(0.9, cpu)",
         "cpu or other",
         "cpu * on (job) group_left other",
@@ -543,4 +543,191 @@ fn query_range_24h_100_series_with_regex_matcher_does_not_hit_work_limit() {
     };
     assert_eq!(rate_out.len(), 100);
     assert!(!rate_out[0].labels.contains_key("__name__"));
+}
+
+#[test]
+fn editor_capabilities_match_planner() {
+    let editor: Value = serde_json::from_str(include_str!(
+        "../../../frontend/src/components/promql/capabilities.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        editor,
+        json!({"functions": FUNCTIONS, "aggregations": AGGREGATIONS})
+    );
+}
+
+#[test]
+fn ranking_plans_and_evaluates_the_scalar_parameter_at_each_step() {
+    let plan = QueryPlan::parse("topk(scalar(last_over_time(limit_metric[30m])), cpu)").unwrap();
+    assert_eq!(plan.required_history_ms(), 1_800_000);
+    assert_eq!(
+        plan.selectors()
+            .iter()
+            .map(|s| s.metric.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("limit_metric"), Some("cpu")]
+    );
+    let data = [
+        series("limit_metric", &[], &[(-600_000, 1.0), (10_000, 2.0)]),
+        series("cpu", &[("id", "a")], &[(0, 3.0), (10_000, 1.0)]),
+        series("cpu", &[("id", "b")], &[(0, 2.0)]),
+        series("cpu", &[("id", "c")], &[(10_000, 4.0)]),
+    ];
+    assert_eq!(
+        evaluate_range(&plan, &data, 0, 10_000, 10_000).unwrap(),
+        QueryValue::Matrix(vec![
+            series("cpu", &[("id", "a")], &[(0, 3.0)]),
+            series("cpu", &[("id", "b")], &[(10_000, 2.0)]),
+            series("cpu", &[("id", "c")], &[(10_000, 4.0)]),
+        ])
+    );
+    assert!(matches!(
+        QueryPlan::parse("topk(scalar(cpu offset 1m), cpu)"),
+        Err(PromqlError::Unsupported(_))
+    ));
+    for invalid in [
+        "topk(cpu, cpu)",
+        "bottomk(1, 2)",
+        "sort(cpu[1m])",
+        "sort_desc(cpu, cpu)",
+    ] {
+        assert!(
+            matches!(QueryPlan::parse(invalid), Err(PromqlError::Invalid(_))),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn ranking_preserves_labels_and_orders_non_numbers_last() {
+    let data = [
+        ("nan", f64::NAN),
+        ("a", 0.0),
+        ("max", f64::INFINITY),
+        ("b", -0.0),
+        ("min", f64::NEG_INFINITY),
+    ]
+    .map(|(id, value)| series("cpu", &[("id", id)], &[(0, value)]));
+    for (query, order) in [
+        ("sort(cpu)", vec!["min", "a", "b", "max", "nan"]),
+        ("sort_desc(cpu)", vec!["max", "a", "b", "min", "nan"]),
+        ("bottomk(99, cpu)", vec!["min", "a", "b", "max", "nan"]),
+        ("topk(5, cpu)", vec!["max", "a", "b", "min", "nan"]),
+        ("topk(2.9, cpu)", vec!["max", "a"]),
+        ("bottomk(2, cpu)", vec!["min", "a"]),
+        ("topk(0, cpu)", vec![]),
+        ("bottomk(-2, cpu)", vec![]),
+        ("topk(1, missing)", vec![]),
+    ] {
+        let QueryValue::Vector(points) = instant(query, &data, 1000) else {
+            panic!("vector")
+        };
+        assert_eq!(
+            points
+                .iter()
+                .map(|p| p.labels["id"].as_str())
+                .collect::<Vec<_>>(),
+            order,
+            "{query}"
+        );
+        for p in points {
+            assert_eq!(p.labels["__name__"], "cpu");
+            assert_eq!(p.sample.timestamp_ms, 1000);
+        }
+    }
+    assert_eq!(
+        point("timestamp(sort(topk(1,cpu)))", &data, 1000)
+            .sample
+            .value,
+        1.0
+    );
+    for query in ["topk(NaN, cpu)", "bottomk(+Inf, cpu)", "topk(1e30, cpu)"] {
+        assert!(
+            matches!(
+                evaluate(&QueryPlan::parse(query).unwrap(), &data, 0),
+                Err(PromqlError::Evaluation(_))
+            ),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn ranking_groups_choose_independent_winners_and_keep_original_labels() {
+    let data = [
+        series("cpu", &[("zone", "east"), ("id", "a")], &[(0, 3.0)]),
+        series("cpu", &[("zone", "east"), ("id", "b")], &[(0, 5.0)]),
+        series("cpu", &[("zone", "west"), ("id", "c")], &[(0, 7.0)]),
+    ];
+    for (query, indices) in [
+        ("topk by(zone) (1, cpu)", [1, 2]),
+        ("bottomk without(id) (1, cpu)", [0, 2]),
+    ] {
+        let QueryValue::Vector(points) = instant(query, &data, 0) else {
+            panic!("vector")
+        };
+        assert_eq!(points.len(), 2);
+        for (point, index) in points.iter().zip(indices) {
+            assert_eq!(point.labels, data[index].labels);
+            assert_eq!(point.sample, data[index].samples[0]);
+        }
+    }
+}
+
+#[test]
+fn ranking_matches_full_sort_and_charges_each_step() {
+    for size in [100, 2_000, MAX_SERIES] {
+        let data: Vec<_> = (0..size)
+            .map(|i| {
+                series(
+                    "cpu",
+                    &[("id", &i.to_string())],
+                    &[(0, ((i * 97) % 211) as f64)],
+                )
+            })
+            .collect();
+        let QueryValue::Vector(mut sorted) = instant("sort_desc(cpu)", &data, 0) else {
+            panic!("vector")
+        };
+        sorted.truncate(5);
+        let plan = QueryPlan::parse("topk(5, cpu)").unwrap();
+        assert_eq!(
+            evaluate(&plan, &data, 0).unwrap(),
+            QueryValue::Vector(sorted)
+        );
+        let mut ctx = Context::new(&plan, &data, 0).unwrap();
+        // Leave enough for the selector and scalar on a second step, but
+        // not enough to pay for ordering all of the candidates again.
+        ctx.eval(&plan.expr).unwrap();
+        ctx.timestamp_ms += 1000;
+        ctx.work = MAX_WORK - 2 * size;
+        assert!(matches!(ctx.eval(&plan.expr), Err(PromqlError::Limit(_))));
+    }
+}
+
+#[test]
+fn tied_ranks_and_missing_series_match_promtool() {
+    let data = [
+        series("cpu", &[("id", "a")], &[(0, 3.0), (10_000, 1.0)]),
+        series(
+            "cpu",
+            &[("id", "b")],
+            &[(0, 3.0), (10_000, f64::from_bits(STALE_NAN_BITS))],
+        ),
+        series("cpu", &[("id", "c")], &[(10_000, 4.0)]),
+        series("limit_metric", &[], &[(0, 2.0), (10_000, 1.0)]),
+    ];
+    let plan = QueryPlan::parse("topk(scalar(limit_metric), cpu)").unwrap();
+    assert_eq!(
+        evaluate_range(&plan, &data, 0, 10_000, 10_000).unwrap(),
+        QueryValue::Matrix(vec![
+            series("cpu", &[("id", "a")], &[(0, 3.0)]),
+            series("cpu", &[("id", "b")], &[(0, 3.0)]),
+            series("cpu", &[("id", "c")], &[(10_000, 4.0)]),
+        ])
+    );
+    let loser = point("bottomk(1, sort_desc(cpu))", &data, 10_000);
+    assert_eq!(loser.labels, data[0].labels);
+    assert_eq!(loser.sample, data[0].samples[1]);
 }

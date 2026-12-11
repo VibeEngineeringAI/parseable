@@ -112,6 +112,7 @@ def main():
     user_created = False
     now_ns = (time.time_ns() // 1_000_000) * 1_000_000
     metric_query = f'{{__name__="{metric}",job="{job}",scenario="blue"}}'
+    rank_query = f'topk(1, {{__name__="{metric}",job="{job}"}})'
     tile_id = ulid()
 
     try:
@@ -210,6 +211,14 @@ def main():
         ):
             fail(f"dashboard instant query returned unexpected data: {instant}")
 
+        status, raw = request(
+            "/prometheus/api/v1/query", params={**instant_params, "query": rank_query}
+        )
+        ranked = expect_success(status, raw, "ranked dashboard query").get("result", [])
+        if (len(ranked) != 1 or ranked[0]["metric"].get("scenario") != "red"
+                or float(ranked[0]["value"][1]) != 9.0):
+            fail(f"dashboard topk returned the wrong winner: {ranked}")
+
         conflict_status, conflict_raw = request(
             "/prometheus/api/v1/query",
             params={"query": metric_query, "stream": stream + "_other"},
@@ -289,7 +298,7 @@ def main():
             "tile_id": tile_id,
             "tileType": "promql",
             "dbName": stream,
-            "chartQuery": [metric_query],
+            "chartQuery": [rank_query],
             "promqlQueryType": ["range"],
         }
         dashboard = {"title": f"PromQL dashboard smoke {suffix}", "tiles": [tile]}
@@ -301,11 +310,11 @@ def main():
 
         fetched_status, fetched_raw = request(f"{API_PREFIX}/dashboards/{dashboard_id}")
         fetched = decode(fetched_status, fetched_raw, "read dashboard")
-        if fetched_status != 200 or not fetched.get("tiles") or fetched["tiles"][0].get("chartQuery") != [metric_query]:
+        if fetched_status != 200 or not fetched.get("tiles") or fetched["tiles"][0].get("chartQuery") != [rank_query]:
             fail(f"saved PromQL tile did not round-trip: HTTP {fetched_status}: {fetched}")
 
         updated = {**fetched, "title": f"PromQL dashboard smoke edited {suffix}"}
-        updated["tiles"][0]["chartQuery"] = [f"{metric_query} * 2"]
+        updated["tiles"][0]["chartQuery"] = [f"{rank_query} * 2"]
         status, raw = request(f"{API_PREFIX}/dashboards/{dashboard_id}", method="PUT", body=updated)
         edited = decode(status, raw, "edit dashboard")
         if status != 200 or edited.get("title") != updated["title"] or edited.get("tiles", [{}])[0].get("chartQuery") != updated["tiles"][0]["chartQuery"]:

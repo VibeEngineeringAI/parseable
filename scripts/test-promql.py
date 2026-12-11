@@ -64,6 +64,71 @@ def assert_success(status, payload, description):
     return payload.get("data", {})
 
 
+def bucket_counter(now_ns):
+    # Match the two promtool.yml windows. Two replicas contribute to bucket a,
+    # which drops out of the top five after the first replica resets.
+    buckets = [
+        ("a", "1", [100, 115, 130, 200, 5, 10]),
+        ("a", "2", [100, 120, 140, 200, 200, 200]),
+        ("b", "1", [100, 130, 160, 200, 230, 260]),
+        ("c", "1", [100, 125, 150, 200, 225, 250]),
+        ("d", "1", [100, 120, 140, 200, 220, 240]),
+        ("e", "1", [100, 115, 130, 200, 215, 230]),
+        ("f", "1", [100, 105, 110, 200, 235, 270]),
+    ]
+    return {
+        "name": "tigris_request_duration_0000_count",
+        "sum": {
+            "aggregationTemporality": 2,
+            "isMonotonic": True,
+            "dataPoints": [
+                {
+                    "startTimeUnixNano": str(now_ns - 60_000_000_000),
+                    "timeUnixNano": str(now_ns + step * 5_000_000_000),
+                    "asDouble": float(value),
+                    "attributes": [
+                        {"key": "bucket", "value": {"stringValue": bucket}},
+                        {"key": "replica", "value": {"stringValue": replica}},
+                    ],
+                }
+                for bucket, replica, values in buckets
+                for step, value in enumerate(values)
+            ],
+        },
+    }
+
+
+def check_bucket_ranking(stream, now_ns):
+    query = "topk(5, sum by (bucket) (rate(tigris_request_duration_0000_count[15s])))"
+    start = now_ns // 1_000_000 / 1000 + 10
+    expected_range = {}
+    for timestamp, winners in [(start, "abcde"), (start + 15, "fbcde")]:
+        status, raw = request(
+            "/prometheus/api/v1/query", {"query": query, "time": f"{timestamp:.3f}"}, stream=stream
+        )
+        data = assert_success(status, decode_json(status, raw, "topk"), "topk")
+        result = data.get("result", [])
+        if data.get("resultType") != "vector" or len(result) != 5:
+            fail(f"expected five ranked bucket rates: {data}")
+        for i, (point, bucket) in enumerate(zip(result, winners)):
+            expected = [timestamp, 7 - i]
+            if point["metric"] != {"bucket": bucket} or list(map(float, point["value"])) != expected:
+                fail(f"expected bucket {bucket} at {expected}, got {point}")
+            expected_range.setdefault(bucket, []).append(expected)
+
+    params = {"query": query, "start": f"{start:.3f}", "end": f"{start + 15:.3f}", "step": "15s"}
+    status, raw = request("/prometheus/api/v1/query_range", method="POST", body=params, stream=stream)
+    data = assert_success(status, decode_json(status, raw, "topk range"), "topk range")
+    result = data.get("result", [])
+    if data.get("resultType") != "matrix" or len(result) != len(expected_range):
+        fail(f"expected six distinct winners across both steps: {data}")
+    for row in result:
+        bucket = row["metric"]["bucket"]
+        values = [list(map(float, sample)) for sample in row["values"]]
+        if row["metric"] != {"bucket": bucket} or values != expected_range.pop(bucket, None):
+            fail(f"unexpected range for bucket {bucket}: {row}")
+
+
 def main():
     suffix = uuid.uuid4().hex[:12]
     stream = f"promql_smoke_{suffix}"
@@ -97,6 +162,7 @@ def main():
                     {
                         "scope": {"name": "parseable-promql-smoke"},
                         "metrics": [
+                            bucket_counter(now_ns),
                             {
                                 "name": metric,
                                 "gauge": {
@@ -184,6 +250,8 @@ def main():
     if not abs(float(value) - 2.5) < 1e-9:
         fail(f"instant query returned {value!r}, expected latest blue sample 2.5")
 
+    check_bucket_ranking(stream, now_ns)
+
     counter_query = f'{counter}{{scenario="counter",job="{job}"}}'
     counter_time = now_ns / 1_000_000_000 + 2
     for function in ("rate", "increase", "resets"):
@@ -201,6 +269,19 @@ def main():
         expected = {"rate": 0.45, "increase": 27.0, "resets": 1.0}[function]
         if not abs(result_value - expected) < 1e-9:
             fail(f"{function} returned {result[0]['value'][1]!r}, expected {expected:g}")
+
+    # Both metrics must be included in storage planning. The reset count
+    # supplies k=1, and bottomk must retain the source gauge labels.
+    status, body = request(
+        "/prometheus/api/v1/query",
+        {"query": f"bottomk(scalar(resets({counter_query}[1m])), sort_desc({metric}))",
+         "time": f"{counter_time:.3f}"},
+        stream=stream,
+    )
+    data = assert_success(status, decode_json(status, body, "dynamic bottomk"), "dynamic bottomk")
+    ranked = data.get("result", [])
+    if len(ranked) != 1 or ranked[0]["metric"] != labels or float(ranked[0]["value"][1]) != 2.5:
+        fail(f"dynamic bottomk expected the original blue series: {data}")
 
     range_params = {
         "query": query,
@@ -234,7 +315,7 @@ def main():
 
     status, body = request(
         "/prometheus/api/v1/query",
-        {"query": f"topk(1, {metric})"},
+        {"query": f"quantile(0.5, {metric})"},
         stream=stream,
     )
     response = decode_json(status, body, "evaluation-error response")
@@ -266,7 +347,7 @@ def main():
     if status not in (401, 403):
         fail(f"unauthenticated PromQL request returned HTTP {status}, expected 401 or 403")
 
-    print(f"PASS: OTLP ingestion, instant/range PromQL, label filtering, rate/increase/reset, parser errors, and auth check ({stream})")
+    print(f"PASS: OTLP ingestion, instant/range PromQL, label filtering, rate/increase/reset, changing topk winners, parser errors, and auth check ({stream})")
 
 
 if __name__ == "__main__":

@@ -234,7 +234,7 @@ def main():
 
     try:
         stream_created = True
-        ingest(stream, metric, suffix, {"host-a": 9.0, "host-b": 3.0})
+        ingest(stream, metric, suffix, {"host-a": 9.0, "host-b": 3.0, "host-c": 1.0})
         denied_stream_created = True
         ingest(denied_stream, metric, suffix, {"host-a": 9.0})
         selector = f'{{__name__="{metric}"}}'
@@ -271,7 +271,7 @@ def main():
         alert = {
             "severity": "high",
             "title": f"PromQL alert smoke {suffix}",
-            "query": selector,
+            "query": f"topk(2, {selector})",
             "queryType": "promql",
             "datasets": [stream],
             "alertType": "threshold",
@@ -316,6 +316,8 @@ def main():
         # A brief breach enters pending, then clears when the same series drops.
         evaluate(alert_id)
         runtime = wait_runtime(alert_id, lambda r: instance(r, "host-a") is not None, "initial series evaluation")
+        if instance(runtime, "host-c") is not None:
+            fail(f"host-c outside the top two should have no alert instance: {runtime}")
         if instance(runtime, "host-a").get("state") not in ("pending", "firing"):
             fail(f"host-a should enter pending while over threshold: {runtime}")
         if instance(runtime, "host-b").get("state") not in ("resolved", "inactive", None):
