@@ -18,6 +18,44 @@ use promql_parser::{
 use serde_json::{Value, json};
 use thiserror::Error;
 
+mod ranking;
+
+// promql-parser owns the argument and result types. Keep the supported subset
+// explicit and check the editor's capability list against it in the crate tests.
+const FUNCTIONS: &[&str] = &[
+    "rate",
+    "increase",
+    "delta",
+    "irate",
+    "idelta",
+    "sum_over_time",
+    "avg_over_time",
+    "count_over_time",
+    "min_over_time",
+    "max_over_time",
+    "last_over_time",
+    "present_over_time",
+    "changes",
+    "resets",
+    "abs",
+    "ceil",
+    "floor",
+    "sqrt",
+    "exp",
+    "ln",
+    "log2",
+    "log10",
+    "timestamp",
+    "scalar",
+    "vector",
+    "time",
+    "sort",
+    "sort_desc",
+];
+const AGGREGATIONS: &[&str] = &[
+    "sum", "avg", "count", "min", "max", "group", "stddev", "stdvar", "topk", "bottomk",
+];
+
 pub const DEFAULT_LOOKBACK_MS: i64 = 300_000;
 pub const MAX_INPUT_SAMPLES: usize = 250_000;
 pub const MAX_SERIES: usize = 10_000;
@@ -104,7 +142,10 @@ pub enum PromqlError {
 
 #[derive(Debug)]
 pub struct QueryPlan {
-    expr: Expr,
+    // The AST stays at a stable address when the plan moves into a worker.
+    // Selector addresses are identity keys only and are never dereferenced.
+    expr: Box<Expr>,
+    selector_ptrs: Vec<usize>,
     selectors: Vec<Selector>,
     history_ms: i64,
 }
@@ -154,7 +195,8 @@ impl QueryPlan {
         }
         let expr = parser::parse(query).map_err(PromqlError::Invalid)?;
         let mut plan = Self {
-            expr,
+            expr: Box::new(expr),
+            selector_ptrs: Vec::new(),
             selectors: Vec::new(),
             history_ms: DEFAULT_LOOKBACK_MS,
         };
@@ -162,6 +204,7 @@ impl QueryPlan {
         validate_expr(
             &plan.expr,
             &mut plan.selectors,
+            &mut plan.selector_ptrs,
             &mut plan.history_ms,
             0,
             &mut count,
@@ -195,6 +238,7 @@ fn evaluation(message: &str) -> PromqlError {
 fn validate_selector(
     vs: &VectorSelector,
     selectors: &mut Vec<Selector>,
+    selector_ptrs: &mut Vec<usize>,
 ) -> Result<(), PromqlError> {
     if vs.offset.is_some() {
         return Err(unsupported("offset modifiers"));
@@ -229,6 +273,7 @@ fn validate_selector(
             };
         }
     }
+    selector_ptrs.push(std::ptr::from_ref(vs).addr());
     selectors.push(Selector {
         metric: vs.name.clone(),
         matchers,
@@ -351,6 +396,7 @@ fn validate_regex_subset(pattern: &str) -> Result<(), PromqlError> {
 fn validate_expr(
     expr: &Expr,
     selectors: &mut Vec<Selector>,
+    selector_ptrs: &mut Vec<usize>,
     history: &mut i64,
     depth: usize,
     count: &mut usize,
@@ -359,10 +405,11 @@ fn validate_expr(
     if depth > MAX_DEPTH || *count > MAX_NODES {
         return Err(limit("expression is too complex"));
     }
-    let mut child = |expr: &Expr| validate_expr(expr, selectors, history, depth + 1, count);
+    let mut child =
+        |expr: &Expr| validate_expr(expr, selectors, selector_ptrs, history, depth + 1, count);
     match expr {
         Expr::NumberLiteral(_) => Ok(()),
-        Expr::VectorSelector(vs) => validate_selector(vs, selectors),
+        Expr::VectorSelector(vs) => validate_selector(vs, selectors, selector_ptrs),
         Expr::MatrixSelector(ms) => {
             let range = i64::try_from(ms.range.as_millis())
                 .map_err(|_| limit("range duration overflows milliseconds"))?;
@@ -372,16 +419,17 @@ fn validate_expr(
                 ));
             }
             *history = (*history).max(range);
-            validate_selector(&ms.vs, selectors)
+            validate_selector(&ms.vs, selectors, selector_ptrs)
         }
         Expr::Paren(expr) => child(&expr.expr),
         Expr::Unary(expr) => child(&expr.expr),
         Expr::Aggregate(expr) => {
-            if !matches!(
-                expr.op.to_string().as_str(),
-                "sum" | "avg" | "count" | "min" | "max" | "group" | "stddev" | "stdvar"
-            ) {
+            if !AGGREGATIONS.contains(&expr.op.to_string().as_str()) {
                 return Err(unsupported(format!("aggregation {}", expr.op)));
+            }
+            // A scalar parameter may itself contain selectors, including ranges.
+            if let Some(param) = &expr.param {
+                child(param)?;
             }
             child(&expr.expr)
         }
@@ -405,35 +453,7 @@ fn validate_expr(
         }
         Expr::Call(call) => {
             let name = call.func.name;
-            if !matches!(
-                name,
-                "rate"
-                    | "increase"
-                    | "delta"
-                    | "irate"
-                    | "idelta"
-                    | "sum_over_time"
-                    | "avg_over_time"
-                    | "count_over_time"
-                    | "min_over_time"
-                    | "max_over_time"
-                    | "last_over_time"
-                    | "present_over_time"
-                    | "changes"
-                    | "resets"
-                    | "abs"
-                    | "ceil"
-                    | "floor"
-                    | "sqrt"
-                    | "exp"
-                    | "ln"
-                    | "log2"
-                    | "log10"
-                    | "timestamp"
-                    | "scalar"
-                    | "vector"
-                    | "time"
-            ) {
+            if !FUNCTIONS.contains(&name) {
                 return Err(unsupported(format!("function {name}")));
             }
             for arg in &call.args.args {
@@ -626,41 +646,13 @@ struct Context<'a> {
     series: &'a [Series],
     timestamp_ms: i64,
     work: usize,
-    /// Maps AST `*const VectorSelector as usize` -> index in `matched_series`.
-    selector_ptrs: Vec<(usize, usize)>,
+    selector_ptrs: &'a [usize],
     /// Pre-indexed matching series indices for each selector in `plan.selectors`.
     matched_series: Vec<Vec<usize>>,
     /// Lazily populated `Arc<Labels>` per input series (cloned at most once per query).
     series_labels: Vec<Option<Arc<Labels>>>,
     /// Lazily populated `Arc<Labels>` with `"__name__"` removed per input series.
     stripped_labels: Vec<Option<Arc<Labels>>>,
-}
-
-fn collect_selector_ptrs(expr: &Expr, out: &mut Vec<(usize, usize)>) {
-    match expr {
-        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => {}
-        Expr::VectorSelector(vs) => {
-            let idx = out.len();
-            out.push((vs as *const VectorSelector as usize, idx));
-        }
-        Expr::MatrixSelector(ms) => {
-            let idx = out.len();
-            out.push((&ms.vs as *const VectorSelector as usize, idx));
-        }
-        Expr::Paren(expr) => collect_selector_ptrs(&expr.expr, out),
-        Expr::Unary(expr) => collect_selector_ptrs(&expr.expr, out),
-        Expr::Aggregate(expr) => collect_selector_ptrs(&expr.expr, out),
-        Expr::Binary(expr) => {
-            collect_selector_ptrs(&expr.lhs, out);
-            collect_selector_ptrs(&expr.rhs, out);
-        }
-        Expr::Call(call) => {
-            for arg in &call.args.args {
-                collect_selector_ptrs(arg, out);
-            }
-        }
-        Expr::Subquery(sq) => collect_selector_ptrs(&sq.expr, out),
-    }
 }
 
 fn input_label_work(series: &[Series]) -> usize {
@@ -680,15 +672,12 @@ impl<'a> Context<'a> {
         timestamp_ms: i64,
     ) -> Result<Self, PromqlError> {
         let label_work = input_label_work(series);
-        let mut selector_ptrs = Vec::with_capacity(plan.selectors.len());
-        collect_selector_ptrs(&plan.expr, &mut selector_ptrs);
-        debug_assert_eq!(selector_ptrs.len(), plan.selectors.len());
 
         let mut ctx = Self {
             series,
             timestamp_ms,
             work: 0,
-            selector_ptrs,
+            selector_ptrs: &plan.selector_ptrs,
             matched_series: Vec::with_capacity(plan.selectors.len()),
             series_labels: vec![None; series.len()],
             stripped_labels: vec![None; series.len()],
@@ -788,10 +777,10 @@ impl<'a> Context<'a> {
     }
 
     fn selector_index(&self, vs: &VectorSelector) -> usize {
-        let ptr = vs as *const VectorSelector as usize;
+        let ptr = std::ptr::from_ref(vs).addr();
         self.selector_ptrs
             .iter()
-            .find_map(|&(p, idx)| (p == ptr).then_some(idx))
+            .position(|&p| p == ptr)
             .expect("validated selector")
     }
 
@@ -880,9 +869,21 @@ impl<'a> Context<'a> {
                 )),
             },
             Expr::Aggregate(expr) => {
+                let op = expr.op.to_string();
                 let EvalValue::Vector(points) = self.eval(&expr.expr)? else {
                     return Err(evaluation("aggregation requires instant vector"));
                 };
+                if let Some(param) = &expr.param {
+                    let descending = match op.as_str() {
+                        "topk" => true,
+                        "bottomk" => false,
+                        _ => return Err(evaluation("unexpected aggregation parameter")),
+                    };
+                    let EvalValue::Scalar(k) = self.eval(param)? else {
+                        return Err(evaluation("ranking requires a scalar parameter"));
+                    };
+                    return self.rank(descending, k, points, expr.modifier.as_ref());
+                }
                 self.charge(points.len())?;
                 let mut groups: BTreeMap<Labels, Vec<f64>> = BTreeMap::new();
                 for point in points {
@@ -896,7 +897,7 @@ impl<'a> Context<'a> {
                             labels: Arc::new(labels),
                             sample: Sample {
                                 timestamp_ms: self.timestamp_ms,
-                                value: aggregate(&expr.op.to_string(), &values),
+                                value: aggregate(&op, &values),
                             },
                             series_idx: None,
                         })
@@ -915,14 +916,11 @@ impl<'a> Context<'a> {
 
     fn call(&mut self, call: &parser::Call) -> Result<EvalValue, PromqlError> {
         let name = call.func.name;
-        if name == "time" {
-            return Ok(EvalValue::Scalar(self.timestamp_ms as f64 / 1000.0));
-        }
-        let arg = call
-            .args
-            .args
-            .first()
-            .ok_or_else(|| evaluation("missing function argument"))?;
+        let arg = match (name, call.args.args.as_slice()) {
+            ("time", []) => return Ok(EvalValue::Scalar(self.timestamp_ms as f64 / 1000.0)),
+            (_, [arg]) => arg,
+            _ => return Err(evaluation("unexpected function arguments")),
+        };
         let value = self.eval(arg)?;
         match value {
             EvalValue::Scalar(value) if name == "vector" => {
@@ -941,6 +939,9 @@ impl<'a> Context<'a> {
                 } else {
                     f64::NAN
                 }))
+            }
+            EvalValue::Vector(points) if matches!(name, "sort" | "sort_desc") => {
+                self.sort_vector(points, name == "sort_desc")
             }
             EvalValue::Vector(mut points) => {
                 self.charge(points.len())?;

@@ -651,7 +651,7 @@ test('Run keeps the label browser and its metadata while the range is unchanged'
 
 for (const [status, errorType, message] of [
   [400, 'bad_data', 'parse error: expected expression'],
-  [422, 'execution', 'topk is not supported'],
+  [422, 'execution', 'quantile is not supported'],
 ] as const) {
   test(`HTTP ${status} shows query ID, errorType and verbatim error while another query succeeds`, async ({
     page,

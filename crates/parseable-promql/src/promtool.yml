@@ -194,3 +194,66 @@ tests:
       - expr: 'avg_over_time(over_time[1m])'
         eval_time: 1s
         exp_samples: [{labels: '{}', value: 1e308}]
+  - name: ranked-bucket-rates-with-reset-and-changing-winners
+    interval: 5s
+    input_series:
+      - series: 'tigris_request_duration_0000_count{bucket="a",instance="1"}'
+        values: '100 115 130 200 5 10'
+      - series: 'tigris_request_duration_0000_count{bucket="a",instance="2"}'
+        values: '100 120 140 200 200 200'
+      - series: 'tigris_request_duration_0000_count{bucket="b",instance="1"}'
+        values: '100 130 160 200 230 260'
+      - series: 'tigris_request_duration_0000_count{bucket="c",instance="1"}'
+        values: '100 125 150 200 225 250'
+      - series: 'tigris_request_duration_0000_count{bucket="d",instance="1"}'
+        values: '100 120 140 200 220 240'
+      - series: 'tigris_request_duration_0000_count{bucket="e",instance="1"}'
+        values: '100 115 130 200 215 230'
+      - series: 'tigris_request_duration_0000_count{bucket="f",instance="1"}'
+        values: '100 105 110 200 235 270'
+    promql_expr_test:
+      - expr: 'topk(5, sum by(bucket) (rate(tigris_request_duration_0000_count[15s])))'
+        eval_time: 10s
+        exp_samples:
+          - {labels: '{bucket="a"}', value: 7}
+          - {labels: '{bucket="b"}', value: 6}
+          - {labels: '{bucket="c"}', value: 5}
+          - {labels: '{bucket="d"}', value: 4}
+          - {labels: '{bucket="e"}', value: 3}
+      - expr: 'topk(5, sum by(bucket) (rate(tigris_request_duration_0000_count[15s])))'
+        eval_time: 25s
+        exp_samples:
+          - {labels: '{bucket="f"}', value: 7}
+          - {labels: '{bucket="b"}', value: 6}
+          - {labels: '{bucket="c"}', value: 5}
+          - {labels: '{bucket="d"}', value: 4}
+          - {labels: '{bucket="e"}', value: 3}
+      - expr: 'bottomk by(bucket) (1, tigris_request_duration_0000_count{bucket="a"})'
+        eval_time: 10s
+        exp_samples:
+          - {labels: 'tigris_request_duration_0000_count{bucket="a",instance="1"}', value: 130}
+  - name: tied-ranks-and-missing-series
+    interval: 10s
+    input_series:
+      - series: 'cpu{id="a"}'
+        values: '3 1'
+      - series: 'cpu{id="b"}'
+        values: '3 stale'
+      - series: 'cpu{id="c"}'
+        values: '_ 4'
+      - series: 'limit_metric'
+        values: '2 1'
+    promql_expr_test:
+      - expr: 'topk(scalar(limit_metric), cpu)'
+        eval_time: 0s
+        exp_samples:
+          - {labels: 'cpu{id="a"}', value: 3}
+          - {labels: 'cpu{id="b"}', value: 3}
+      - expr: 'topk(scalar(limit_metric), cpu)'
+        eval_time: 10s
+        exp_samples:
+          - {labels: 'cpu{id="c"}', value: 4}
+      - expr: 'bottomk(1, sort_desc(cpu))'
+        eval_time: 10s
+        exp_samples:
+          - {labels: 'cpu{id="a"}', value: 1}

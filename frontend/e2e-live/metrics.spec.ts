@@ -104,7 +104,12 @@ test.afterAll(async ({ request }) => {
   expect(response.ok() || response.status() === 404, await response.text()).toBe(true);
 });
 
-async function runAndCompare(page: Page, request: APIRequestContext, query: string) {
+async function runAndCompare(
+  page: Page,
+  request: APIRequestContext,
+  query: string,
+  expectedHosts = hosts,
+) {
   await page.getByRole('textbox', { name: 'PromQL query A', exact: true }).fill(query);
   const instantResponse = page.waitForResponse(
     (response) =>
@@ -124,18 +129,26 @@ async function runAndCompare(page: Page, request: APIRequestContext, query: stri
   const payload: { status: string; data: PromqlInstantResult } = await api.json();
   expect(payload.status).toBe('success');
   expect(payload.data.resultType).toBe('vector');
-  if (payload.data.resultType !== 'vector') throw new Error('Expected two instant vector series.');
-  expect(payload.data.result).toHaveLength(2);
-  const legend = page.getByRole('list', { name: 'Series visibility' });
-  await expect(legend.getByRole('button')).toHaveCount(2);
-  for (const host of hosts) await expect(legend).toContainText(`host="${host}"`);
+  if (payload.data.resultType !== 'vector') throw new Error('Expected an instant vector.');
+  expect(payload.data.result).toHaveLength(expectedHosts.length);
+  // A single series is drawn without a visibility toggle.
+  await expect(
+    page.getByRole('figure', { name: 'PromQL range result' }).getByRole('img'),
+  ).toBeVisible();
+  if (expectedHosts.length > 1) {
+    const legend = page.getByRole('list', { name: 'Series visibility' });
+    await expect(legend.getByRole('button')).toHaveCount(expectedHosts.length);
+    for (const host of expectedHosts) await expect(legend).toContainText(`host="${host}"`);
+  }
   await page.getByRole('tab', { name: 'Table', exact: true }).click();
   const table = page.getByRole('table', { name: 'Instant results', exact: true });
   for (const { metric, value } of payload.data.result) {
     const row = table.getByRole('row').filter({ hasText: `host="${metric.host}"` });
     await expect(row.getByRole('cell').nth(1)).toHaveText(formatValue(value[1]));
   }
-  await expect(page.getByRole('table', { name: 'Range summary', exact: true })).toBeVisible();
+  const range = page.getByRole('table', { name: 'Range summary', exact: true });
+  await expect(range.locator('tbody tr')).toHaveCount(expectedHosts.length);
+  for (const host of expectedHosts) await expect(range).toContainText(`host="${host}"`);
   return table;
 }
 
@@ -163,9 +176,16 @@ test('cumulative-counter rate has two host series and values matching the API', 
   await runAndCompare(page, request, rateQuery);
 });
 
+test('topk returns only the highest gauge in the chart and table', async ({ page, request }) => {
+  await signIn(page);
+  const table = await runAndCompare(page, request, `topk(1, ${gaugeQuery})`, ['node-b']);
+  await expect(table).toContainText('7.5');
+  await expect(table).not.toContainText('node-a');
+});
+
 test('an unsupported real query displays the verbatim 422 execution message', async ({ page }) => {
   await signIn(page);
-  const query = `topk(1, ${gaugeQuery})`;
+  const query = `quantile(0.5, ${gaugeQuery})`;
   await page.getByRole('textbox', { name: 'PromQL query A', exact: true }).fill(query);
   const failed = page.waitForResponse(
     (response) =>

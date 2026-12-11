@@ -10,44 +10,10 @@ import {
 import type { PromqlMetadataSource } from '../../lib/promqlMetadata';
 export type { PromqlMetadataSource } from '../../lib/promqlMetadata';
 
-const supportedFunctions = new Set([
-  'rate',
-  'increase',
-  'delta',
-  'irate',
-  'idelta',
-  'sum_over_time',
-  'avg_over_time',
-  'count_over_time',
-  'min_over_time',
-  'max_over_time',
-  'last_over_time',
-  'present_over_time',
-  'changes',
-  'resets',
-  'abs',
-  'ceil',
-  'floor',
-  'sqrt',
-  'exp',
-  'ln',
-  'log2',
-  'log10',
-  'timestamp',
-  'scalar',
-  'vector',
-  'time',
-]);
-const supportedAggregations = new Set([
-  'sum',
-  'avg',
-  'count',
-  'min',
-  'max',
-  'group',
-  'stddev',
-  'stdvar',
-]);
+import capabilities from './capabilities.json';
+
+const supportedFunctions = new Set(capabilities.functions);
+const supportedAggregations = new Set(capabilities.aggregations);
 const supportedKeywords = new Set(['by', 'without', 'bool', 'on', 'ignoring']);
 const unsupportedOperators = new Set([
   'and',
