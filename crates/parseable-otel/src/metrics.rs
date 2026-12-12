@@ -47,7 +47,7 @@ use super::sink::{
 
 pub const SERIES_HASH_COLUMN: &str = "__series_hash_u64";
 
-pub const OTEL_METRICS_KNOWN_FIELD_LIST: [&str; 39] = [
+pub const OTEL_METRICS_KNOWN_FIELD_LIST: [&str; 40] = [
     "metric_name",
     "metric_description",
     "metric_unit",
@@ -75,6 +75,7 @@ pub const OTEL_METRICS_KNOWN_FIELD_LIST: [&str; 39] = [
     "data_point_max",
     "data_point_scale",
     "data_point_zero_count",
+    "data_point_zero_threshold",
     "data_point_flags",
     "data_point_flags_description",
     "positive_offset",
@@ -459,7 +460,7 @@ fn exp_histogram_data_point_row(
     flatten_exemplars: bool,
     extra: usize,
 ) -> Map<String, Value> {
-    let capacity = attribute_capacity(&data_point.attributes) + 14 + extra;
+    let capacity = attribute_capacity(&data_point.attributes) + 15 + extra;
     let mut data_point_json = Map::with_capacity(capacity);
     insert_attributes_fitted(&mut data_point_json, &data_point.attributes, capacity);
     data_point_json.insert(
@@ -486,6 +487,11 @@ fn exp_histogram_data_point_row(
     data_point_json.insert(
         "data_point_zero_count".to_string(),
         Value::Number(data_point.zero_count.into()),
+    );
+    insert_number_if_some(
+        &mut data_point_json,
+        "data_point_zero_threshold",
+        &Some(data_point.zero_threshold),
     );
     if let Some(positive) = &data_point.positive {
         data_point_json.insert(
@@ -816,6 +822,7 @@ fn metric_or_dp_fixed_key(key: &str) -> bool {
             | "data_point_max"
             | "data_point_scale"
             | "data_point_zero_count"
+            | "data_point_zero_threshold"
             | "data_point_flags"
             | "data_point_flags_description"
             | "positive_offset"
@@ -1325,6 +1332,7 @@ pub enum ColumnarMetricKind {
         sum: Option<f64>,
         scale: i32,
         zero_count: u64,
+        zero_threshold: f64,
         positive: Option<(i32, Vec<u64>)>,
         negative: Option<(i32, Vec<u64>)>,
     },
@@ -1486,6 +1494,7 @@ impl ColumnarMetricPoint {
                 }
                 local += entry_bytes("data_point_scale".len(), 0);
                 local += entry_bytes("data_point_zero_count".len(), 0);
+                local += entry_bytes("data_point_zero_threshold".len(), 0);
                 if let Some((_, counts)) = positive {
                     local += entry_bytes("positive_offset".len(), 0);
                     local += ENTRY_BYTES
@@ -1747,6 +1756,7 @@ impl ColumnarMetricPoint {
                 sum,
                 scale,
                 zero_count,
+                zero_threshold,
                 positive,
                 negative,
             } => {
@@ -1757,6 +1767,7 @@ impl ColumnarMetricPoint {
                     "data_point_zero_count".to_string(),
                     Value::Number(zero_count.into()),
                 );
+                insert_number_if_some(&mut row, "data_point_zero_threshold", &Some(zero_threshold));
                 if let Some((offset, counts)) = positive {
                     row.insert("positive_offset".to_string(), Value::Number(offset.into()));
                     row.insert(
@@ -2147,6 +2158,7 @@ where
                                 sum: dp.sum.filter(|v| v.is_finite()),
                                 scale: dp.scale,
                                 zero_count: dp.zero_count,
+                                zero_threshold: dp.zero_threshold,
                                 positive: dp
                                     .positive
                                     .as_ref()
@@ -3066,13 +3078,14 @@ mod tests {
     fn known_field_list_matches_emitted_keys() {
         // Guard the list against drifting from the keys the flatteners
         // actually emit as top-level data-point fields.
-        assert_eq!(OTEL_METRICS_KNOWN_FIELD_LIST.len(), 39);
+        assert_eq!(OTEL_METRICS_KNOWN_FIELD_LIST.len(), 40);
         for field in [
             "data_point_min",
             "data_point_max",
             "data_point_quantile_values",
             "data_point_quantile_values_quantile",
             "data_point_quantile_values_value",
+            "data_point_zero_threshold",
             "exemplars",
         ] {
             assert!(

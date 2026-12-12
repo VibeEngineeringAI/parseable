@@ -117,7 +117,13 @@ fn key_pool() -> Vec<&'static str> {
     ];
     keys.extend(super::logs::OTEL_LOG_KNOWN_FIELD_LIST);
     keys.extend(super::traces::OTEL_TRACES_KNOWN_FIELD_LIST);
-    keys.extend(super::metrics::OTEL_METRICS_KNOWN_FIELD_LIST);
+    // Preserve the original seeded input for all three signals. New fields
+    // need their own coverage without changing the random key distribution.
+    keys.extend(
+        super::metrics::OTEL_METRICS_KNOWN_FIELD_LIST
+            .into_iter()
+            .filter(|k| *k != "data_point_zero_threshold"),
+    );
     keys
 }
 
@@ -661,7 +667,7 @@ fn seeded_corpus_metric_rows_are_stable() {
     check(
         "metrics",
         2,
-        (42_718, 41_373_604, 0xf560_f758_c30b_7d96),
+        (42_718, 41_554_354, 0x8fca_f41d_2849_fd92),
         |generator, digest| {
             let request = generator.metrics();
             // Both exemplar modes over the same request

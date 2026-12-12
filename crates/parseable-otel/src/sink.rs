@@ -809,7 +809,7 @@ where
                 negative,
                 ..
             } => {
-                mask |= (1 << 13) | (1 << 19) | (1 << 20);
+                mask |= (1 << 13) | (1 << 19) | (1 << 20) | (1 << 35);
                 if sum.is_some() {
                     mask |= 1 << 16;
                 }
@@ -1856,6 +1856,7 @@ pub fn metric_record_batch(
                                 sum,
                                 scale,
                                 zero_count,
+                                zero_threshold,
                                 positive,
                                 negative,
                             } => {
@@ -1876,6 +1877,11 @@ pub fn metric_record_batch(
                                 let (b, klen) = columns.at("data_point_zero_count", r)?;
                                 b.append_u64_n(*zero_count, 1, version)?;
                                 origin_size += klen + u64_json_len(*zero_count);
+                                if zero_threshold.is_finite() {
+                                    let (b, klen) = columns.at("data_point_zero_threshold", r)?;
+                                    b.append_f64_n(*zero_threshold, 1)?;
+                                    origin_size += klen + f64_json_len(*zero_threshold);
+                                }
 
                                 if let Some((offset, counts)) = positive {
                                     let (b, klen) = columns.at("positive_offset", r)?;
@@ -2480,7 +2486,7 @@ pub mod test_fixtures {
                     exemplars: vec![],
                     min: None,
                     max: None,
-                    zero_threshold: 0.0,
+                    zero_threshold: 0.125,
                 }],
             })),
             ..Default::default()
