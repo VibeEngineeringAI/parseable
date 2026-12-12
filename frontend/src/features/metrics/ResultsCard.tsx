@@ -9,6 +9,7 @@ import {
   type QueryResult,
   type RunSnapshot,
 } from './helpers';
+import { HistogramHeatmap, histogramResults, histogramRows } from './HistogramHeatmap';
 import { ResultTable } from './ResultTable';
 
 const prompt = 'Build or write a PromQL query above to plot the chart.';
@@ -42,6 +43,18 @@ export function ResultsCard({
   const chart = useMemo(() => chartResults(results, count), [results, count]);
   const instant = useMemo(() => instantRows(results, count), [results, count]);
   const range = useMemo(() => rangeRows(results, count), [results, count]);
+  const histograms = useMemo(
+    () => histogramResults(results, snapshot?.type === 'instant' ? 'instant' : 'range'),
+    [results, snapshot?.type],
+  );
+  const histogramTables = useMemo(
+    () =>
+      (['instant', 'range'] as const).map((kind) => ({
+        kind,
+        rows: tab === 'table' ? histogramRows(histogramResults(results, kind)) : [],
+      })),
+    [results, tab],
+  );
   const pending = snapshot && (!results.length || results.some((row) => row.pending > 0));
   return (
     <Card className="metrics-results-card">
@@ -88,22 +101,29 @@ export function ResultsCard({
             label: 'Chart',
             content: !snapshot ? (
               <EmptyState title={prompt} />
-            ) : snapshot.type === 'instant' ? (
+            ) : snapshot.type === 'instant' && !histograms.length ? (
               <EmptyState
                 title="The chart needs a range query."
                 description="Choose Range or Both to plot results."
               />
-            ) : pending && !chart.series.length ? (
+            ) : pending && !chart.series.length && !histograms.length ? (
               <div className="loading-state">
                 <Spinner label="Loading results" />
                 Loading results…
               </div>
             ) : (
-              <TimeSeriesChart
-                timestamps={chart.timestamps}
-                series={chart.series}
-                title="PromQL range result"
-              />
+              <>
+                {histograms.map((series) => (
+                  <HistogramHeatmap key={series.label} {...series} />
+                ))}
+                {(chart.series.length > 0 || !histograms.length) && (
+                  <TimeSeriesChart
+                    timestamps={chart.timestamps}
+                    series={chart.series}
+                    title="PromQL range result"
+                  />
+                )}
+              </>
             ),
           },
           {
@@ -113,24 +133,37 @@ export function ResultsCard({
               <EmptyState title={prompt} />
             ) : (
               <>
-                {snapshot.type !== 'range' && (
-                  <ResultTable
-                    title="Instant results"
-                    rows={instant}
-                    columns={['Series', 'Value']}
-                    empty="No instant results"
-                    loading={Boolean(pending)}
-                  />
-                )}
-                {snapshot.type !== 'instant' && (
-                  <ResultTable
-                    title="Range summary"
-                    rows={range}
-                    columns={['Series', 'Last', 'Min', 'Max', 'Avg']}
-                    empty="No data"
-                    loading={Boolean(pending)}
-                  />
-                )}
+                {histogramTables
+                  .filter((table) => table.rows.length)
+                  .map(({ kind, rows }) => (
+                    <ResultTable
+                      key={kind}
+                      title={kind === 'range' ? 'Range histograms' : 'Instant histograms'}
+                      rows={rows}
+                      columns={['Series', 'Time', 'Count', 'Sum', 'Buckets']}
+                      empty="No histograms"
+                    />
+                  ))}
+                {snapshot.type !== 'range' &&
+                  (instant.length > 0 || !histogramTables[0].rows.length) && (
+                    <ResultTable
+                      title="Instant results"
+                      rows={instant}
+                      columns={['Series', 'Value']}
+                      empty="No instant results"
+                      loading={Boolean(pending)}
+                    />
+                  )}
+                {snapshot.type !== 'instant' &&
+                  (range.length > 0 || !histogramTables[1].rows.length) && (
+                    <ResultTable
+                      title="Range summary"
+                      rows={range}
+                      columns={['Series', 'Last', 'Min', 'Max', 'Avg']}
+                      empty="No data"
+                      loading={Boolean(pending)}
+                    />
+                  )}
               </>
             ),
           },

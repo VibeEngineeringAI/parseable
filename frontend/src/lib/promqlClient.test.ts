@@ -96,6 +96,50 @@ describe('PromQL HTTP requests', () => {
     await expect(client.promqlQuery(request)).rejects.toThrow('histogram_avg()');
     await expect(client.promqlQueryRange(range)).rejects.toThrow('histogram_quantile()');
   });
+  it('decodes mixed matrix samples and histogram-only vectors for the metrics explorer', async () => {
+    const h = [1700000015, { count: '2', sum: '3', buckets: [[0, '1', '2', '2']] }];
+    const metric = { host: 'web' };
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          success({ resultType: 'vector', result: [{ metric, histogram: h }] }),
+        )
+        .mockResolvedValueOnce(
+          success({
+            resultType: 'matrix',
+            result: [{ metric, values: [[1, '2']], histograms: [h] }],
+          }),
+        )
+        .mockResolvedValueOnce(
+          success({
+            resultType: 'matrix',
+            result: [
+              {
+                metric,
+                histograms: [[0, { count: '2', sum: '3', buckets: [[9, '0', '2', '2']] }]],
+              },
+            ],
+          }),
+        ),
+    );
+    const client = createClient({ mode: 'live' });
+    const histogramSeries = [{ metric, samples: [h] }];
+    await expect(client.promqlQuery({ ...request, includeHistograms: true })).resolves.toEqual({
+      resultType: 'vector',
+      result: [],
+      histogramSeries,
+    });
+    await expect(client.promqlQueryRange({ ...range, includeHistograms: true })).resolves.toEqual({
+      resultType: 'matrix',
+      result: [{ metric, values: [[1, '2']] }],
+      histogramSeries,
+    });
+    await expect(client.promqlQueryRange({ ...range, includeHistograms: true })).rejects.toThrow(
+      'Unexpected response',
+    );
+  });
   it('omits absent time and sends long queries in the body', async () => {
     const fetch = vi.fn().mockResolvedValue(success(vector));
     vi.stubGlobal('fetch', fetch);

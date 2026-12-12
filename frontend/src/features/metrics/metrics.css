@@ -364,3 +364,31 @@
 .metrics-discovery .notice {
   margin: 0 0 20px;
 }
+
+.metrics-heatmap {
+  margin: 1rem 0;
+  min-width: 0;
+}
+.metrics-heatmap figcaption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+  overflow-wrap: anywhere;
+}
+.metrics-heatmap table {
+  border-spacing: 2px;
+  border-collapse: separate;
+  font-variant-numeric: tabular-nums;
+}
+.metrics-heatmap th,
+.metrics-heatmap td {
+  padding: 0.35rem 0.5rem;
+  text-align: center;
+  white-space: nowrap;
+}
+.metrics-heatmap th:first-child {
+  text-align: left;
+}

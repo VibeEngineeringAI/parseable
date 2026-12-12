@@ -4,7 +4,13 @@ import { createDemoClient } from './demo';
 import { authEndpoint, cookieIdentity } from './auth';
 import { demoEnabled } from './config';
 import { apiKey, groupRoles, object, roles, roleSources, strings, userRoles } from './teamContract';
-import { hasNativeHistograms, instantResult, rangeResult, successEnvelope } from './promqlContract';
+import {
+  hasNativeHistograms,
+  instantResult,
+  rangeResult,
+  splitHistogramResult,
+  successEnvelope,
+} from './promqlContract';
 import { alert, alertSummary, alertTarget, alertTargetStatus } from './alertsContract';
 import { dashboard, dashboardSummary } from './dashboardsContract';
 import { savedLogView, logContextResponse } from './logsContract';
@@ -53,13 +59,17 @@ async function checked(response: Response): Promise<Response> {
   return response;
 }
 
-function requireNumericSamples(data: unknown) {
+function decodeSamples(data: unknown, includeHistograms = false) {
+  // histogramSeries is an internal decoded field. Only accept histograms from the wire tuples.
+  if (object(data) && Object.hasOwn(data, 'histogramSeries')) return null;
   if (hasNativeHistograms(data)) {
+    if (includeHistograms) return splitHistogramResult(data);
     throw new ApiError(
       'This view needs numeric samples. Use histogram_count(), histogram_avg() or histogram_quantile() to plot a native histogram.',
       422,
     );
   }
+  return data;
 }
 
 function malformed(endpoint: string): never {
@@ -563,7 +573,7 @@ export function createClient({
         hotTierEnabled: typeof data.hotTierEnabled === 'boolean' ? data.hotTierEnabled : undefined,
       };
     },
-    async promqlQuery({ stream, query, time }, signal) {
+    async promqlQuery({ stream, query, time, includeHistograms }, signal) {
       const endpoint = `${prometheus}/query`;
       const body = new URLSearchParams({ stream, query });
       if (time !== undefined) body.set('time', seconds(time));
@@ -573,11 +583,11 @@ export function createClient({
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body,
       });
-      requireNumericSamples(data.data);
-      if (!instantResult(data.data)) return malformed(endpoint);
-      return data.data;
+      const decoded = decodeSamples(data.data, includeHistograms);
+      if (!instantResult(decoded)) return malformed(endpoint);
+      return decoded;
     },
-    async promqlQueryRange({ stream, query, start, end, step }, signal) {
+    async promqlQueryRange({ stream, query, start, end, step, includeHistograms }, signal) {
       const endpoint = `${prometheus}/query_range`;
       const data = await readPromql(endpoint, {
         method: 'POST',
@@ -591,9 +601,9 @@ export function createClient({
           step,
         }),
       });
-      requireNumericSamples(data.data);
-      if (!rangeResult(data.data)) return malformed(endpoint);
-      return data.data;
+      const decoded = decodeSamples(data.data, includeHistograms);
+      if (!rangeResult(decoded)) return malformed(endpoint);
+      return decoded;
     },
     promqlLabels: (params, signal) =>
       metadata(`${prometheus}/labels?${metadataParams(params)}`, signal),

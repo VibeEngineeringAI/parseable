@@ -29,16 +29,30 @@ export type DatasetHotTier = {
 };
 export type PromqlLabels = Record<string, string>;
 export type PromqlSample = [number, string]; // [unix seconds, value string]
+export type HistogramBucket = [0 | 1 | 2 | 3, string, string, string];
+export type HistogramSample = [number, { count: string; sum: string; buckets: HistogramBucket[] }];
+export type HistogramSeries = { metric: PromqlLabels; samples: HistogramSample[] };
 export type PromqlInstantResult =
-  | { resultType: 'vector'; result: Array<{ metric: PromqlLabels; value: PromqlSample }> }
-  | { resultType: 'matrix'; result: Array<{ metric: PromqlLabels; values: PromqlSample[] }> }
+  | {
+      resultType: 'vector';
+      histogramSeries?: HistogramSeries[];
+      result: Array<{ metric: PromqlLabels; value: PromqlSample }>;
+    }
+  | PromqlRangeResult
   | { resultType: 'scalar' | 'string'; result: PromqlSample };
 export type PromqlRangeResult = {
   resultType: 'matrix';
+  histogramSeries?: HistogramSeries[];
   result: Array<{ metric: PromqlLabels; values: PromqlSample[] }>;
 };
-export type PromqlQueryRequest = { stream: string; query: string; time?: number };
+export type PromqlQueryRequest = {
+  stream: string;
+  query: string;
+  includeHistograms?: boolean;
+  time?: number;
+};
 export type PromqlRangeRequest = {
+  includeHistograms?: boolean;
   stream: string;
   query: string;
   start: number;

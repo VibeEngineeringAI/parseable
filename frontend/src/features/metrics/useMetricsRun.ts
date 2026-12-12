@@ -28,8 +28,18 @@ export function useMetricsRun(client: ParseableClient, snapshot?: RunSnapshot) {
           try {
             const data =
               plan.kind === 'range'
-                ? { range: await client.promqlQueryRange(plan.request, abort.signal) }
-                : { instant: await client.promqlQuery(plan.request, abort.signal) };
+                ? {
+                    range: await client.promqlQueryRange(
+                      { ...plan.request, includeHistograms: true },
+                      abort.signal,
+                    ),
+                  }
+                : {
+                    instant: await client.promqlQuery(
+                      { ...plan.request, includeHistograms: true },
+                      abort.signal,
+                    ),
+                  };
             if (!abort.signal.aborted)
               setState((current) =>
                 current.snapshot !== snapshot || abort.signal.aborted

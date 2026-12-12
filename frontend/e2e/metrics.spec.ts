@@ -1089,3 +1089,56 @@ test('390px mobile view contains queries, browser, chart and tables without hori
   );
   await axe(page);
 });
+
+test('mixed native samples retain float charts and align heatmap rows by exact interval', async ({
+  page,
+}) => {
+  await mockLive(page, {
+    promql: (route, call) => {
+      if (!call.path.endsWith('/query_range')) return;
+      return route.fulfill({
+        json: {
+          status: 'success',
+          data: {
+            resultType: 'matrix',
+            result: [
+              {
+                metric: { host: 'edge' },
+                values: [[1, '3']],
+                histograms: [
+                  [2, { count: '2', sum: '3', buckets: [[0, '1', '2', '2']] }],
+                  [
+                    3,
+                    {
+                      count: '4',
+                      sum: '6',
+                      buckets: [
+                        [3, '0', '1', '1'],
+                        [0, '1', '1.5', '3'],
+                      ],
+                    },
+                  ],
+                ],
+              },
+            ],
+          },
+        },
+      });
+    },
+  });
+  await openLive(page);
+  await editor(page).fill(cpuQuery);
+  await run(page);
+  await expect(page.getByRole('figure', { name: 'PromQL range result' })).toBeVisible();
+  const map = page.getByRole('figure', { name: /Histogram heatmap.*edge/ });
+  const original = map
+    .getByRole('row')
+    .filter({ has: page.getByRole('rowheader', { name: '(1, 2]', exact: true }) });
+  await expect(original.getByRole('cell')).toHaveText(['2', '—']);
+  const changed = map
+    .getByRole('row')
+    .filter({ has: page.getByRole('rowheader', { name: '[0, 1]', exact: true }) });
+  await expect(changed.getByRole('cell')).toHaveText(['—', '1']);
+  await page.getByRole('tab', { name: 'Table', exact: true }).click();
+  await expect(page.getByRole('table', { name: 'Range histograms' })).toContainText('(1, 1.5]: 3');
+});

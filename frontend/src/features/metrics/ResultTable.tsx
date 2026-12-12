@@ -143,7 +143,7 @@ export function ResultTable({
                           key={field}
                           className={`mono ${field === 'Series' ? 'metrics-series-cell' : ''}`}
                         >
-                          {field === 'Series'
+                          {typeof row[field] === 'string'
                             ? String(row[field])
                             : formatValue(row[field] == null ? NaN : (row[field] as number))}
                           {field === 'Value' && typeof row.Samples === 'number' && (
