@@ -4,7 +4,7 @@ import { createDemoClient } from './demo';
 import { authEndpoint, cookieIdentity } from './auth';
 import { demoEnabled } from './config';
 import { apiKey, groupRoles, object, roles, roleSources, strings, userRoles } from './teamContract';
-import { instantResult, rangeResult, successEnvelope } from './promqlContract';
+import { hasNativeHistograms, instantResult, rangeResult, successEnvelope } from './promqlContract';
 import { alert, alertSummary, alertTarget, alertTargetStatus } from './alertsContract';
 import { dashboard, dashboardSummary } from './dashboardsContract';
 import { savedLogView, logContextResponse } from './logsContract';
@@ -51,6 +51,15 @@ async function checked(response: Response): Promise<Response> {
     throw new ApiError(message || `Request failed (${response.status})`, response.status, detail);
   }
   return response;
+}
+
+function requireNumericSamples(data: unknown) {
+  if (hasNativeHistograms(data)) {
+    throw new ApiError(
+      'This view needs numeric samples. Use histogram_count(), histogram_avg() or histogram_quantile() to plot a native histogram.',
+      422,
+    );
+  }
 }
 
 function malformed(endpoint: string): never {
@@ -564,6 +573,7 @@ export function createClient({
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body,
       });
+      requireNumericSamples(data.data);
       if (!instantResult(data.data)) return malformed(endpoint);
       return data.data;
     },
@@ -581,6 +591,7 @@ export function createClient({
           step,
         }),
       });
+      requireNumericSamples(data.data);
       if (!rangeResult(data.data)) return malformed(endpoint);
       return data.data;
     },

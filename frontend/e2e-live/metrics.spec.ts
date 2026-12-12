@@ -17,6 +17,7 @@ const dataset = `metrics_live_${suffix}`;
 const path = `/metrics/explore/${dataset}`;
 const gauge = `frontend.live.gauge_${suffix}`;
 const counter = `frontend.live.counter_${suffix}`;
+const latency = `frontend.live.latency_${suffix}`;
 const gaugeQuery = `{"${gauge}"}`;
 const rateQuery = `sum by (host) (rate({"${counter}"}[5m]))`;
 const hosts = ['node-a', 'node-b'];
@@ -60,6 +61,25 @@ test.beforeAll(async ({ request }) => {
               scope: { name: 'frontend-metrics-live' },
               metrics: [
                 { name: gauge, gauge: { dataPoints: points(false) } },
+                {
+                  name: latency,
+                  exponentialHistogram: {
+                    aggregationTemporality: 2,
+                    dataPoints: hosts.map((host, i) => ({
+                      attributes: [{ key: 'host', value: { stringValue: host } }],
+                      startTimeUnixNano: nanoseconds(now - 240),
+                      timeUnixNano: nanoseconds(now - 120),
+                      flags: 0,
+                      exemplars: [],
+                      scale: i,
+                      zeroCount: '0',
+                      zeroThreshold: 0,
+                      count: '4',
+                      sum: 10,
+                      positive: { offset: 0, bucketCounts: i ? ['1', '1', '1', '1'] : ['2', '2'] },
+                    })),
+                  },
+                },
                 {
                   name: counter,
                   sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: points(true) },
@@ -176,6 +196,21 @@ test('cumulative-counter rate has two host series and values matching the API', 
   await runAndCompare(page, request, rateQuery);
 });
 
+test('native histograms show numeric averages and explain raw buckets', async ({
+  page,
+  request,
+}) => {
+  await signIn(page);
+  const raw = `{"${latency}"}`;
+  await page.getByRole('textbox', { name: 'PromQL query A', exact: true }).fill(raw);
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Range' })).toContainText(
+    'histogram_avg()',
+  );
+  const table = await runAndCompare(page, request, `histogram_avg(${raw})`);
+  await expect(table).toContainText('2.5');
+});
+
 test('topk returns only the highest gauge in the chart and table', async ({ page, request }) => {
   await signIn(page);
   const table = await runAndCompare(page, request, `topk(1, ${gaugeQuery})`, ['node-b']);
@@ -199,7 +234,7 @@ test('anchored offsets keep each host visible at every range step', async ({ pag
 
 test('an unsupported real query displays the verbatim 422 execution message', async ({ page }) => {
   await signIn(page);
-  const query = `histogram_avg(${gaugeQuery})`;
+  const query = `histogram_stddev(${gaugeQuery})`;
   await page.getByRole('textbox', { name: 'PromQL query A', exact: true }).fill(query);
   const failed = page.waitForResponse(
     (response) =>

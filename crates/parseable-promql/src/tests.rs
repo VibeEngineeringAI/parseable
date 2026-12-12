@@ -9,6 +9,7 @@ fn series(metric: &str, attributes: &[(&str, &str)], samples: &[(i64, f64)]) -> 
         .collect();
     labels.insert("__name__".into(), metric.into());
     Series {
+        histograms: Vec::new(),
         labels,
         samples: samples
             .iter()
@@ -374,7 +375,7 @@ fn stale_markers_remove_instant_series_and_are_ignored_in_ranges() {
 
 #[test]
 fn unsupported_features_and_invalid_inputs_fail_explicitly() {
-    for query in ["histogram_avg(cpu)", "sort_by_label(cpu, \"job\")"] {
+    for query in ["histogram_stddev(cpu)", "sort_by_label(cpu, \"job\")"] {
         assert!(
             matches!(QueryPlan::parse(query), Err(PromqlError::Unsupported(_))),
             "query {query}"
@@ -512,7 +513,11 @@ fn query_range_24h_100_series_with_regex_matcher_does_not_hit_work_limit() {
                 value: (i * 10 + s as i64) as f64,
             })
             .collect();
-        input.push(Series { labels, samples });
+        input.push(Series {
+            labels,
+            samples,
+            histograms: Vec::new(),
+        });
     }
 
     let plan =
@@ -1530,4 +1535,251 @@ fn subquery_intermediate_work_and_cancellation_are_bounded() {
         panic!()
     };
     assert!(matches!(context.subquery(sub), Err(PromqlError::Cancelled)));
+}
+
+fn native_point(timestamp_ms: i64, scale: i32, buckets: &[f64], sum: f64) -> HistogramSample {
+    HistogramSample {
+        timestamp_ms,
+        histogram: Arc::new(
+            NativeHistogram::from_otlp(
+                scale,
+                0.,
+                0.,
+                buckets.iter().sum(),
+                Some(sum),
+                (0, buckets),
+                (0, &[]),
+            )
+            .unwrap(),
+        ),
+    }
+}
+
+#[test]
+fn native_histograms_match_promtool_across_scales_and_types() {
+    // Same distributions as native-histograms in promtool.yml. OTLP counts
+    // from the lower edge, so its offset is one less than Prometheus's.
+    let mut a = series("latency", &[("job", "api"), ("host", "a")], &[]);
+    a.histograms = vec![
+        native_point(0, 0, &[2., 2.], 10.),
+        native_point(5000, 0, &[4., 4.], 20.),
+        native_point(10000, 0, &[6., 6.], 30.),
+    ];
+    let mut b = series("latency", &[("job", "api"), ("host", "b")], &[]);
+    b.histograms.push(native_point(0, 1, &[1.; 4], 10.));
+    let data = [
+        a,
+        b,
+        series("latency", &[("job", "other"), ("host", "c")], &[(0, 9.)]),
+    ];
+    let QueryValue::Vector(counts) = instant("histogram_count(latency)", &data, 0) else {
+        panic!("vector")
+    };
+    assert_eq!(counts.len(), 2);
+    for p in counts {
+        assert_eq!(p.sample.value, 4.);
+        assert!(!p.labels.contains_key("__name__"));
+        assert!(p.histogram.is_none());
+    }
+    for (query, expected) in [
+        ("histogram_sum(sum by(job) (latency))", 20.),
+        ("histogram_avg(sum by(job) (latency))", 2.5),
+        (
+            "histogram_quantile(0.25, sum by(job) (latency))",
+            2f64.sqrt(),
+        ),
+        ("histogram_fraction(1, 2, sum by(job) (latency))", 0.5),
+        ("histogram_count(avg by(job) (latency))", 4.),
+    ] {
+        let p = point(query, &data, 0);
+        assert_eq!(p.labels, Labels::from([("job".into(), "api".into())]));
+        near(p.sample.value, expected);
+    }
+    near(
+        point(
+            r#"histogram_count(rate(latency{host="a"}[15s]))"#,
+            &data,
+            10000,
+        )
+        .sample
+        .value,
+        0.8,
+    );
+    assert_eq!(
+        instant("sum(latency)", &data, 0),
+        QueryValue::Vector(vec![])
+    );
+    assert_eq!(point("sort(latency)", &data, 0).sample.value, 9.);
+    assert_eq!(point("count(latency)", &data, 0).sample.value, 3.);
+}
+
+#[test]
+fn native_mixed_windows_and_staleness() {
+    let mut row = series(
+        "mixed",
+        &[("job", "api")],
+        &[(0, 1.), (10000, f64::from_bits(STALE_NAN_BITS))],
+    );
+    row.histograms.push(native_point(5000, 0, &[2.], 3.));
+    let data = [row];
+    for query in [
+        "rate(mixed[10s])",
+        "sum_over_time(mixed[10s])",
+        "avg_over_time(mixed[10s])",
+    ] {
+        assert_eq!(instant(query, &data, 5000), QueryValue::Vector(vec![]));
+    }
+    for (query, expected) in [
+        ("histogram_count(last_over_time(mixed[10s]))", 2.),
+        ("count_over_time(mixed[10s])", 2.),
+        ("changes(mixed[10s])", 1.),
+        ("resets(mixed[10s])", 1.),
+        ("histogram_sum(mixed)", 3.),
+        ("timestamp(mixed)", 5.),
+    ] {
+        near(point(query, &data, 5000).sample.value, expected);
+    }
+    assert_eq!(instant("mixed", &data, 10000), QueryValue::Vector(vec![]));
+    let plan = QueryPlan::parse("mixed").unwrap();
+    let QueryValue::Matrix(rows) = evaluate_range(&plan, &data, 0, 10000, 5000).unwrap() else {
+        panic!("matrix")
+    };
+    assert_eq!(rows[0].samples.len(), 1);
+    assert_eq!(rows[0].histograms, data[0].histograms);
+}
+
+#[test]
+fn native_signed_and_widened_zero_buckets() {
+    let mut row = series("signed_h", &[], &[]);
+    row.histograms.push(HistogramSample {
+        timestamp_ms: 0,
+        histogram: Arc::new(
+            NativeHistogram::from_otlp(0, 0.5, 4., 8., Some(0.), (0, &[2.]), (0, &[2.])).unwrap(),
+        ),
+    });
+    let mut data = vec![row];
+    near(
+        point("histogram_quantile(0.125, signed_h)", &data, 0)
+            .sample
+            .value,
+        -2f64.sqrt(),
+    );
+    near(
+        point("histogram_fraction(-0.25, 0.25, signed_h)", &data, 0)
+            .sample
+            .value,
+        0.25,
+    );
+    let mut small = series("signed_h", &[("host", "b")], &[]);
+    small.histograms.push(HistogramSample {
+        timestamp_ms: 0,
+        histogram: Arc::new(
+            NativeHistogram::from_otlp(1, 0., 0., 4., None, (-3, &[2., 0., 2.]), (0, &[])).unwrap(),
+        ),
+    });
+    data.push(small);
+    // Index -3 folds into zero, -1 stays in (0.5, 1] after downscaling.
+    near(
+        point("histogram_fraction(-0.5, 0.5, sum(signed_h))", &data, 0)
+            .sample
+            .value,
+        0.5,
+    );
+    near(
+        point("histogram_fraction(0.5, 1, sum(signed_h))", &data, 0)
+            .sample
+            .value,
+        2. / 12.,
+    );
+    assert!(
+        point("histogram_sum(sum(signed_h))", &data, 0)
+            .sample
+            .value
+            .is_nan()
+    );
+}
+
+#[test]
+fn native_reset_checks_buckets_after_downscaling() {
+    let mut row = series("h", &[], &[]);
+    row.histograms = vec![
+        native_point(0, 1, &[1.; 4], 10.),
+        native_point(5000, 0, &[2., 3.], 13.),
+        native_point(10000, 0, &[1., 5.], 16.),
+    ];
+    let data = [row];
+    near(point("resets(h[15s])", &data, 5000).sample.value, 0.);
+    near(point("resets(h[15s])", &data, 10000).sample.value, 1.);
+    near(
+        point("histogram_count(irate(h[15s]))", &data, 10000)
+            .sample
+            .value,
+        1.2,
+    );
+    near(
+        point("histogram_count(sum_over_time(h[15s:5s]))", &data, 10000)
+            .sample
+            .value,
+        15.,
+    );
+}
+
+#[test]
+fn native_rejects_malformed_and_over_budget_inputs_and_results() {
+    for (scale, offset, n) in [
+        (21, 0, 1.),
+        (0, i32::MAX, 1.),
+        (0, 0, 0.5),
+        (0, 0, 2.),
+        (0, 0, -1.),
+    ] {
+        assert!(
+            NativeHistogram::from_otlp(scale, 0., 0., 1., None, (offset, &[n]), (0, &[])).is_err()
+        );
+    }
+    let mut row = series("h", &[], &[]);
+    let h = native_point(0, 5, &[1.; 1024], 10000.);
+    row.histograms.push(h.clone());
+    let plan = QueryPlan::parse("h").unwrap();
+    assert!(matches!(
+        evaluate_range(&plan, std::slice::from_ref(&row), 0, 1500, 1),
+        Err(PromqlError::Limit(_))
+    ));
+    row.histograms
+        .extend((1..=1500).map(|timestamp_ms| HistogramSample {
+            timestamp_ms,
+            histogram: h.histogram.clone(),
+        }));
+    assert!(matches!(
+        evaluate(&plan, &[row], 0),
+        Err(PromqlError::Limit(_))
+    ));
+}
+
+#[test]
+fn native_instant_rate_uses_only_the_last_pair_across_type_transitions() {
+    let mut row = series("transition", &[], &[(0, 1.), (15000, 10.), (20000, 15.)]);
+    row.histograms = vec![
+        native_point(5000, 0, &[2.], 3.),
+        native_point(10000, 0, &[4.], 6.),
+    ];
+    let data = [row];
+    near(
+        point("histogram_count(irate(transition[30s]))", &data, 10000)
+            .sample
+            .value,
+        0.4,
+    );
+    assert_eq!(
+        instant("irate(transition[30s])", &data, 15000),
+        QueryValue::Vector(vec![])
+    );
+    near(
+        point("irate(transition[30s])", &data, 20000).sample.value,
+        1.,
+    );
+    assert_eq!(
+        instant("rate(transition[30s])", &data, 20000),
+        QueryValue::Vector(vec![])
+    );
 }

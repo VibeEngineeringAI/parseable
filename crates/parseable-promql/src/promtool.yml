@@ -514,3 +514,64 @@ tests:
       - expr: 'sum_over_time(vector(time())[15s:5s])'
         eval_time: 21s
         exp_samples: [{labels: '{}', value: 45}]
+  - name: native-histograms
+    interval: 5s
+    input_series:
+      - series: 'latency{job="api",host="a"}'
+        values: '{{schema:0 count:4 sum:10 offset:1 buckets:[2 2]}} {{schema:0 count:8 sum:20 offset:1 buckets:[4 4]}} {{schema:0 count:12 sum:30 offset:1 buckets:[6 6]}}'
+      - series: 'latency{job="api",host="b"}'
+        values: '{{schema:1 count:4 sum:10 offset:1 buckets:[1 1 1 1]}}'
+      - series: 'latency{job="other",host="c"}'
+        values: '9'
+      - series: 'mixed{job="api"}'
+        values: '1 {{schema:0 count:2 sum:3 offset:1 buckets:[2]}}'
+      - series: 'signed_h'
+        values: '{{schema:0 count:8 sum:0 z_bucket:4 z_bucket_w:0.5 offset:1 buckets:[2] n_offset:1 n_buckets:[2]}}'
+    promql_expr_test:
+      - expr: 'histogram_count(latency)'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",job="api"}', value: 4}
+          - {labels: '{host="b",job="api"}', value: 4}
+      - expr: 'histogram_sum(sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 20}]
+      - expr: 'histogram_avg(sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 2.5}]
+      - expr: 'histogram_quantile(0.25, sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1.4142135623730951}]
+      - expr: 'histogram_fraction(1, 2, sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 0.5}]
+      - expr: 'histogram_count(rate(latency{host="a"}[15s]))'
+        eval_time: 10s
+        exp_samples: [{labels: '{job="api",host="a"}', value: 0.8}]
+      - expr: 'histogram_count(sum(latency))'
+        eval_time: 0s
+        exp_samples: []
+      - expr: 'histogram_count(rate(mixed[10s]))'
+        eval_time: 5s
+        exp_samples: []
+      - expr: 'histogram_quantile(0.125, signed_h)'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: -1.4142135623730951}]
+      - expr: 'histogram_fraction(-0.25, 0.25, signed_h)'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: 0.25}]
+  - name: instant-rate-after-type-transition
+    interval: 5s
+    input_series:
+      - series: 'transition'
+        values: '1 {{schema:0 count:2 sum:3 offset:1 buckets:[2]}} {{schema:0 count:4 sum:6 offset:1 buckets:[4]}} 10 15'
+    promql_expr_test:
+      - expr: 'histogram_count(irate(transition[30s]))'
+        eval_time: 10s
+        exp_samples: [{labels: '{}', value: 0.4}]
+      - expr: 'irate(transition[30s])'
+        eval_time: 15s
+        exp_samples: []
+      - expr: 'irate(transition[30s])'
+        eval_time: 20s
+        exp_samples: [{labels: '{}', value: 1}]

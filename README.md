@@ -76,6 +76,8 @@ Access the UI at http://localhost:8000. Log in with the default credentials `adm
 
 Source builds of this fork include a [community PromQL query API](docs/promql.md) for OTLP metrics, with instant and range queries and no Enterprise dependency. See the guide for the supported language subset and limits.
 
+Query cumulative OTLP exponential histograms by their original metric name. For example, `histogram_quantile(0.95, sum by (job) (rate(request_duration[5m])))` calculates per-job p95 after reconciling bucket scales. Use `histogram_count`, `histogram_sum`, `histogram_avg`, `histogram_fraction` or `histogram_quantile` for numeric charts and alerts. The HTTP API also returns raw native buckets in `histogram` and `histograms`. Older rows without a recorded zero threshold use zero. Native and mixed queries use the bounded in-process evaluator. Binary vector joins and `count_values` on native samples are unsupported.
+
 For missing-series alerts, `absent_over_time(up{job="api"}[5m])` returns a single sample with `job="api"` and value `1` when the window contains no live samples. The editor also supports set operators, grouped vector joins, label transformations, regression and calendar functions.
 
 Use a subquery such as `max_over_time(sum by (job) (rate(requests_total[5m]))[1h:1m])` to find the peak per-job rate over an hour. Each inner grid aligns to the Unix epoch and defaults to a 60-second resolution when omitted. Each window allows up to 11,000 inner steps and 250,000 intermediate samples. Nested windows share the query's work and memory budgets.

@@ -63,6 +63,29 @@ impl RollingInput {
         }
     }
 
+    /// Switch a mixed-type rate query to the bounded general evaluator.
+    /// No histogram bucket ever enters the float-only spill format.
+    pub fn materialize(
+        mut self,
+        rows: &mut [super::Series],
+        budget: &mut ExecutionBudget,
+    ) -> Result<(), PromqlError> {
+        if self.rows > super::MAX_INPUT_SAMPLES {
+            return Err(limit("mixed histogram input exceeds sample limit"));
+        }
+        self.prepare(rows.len(), budget)?;
+        for (id, row) in rows.iter_mut().enumerate() {
+            let n = self.series_len(id);
+            budget.charge_state(n * size_of::<Sample>())?;
+            row.samples.reserve_exact(n);
+            self.drain_series(id, budget, |sample, _| {
+                row.samples.push(sample);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn spilled_bytes(&self) -> u64 {
         self.spilled
     }
@@ -369,7 +392,11 @@ mod tests {
                     },
                 })
                 .collect();
-            series.push(Series { labels, samples });
+            series.push(Series {
+                labels,
+                samples,
+                histograms: Vec::new(),
+            });
         }
         series.sort_by(|a, b| a.labels.cmp(&b.labels));
         for expr in [
@@ -415,6 +442,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(bucket, instance, values)| Series {
+            histograms: Vec::new(),
             labels: Labels::from([
                 ("__name__".into(), name.into()),
                 ("bucket".into(), bucket.into()),
@@ -521,6 +549,7 @@ mod tests {
                 labels.insert("A".into(), "first".into());
             }
             series.push(Series {
+                histograms: Vec::new(),
                 labels,
                 samples: (0..6)
                     .map(|timestamp_ms| Sample {

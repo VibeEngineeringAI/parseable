@@ -39,7 +39,7 @@ impl Context<'_> {
         };
         let steps = step_count(first, last, grid.step)?;
         self.charge(steps as usize)?;
-        let mut rows = BTreeMap::<Arc<Labels>, Vec<Sample>>::new();
+        let mut rows = BTreeMap::<Arc<Labels>, super::SampleBuffer>::new();
         let mut samples = 0;
         for step in 0..steps {
             let at = first + step * grid.step;
@@ -67,13 +67,19 @@ impl Context<'_> {
                     retained += bytes;
                 }
                 let values = entry.or_default();
-                if values.last().is_some_and(|s| s.timestamp_ms == at) {
+                if values.floats.last().is_some_and(|s| s.timestamp_ms == at)
+                    || values
+                        .histograms
+                        .last()
+                        .is_some_and(|s| s.timestamp_ms == at)
+                {
                     return Err(evaluation("subquery returned duplicate label sets"));
                 }
-                values.push(Sample {
-                    timestamp_ms: at,
-                    value: point.sample.value,
-                });
+                if let Some(h) = &point.histogram {
+                    self.budget.temporary(h.bytes())?;
+                    retained += h.bytes();
+                }
+                values.push(at, point.sample.value, point.histogram);
             }
             if rows.len() > MAX_SERIES {
                 return Err(limit("subquery exceeds series limit"));
@@ -87,7 +93,8 @@ impl Context<'_> {
             rows.into_iter()
                 .map(|(labels, samples)| EvalSeries {
                     labels: MatrixLabels::Computed(labels),
-                    samples,
+                    samples: samples.floats,
+                    histograms: samples.histograms,
                 })
                 .collect(),
         ))

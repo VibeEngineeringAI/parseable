@@ -320,6 +320,7 @@ mod tests {
 
     fn series(bucket: &str, instance: &str, slope: f64) -> Series {
         Series {
+            histograms: Vec::new(),
             labels: Labels::from([
                 ("__name__".into(), "c".into()),
                 ("bucket".into(), bucket.into()),

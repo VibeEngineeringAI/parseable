@@ -126,6 +126,9 @@ impl Context<'_> {
             } else {
                 (point, *other)
             };
+            if left.histogram.is_some() || right.histogram.is_some() {
+                return Err(super::unsupported("binary native histogram joins"));
+            }
             let Some(value) = binary_value(
                 op,
                 left.sample.value,
@@ -165,6 +168,7 @@ impl Context<'_> {
                 labels.remove("__name__");
             }
             result.push(EvalSample {
+                histogram: None,
                 labels: Arc::new(labels),
                 sample: Sample {
                     timestamp_ms: self.timestamp_ms,

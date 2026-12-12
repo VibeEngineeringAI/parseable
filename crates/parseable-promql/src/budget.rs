@@ -125,6 +125,9 @@ impl ExecutionBudget {
         self.scratch = 0;
         self.output = 0;
         for series in input {
+            for h in &series.histograms {
+                self.charge_state(size_of::<crate::HistogramSample>() + h.histogram.bytes())?;
+            }
             self.charge_state(
                 size_of::<Series>()
                     + label_bytes(&series.labels)
@@ -132,6 +135,16 @@ impl ExecutionBudget {
             )?;
         }
         Ok(())
+    }
+
+    pub(super) fn output_histogram(
+        &mut self,
+        h: &crate::NativeHistogram,
+    ) -> Result<(), PromqlError> {
+        self.output = self
+            .output
+            .saturating_add(size_of::<crate::HistogramSample>() + h.bytes());
+        self.output(None, 0)
     }
 
     pub(super) fn output(
@@ -186,6 +199,7 @@ mod tests {
         let mut budget = ExecutionBudget::default();
         let plan = QueryPlan::parse("up").unwrap();
         let input = [Series {
+            histograms: Vec::new(),
             labels: Labels::from([("__name__".into(), "up".into())]),
             samples: vec![Sample {
                 timestamp_ms: 0,

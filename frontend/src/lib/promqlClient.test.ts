@@ -78,6 +78,24 @@ describe('PromQL HTTP requests', () => {
     expect(init.body).toBeInstanceOf(URLSearchParams);
     expect(Object.fromEntries(init.body)).toEqual(params);
   });
+  it('explains raw histograms and avoids showing only the floats in a mixed series', async () => {
+    const h = [1700000015, { count: '2', sum: '3', buckets: [[0, '1', '2', '2']] }];
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        success({ resultType: 'vector', result: [{ metric: {}, histogram: h }] }),
+      )
+      .mockResolvedValueOnce(
+        success({
+          resultType: 'matrix',
+          result: [{ metric: {}, values: [[1700000000, '1']], histograms: [h] }],
+        }),
+      );
+    vi.stubGlobal('fetch', fetch);
+    const client = createClient({ mode: 'live' });
+    await expect(client.promqlQuery(request)).rejects.toThrow('histogram_avg()');
+    await expect(client.promqlQueryRange(range)).rejects.toThrow('histogram_quantile()');
+  });
   it('omits absent time and sends long queries in the body', async () => {
     const fetch = vi.fn().mockResolvedValue(success(vector));
     vi.stubGlobal('fetch', fetch);

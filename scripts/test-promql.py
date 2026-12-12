@@ -98,6 +98,73 @@ def bucket_counter(now_ns):
     }
 
 
+def native_histogram(now_ns):
+    points = []
+    for host, scale, bins in [("a", 0, [2, 2]), ("b", 1, [1, 1, 1, 1])]:
+        for i in range(1, 4):
+            points.append({
+                "attributes": [{"key": "host", "value": {"stringValue": host}}],
+                "timeUnixNano": str(now_ns - (3 - i) * 5_000_000_000),
+                "scale": scale, "zeroCount": "0", "count": str(4 * i), "sum": 10. * i,
+                "positive": {"offset": 0, "bucketCounts": [str(n * i) for n in bins]},
+            })
+    points.append({
+        "attributes": [{"key": "host", "value": {"stringValue": "signed"}}],
+        "timeUnixNano": str(now_ns), "scale": 0, "zeroCount": "4", "zeroThreshold": 0.5,
+        "count": "8", "sum": 0.,
+        "positive": {"offset": 0, "bucketCounts": ["2"]},
+        "negative": {"offset": 0, "bucketCounts": ["2"]},
+    })
+    for point in points:
+        point.update(startTimeUnixNano=str(now_ns - 60_000_000_000), flags=0, exemplars=[])
+        point.setdefault("zeroThreshold", 0.)
+    return {"name": "native_latency",
+            "exponentialHistogram": {"aggregationTemporality": 2, "dataPoints": points}}
+
+
+def check_native_histogram(stream, now_ns):
+    now = now_ns / 1_000_000_000
+
+    def read(expr):
+        status, raw = request("/prometheus/api/v1/query", {"query": expr, "time": now}, stream=stream)
+        return assert_success(status, decode_json(status, raw, expr), expr)["result"]
+
+    for expr, expected in [
+        ('histogram_count(native_latency{host="a"})', 12),
+        ('histogram_sum(native_latency{host="b"})', 30),
+        ('histogram_avg(native_latency{host="a"})', 2.5),
+        ('histogram_fraction(-0.25, 0.25, native_latency{host="signed"})', 0.25),
+        ('histogram_quantile(0.125, native_latency{host="signed"})', -(2 ** 0.5)),
+        ('histogram_quantile(0.25, sum(rate(native_latency{host!="signed"}[15s])))', 2 ** 0.5),
+        ('histogram_count(sum(rate(native_latency{host!="signed"}[15s])))', 1.6),
+    ]:
+        rows = read(expr)
+        if (len(rows) != 1 or "__name__" in rows[0]["metric"]
+                or not abs(float(rows[0]["value"][1]) - expected) < 1e-9):
+            fail(f"unexpected native histogram result for {expr}: {rows}")
+
+    if read('rate(native_latency{host="a"}[20s])'):
+        fail("mixed histogram/float rate window must be omitted")
+    result = read('native_latency{host="signed"}')[0]
+    if ("value" in result or result["histogram"][1]["buckets"] != [
+            [1, "-2", "-1", "2"], [3, "-0.5", "0.5", "4"], [0, "1", "2", "2"]]):
+        fail(f"unexpected native buckets: {result}")
+    rate = read('rate(native_latency{host="a"}[15s])')[0]["histogram"][1]
+    if not abs(float(rate["count"]) - 0.8) < 1e-9:
+        fail(f"unexpected native histogram rate: {rate}")
+    status, raw = request("/prometheus/api/v1/query_range", {
+        "query": 'native_latency{host="a"}', "start": now - 10, "end": now, "step": "5s",
+    }, stream=stream)
+    row = assert_success(status, decode_json(status, raw, "native range"), "native range")["result"][0]
+    if "values" in row or [h["count"] for _, h in row["histograms"]] != ["4", "8", "12"]:
+        fail(f"unexpected native range series: {row}")
+    status, raw = request("/prometheus/api/v1/label/host/values", {
+        "match[]": "native_latency", "start": now - 60, "end": now + 1,
+    }, stream=stream)
+    if assert_success(status, decode_json(status, raw, "native hosts"), "native hosts") != ["a", "b", "signed"]:
+        fail("unexpected native histogram discovery")
+
+
 def histogram(now_ns):
     return {
         "name": "latency",
@@ -205,6 +272,17 @@ def main():
                         "metrics": [
                             bucket_counter(now_ns),
                             histogram(now_ns),
+                            # One earlier float exercises the switch from rolling
+                            # numeric input to a series containing both types.
+                            {
+                                "name": "native_latency",
+                                "gauge": {"dataPoints": [{
+                                    "timeUnixNano": str(now_ns - 15_000_000_000),
+                                    "asDouble": 1.,
+                                    "attributes": [{"key": "host", "value": {"stringValue": "a"}}],
+                                }]},
+                            },
+                            native_histogram(now_ns),
                             {
                                 "name": metric,
                                 "gauge": {
@@ -294,6 +372,7 @@ def main():
 
     check_bucket_ranking(stream, now_ns)
     check_histogram(stream, now_ns)
+    check_native_histogram(stream, now_ns)
 
     # The samples were ingested 30 minutes after their source timestamps.
     # Exercise both directions of time travel outside the ordinary lookback.
@@ -426,7 +505,7 @@ def main():
 
     status, body = request(
         "/prometheus/api/v1/query",
-        {"query": f"histogram_avg({metric})"},
+        {"query": f"histogram_stddev({metric})"},
         stream=stream,
     )
     response = decode_json(status, body, "evaluation-error response")

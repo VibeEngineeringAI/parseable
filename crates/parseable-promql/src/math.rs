@@ -17,6 +17,7 @@ impl Context<'_> {
         self.budget
             .temporary(size_of::<EvalSample>() + label_bytes(&labels))?;
         Ok(EvalValue::Vector(vec![EvalSample {
+            histogram: None,
             labels: Arc::new(labels),
             sample: Sample {
                 timestamp_ms: self.timestamp_ms,
@@ -71,10 +72,14 @@ impl Context<'_> {
         upper: Option<f64>,
     ) -> Result<EvalValue, PromqlError> {
         self.charge(points.len())?;
+        if name != "timestamp" {
+            points.retain(|p| p.histogram.is_none());
+        }
         if name == "clamp" && upper < parameter {
             return Ok(EvalValue::Vector(Vec::new()));
         }
         for point in &mut points {
+            point.histogram = None;
             let x = point.sample.value;
             point.sample.value = match name {
                 "timestamp" => point.sample.timestamp_ms as f64 / 1000.,

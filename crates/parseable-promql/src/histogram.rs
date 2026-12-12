@@ -13,7 +13,16 @@ impl Context<'_> {
         points: Vec<EvalSample>,
     ) -> Result<EvalValue, PromqlError> {
         let mut groups = BTreeMap::<Labels, Vec<(f64, f64)>>::new();
-        for point in points {
+        let mut result = Vec::new();
+        for mut point in points {
+            if let Some(h) = point.histogram.take() {
+                self.charge(h.bucket_count() + 1)?;
+                point.sample.value = h.quantile(q);
+                point.sample.timestamp_ms = self.timestamp_ms;
+                self.remove_name(&mut point)?;
+                result.push(point);
+                continue;
+            }
             self.charge(1)?;
             let Some(upper) = point
                 .labels
@@ -34,11 +43,12 @@ impl Context<'_> {
             self.budget.temporary(size_of::<(f64, f64)>())?;
             entry.or_default().push((upper, point.sample.value));
         }
-        let mut result = Vec::with_capacity(groups.len());
+        result.reserve(groups.len());
         for (mut labels, mut buckets) in groups {
             self.charge_ordering(buckets.len(), buckets.len())?;
             labels.remove("__name__");
             result.push(EvalSample {
+                histogram: None,
                 labels: Arc::new(labels),
                 sample: Sample {
                     timestamp_ms: self.timestamp_ms,

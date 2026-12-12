@@ -50,6 +50,7 @@ impl Context<'_> {
         descending: bool,
     ) -> Result<EvalValue, PromqlError> {
         self.charge_ordering(points.len(), points.len())?;
+        points.retain(|point| point.histogram.is_none());
         points.sort_by(|a, b| {
             if descending {
                 compare(-a.sample.value, -b.sample.value)

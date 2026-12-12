@@ -484,7 +484,7 @@ fn discover_label_stream(
             budget.check()?;
             let mt = metric_type.as_ref().and_then(|col| col.value_at(row));
             if mt != Some("gauge")
-                && !(matches!(mt, Some("sum" | "histogram"))
+                && !(matches!(mt, Some("sum" | "histogram" | "exponential_histogram"))
                     && aggregation_temporality
                         .as_ref()
                         .and_then(|col| col.value_at(row))
@@ -771,11 +771,18 @@ async fn execute_query<T: Send + 'static>(
                     scanned += batch.num_rows();
                     group_rows(&plan, &mut grouped, &batch, budget)?;
                 }
-                let labels = grouped
-                    .entries
-                    .into_iter()
-                    .map(|(labels, _)| labels)
-                    .collect();
+                if grouped.rolling.is_none() {
+                    let series = finish_series(grouped, budget)?;
+                    let result = match step {
+                        Some(step) => promql::evaluate_range_with_budget(
+                            &plan, &series, start, end, step, budget,
+                        )?,
+                        None => promql::evaluate_with_budget(&plan, &series, end, budget)?,
+                    };
+                    budget.check()?;
+                    return finish(result);
+                }
+                let labels = grouped.entries.into_iter().map(|s| s.labels).collect();
                 #[cfg(unix)]
                 let mut workers = if rolling.supports_workers() {
                     rank_workers(&PARSEABLE.options.promql_worker_sockets, budget)?
@@ -926,6 +933,11 @@ fn alert_vector(data: promql::QueryValue) -> Result<Vec<(Labels, f64)>, ApiError
     samples
         .into_iter()
         .map(|point| {
+            if point.histogram.is_some() {
+                return Err(ApiError::execution(
+                    "reduce native histograms to numeric values for alerts",
+                ));
+            }
             if !point.sample.value.is_finite() {
                 return Err(ApiError::execution(
                     "PromQL alert returned a non-finite value",
@@ -1150,7 +1162,7 @@ async fn load_batches(
             }
         }
         if cumulative && schema.field_with_name("data_point_count").is_ok() {
-            types.push(r#"("metric_type" = 'histogram' AND "aggregation_temporality" = 2 AND "data_point_count" IS NOT NULL)"#);
+            types.push(r#"("metric_type" IN ('histogram','exponential_histogram') AND "aggregation_temporality" = 2 AND "data_point_count" IS NOT NULL)"#);
         }
         if types.is_empty() {
             return Ok(None);
@@ -1998,7 +2010,7 @@ struct GroupedSeries {
     virtual_series: Vec<bool>,
     expanded: usize,
     bucket_bytes: usize,
-    entries: Vec<(Labels, Vec<Sample>)>,
+    entries: Vec<Series>,
     by_hash: rustc_hash::FxHashMap<u64, SeriesBucket>,
 }
 
@@ -2012,13 +2024,12 @@ impl GroupedSeries {
         let bucket = self.by_hash.get(&hash)?;
         match bucket {
             SeriesBucket::One(idx) => {
-                labels_eq_borrowed(&self.entries[*idx].0, metric_name, sorted_labels)
+                labels_eq_borrowed(&self.entries[*idx].labels, metric_name, sorted_labels)
                     .then_some(*idx)
             }
-            SeriesBucket::Many(indices) => indices
-                .iter()
-                .copied()
-                .find(|&idx| labels_eq_borrowed(&self.entries[idx].0, metric_name, sorted_labels)),
+            SeriesBucket::Many(indices) => indices.iter().copied().find(|&idx| {
+                labels_eq_borrowed(&self.entries[idx].labels, metric_name, sorted_labels)
+            }),
         }
     }
 
@@ -2037,7 +2048,11 @@ impl GroupedSeries {
         }
         labels.insert("__name__".to_owned(), metric_name.to_owned());
         let idx = self.entries.len();
-        self.entries.push((labels, Vec::new()));
+        self.entries.push(Series {
+            labels,
+            samples: Vec::new(),
+            histograms: Vec::new(),
+        });
         match self.by_hash.entry(hash) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(SeriesBucket::One(idx));
@@ -2149,8 +2164,8 @@ fn group_rows(
             .as_ref()
             .and_then(|col| col.value_at(row))
             .is_some_and(|flags| flags >= 0.0 && ((flags as u64) & 1) != 0);
-        let sample = |value: Option<f64>| -> Result<Sample, ApiError> {
-            if !matches!(mt, "gauge" | "sum" | "histogram") {
+        let timestamp = || -> Result<i64, ApiError> {
+            if !matches!(mt, "gauge" | "sum" | "histogram" | "exponential_histogram") {
                 return Err(ApiError::execution("unsupported OTLP metric type"));
             }
             if mt != "gauge"
@@ -2163,10 +2178,13 @@ fn group_rows(
                     "sum and histogram metrics require cumulative aggregation temporality",
                 ));
             }
-            let timestamp_ms = time_unix_nano
+            time_unix_nano
                 .as_ref()
                 .ok_or_else(|| ApiError::execution("missing metric timestamp"))?
-                .value_at(row)?;
+                .value_at(row)
+        };
+        let sample = |value: Option<f64>| -> Result<Sample, ApiError> {
+            let timestamp_ms = timestamp()?;
             let value = if stale {
                 f64::from_bits(promql::STALE_NAN_BITS)
             } else {
@@ -2208,24 +2226,37 @@ fn group_rows(
                             ApiError::execution("histogram has a reserved le attribute")
                         })?;
                     row_labels.insert(index, ("le", Cow::Owned(le)));
-                    push_sample(plan, grouped, budget, metric, &row_labels, true, || {
-                        sample(value)
+                    push_sample(plan, grouped, budget, metric, &row_labels, true, |_| {
+                        sample(value).map(LoadedSample::Float)
                     })?;
                     row_labels.remove(index);
                     Ok(())
                 } else {
-                    push_sample(plan, grouped, budget, metric, &row_labels, true, || {
-                        sample(value)
+                    push_sample(plan, grouped, budget, metric, &row_labels, true, |_| {
+                        sample(value).map(LoadedSample::Float)
                     })
                 }
             })?;
         } else {
-            push_sample(plan, grouped, budget, name, &row_labels, false, || {
+            push_sample(plan, grouped, budget, name, &row_labels, false, |budget| {
+                if mt == "exponential_histogram" && !stale {
+                    let timestamp_ms = timestamp()?;
+                    return Ok(LoadedSample::Native(promql::HistogramSample {
+                        timestamp_ms,
+                        histogram: Arc::new(histogram::native(batch, row, budget)?),
+                    }));
+                }
                 sample(data_point_value.as_ref().and_then(|col| col.value_at(row)))
+                    .map(LoadedSample::Float)
             })?;
         }
     }
     Ok(())
+}
+
+enum LoadedSample {
+    Float(Sample),
+    Native(promql::HistogramSample),
 }
 
 fn push_sample(
@@ -2235,7 +2266,7 @@ fn push_sample(
     name: &str,
     row_labels: &[(&str, Cow<'_, str>)],
     virtual_series: bool,
-    sample: impl FnOnce() -> Result<Sample, ApiError>,
+    sample: impl FnOnce(&mut ExecutionBudget) -> Result<LoadedSample, ApiError>,
 ) -> Result<(), ApiError> {
     let hash = hash_borrowed_labels(name, row_labels);
     let existing_idx = grouped.find(hash, name, row_labels);
@@ -2247,7 +2278,12 @@ fn push_sample(
     {
         return Ok(());
     }
-    let sample = sample()?;
+    let sample = sample(budget)?;
+    if matches!(sample, LoadedSample::Native(_))
+        && let Some(input) = grouped.rolling.take()
+    {
+        input.materialize(&mut grouped.entries, budget)?;
+    }
     grouped.expanded += 1;
     if grouped.rolling.is_none() && grouped.expanded > promql::MAX_INPUT_SAMPLES {
         return Err(ApiError::execution(
@@ -2277,11 +2313,19 @@ fn push_sample(
         grouped.virtual_series.push(virtual_series);
         grouped.insert(hash, name, row_labels)?
     };
-    if let Some(input) = &mut grouped.rolling {
-        input.push(idx, sample, budget)?;
-    } else {
-        budget.charge_state(size_of::<Sample>())?;
-        grouped.entries[idx].1.push(sample);
+    match sample {
+        LoadedSample::Float(sample) => {
+            if let Some(input) = &mut grouped.rolling {
+                input.push(idx, sample, budget)?;
+            } else {
+                budget.charge_state(size_of::<Sample>())?;
+                grouped.entries[idx].samples.push(sample);
+            }
+        }
+        LoadedSample::Native(point) => {
+            budget.charge_state(size_of::<promql::HistogramSample>())?;
+            grouped.entries[idx].histograms.push(point);
+        }
     }
     Ok(())
 }
@@ -2291,9 +2335,11 @@ fn finish_series(
     budget: &ExecutionBudget,
 ) -> Result<Vec<Series>, ApiError> {
     budget.check()?;
-    grouped.entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    let mut series = Vec::with_capacity(grouped.entries.len());
-    for (labels, mut samples) in grouped.entries {
+    grouped
+        .entries
+        .sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
+    for row in &mut grouped.entries {
+        let samples = &mut row.samples;
         budget.check()?;
         samples.sort_by_key(|sample| sample.timestamp_ms);
         if samples.windows(2).any(|pair| {
@@ -2305,9 +2351,24 @@ fn finish_series(
             ));
         }
         samples.dedup_by_key(|sample| sample.timestamp_ms);
-        series.push(Series { labels, samples });
+        let native = &mut row.histograms;
+        native.sort_unstable_by_key(|h| h.timestamp_ms);
+        if native
+            .windows(2)
+            .any(|w| w[0].timestamp_ms == w[1].timestamp_ms && w[0].histogram != w[1].histogram)
+            || native.iter().any(|h| {
+                samples
+                    .binary_search_by_key(&h.timestamp_ms, |s| s.timestamp_ms)
+                    .is_ok()
+            })
+        {
+            return Err(ApiError::execution(
+                "conflicting histogram samples at the same millisecond",
+            ));
+        }
+        native.dedup_by_key(|h| h.timestamp_ms);
     }
-    Ok(series)
+    Ok(grouped.entries)
 }
 
 #[cfg(test)]
@@ -2515,6 +2576,8 @@ mod tests {
             "stddev_over_time(up[5m])",
             "stdvar_over_time(up[5m])",
             "absent(up)",
+            "histogram_avg(up)",
+            "histogram_fraction(0, 1, sum(rate(up[1m])))",
             "max_over_time(sum by (host) (up)[30m:1m])",
             r#"label_join(up, "route", "/", "job", "host")"#,
             r#"label_replace(up, "target", "$1", "host", "(.*)")"#,
@@ -2532,10 +2595,42 @@ mod tests {
             "up[5m]",
             "up[32d]",
             "max_over_time(up[32d:1h])",
-            "histogram_avg(up)",
+            "histogram_stddev(up)",
         ] {
             assert!(validate_alert_expression(query).is_err(), "{query}");
         }
+    }
+
+    #[test]
+    fn alerts_require_numeric_histogram_results() {
+        let series = Series {
+            labels: Labels::from([("__name__".into(), "latency".into())]),
+            samples: vec![],
+            histograms: vec![promql::HistogramSample {
+                timestamp_ms: 1000,
+                histogram: Arc::new(
+                    promql::NativeHistogram::from_otlp(
+                        0,
+                        0.,
+                        0.,
+                        2.,
+                        Some(3.),
+                        (0, &[2.]),
+                        (0, &[]),
+                    )
+                    .unwrap(),
+                ),
+            }],
+        };
+        let query = |expr| {
+            let plan = QueryPlan::parse(expr).unwrap();
+            alert_vector(promql::evaluate(&plan, std::slice::from_ref(&series), 1000).unwrap())
+        };
+        assert!(query("latency").is_err());
+        assert_eq!(
+            query("histogram_avg(latency)").unwrap(),
+            vec![(Labels::new(), 1.5)]
+        );
     }
 
     #[test]
@@ -2546,6 +2641,7 @@ mod tests {
         let labels = BTreeMap::from([("host".to_owned(), "one".to_owned())]);
         for value in [0.0, 12.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let vector = promql::QueryValue::Vector(vec![promql::InstantSample {
+                histogram: None,
                 labels: labels.clone(),
                 sample: Sample {
                     timestamp_ms: 1000,

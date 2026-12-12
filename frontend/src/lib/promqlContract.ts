@@ -15,6 +15,14 @@ function sample(value: unknown): value is PromqlSample {
   );
 }
 
+export function hasNativeHistograms(value: unknown): boolean {
+  return (
+    object(value) &&
+    Array.isArray(value.result) &&
+    value.result.some((row) => object(row) && ('histogram' in row || 'histograms' in row))
+  );
+}
+
 export function rangeResult(value: unknown): value is PromqlRangeResult {
   return (
     object(value) &&

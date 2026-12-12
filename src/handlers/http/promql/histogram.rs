@@ -43,14 +43,18 @@ pub(super) fn projection(plan: &QueryPlan) -> Vec<&'static str> {
         "data_point_flags",
         "time_unix_nano",
         "data_point_value",
+        COUNT,
+        SUM,
+        "data_point_scale",
+        "data_point_zero_count",
+        "data_point_zero_threshold",
+        "positive_bucket_count",
+        "positive_offset",
+        "negative_bucket_count",
+        "negative_offset",
     ];
     if wants(plan, "_bucket") {
-        columns.extend([COUNT, COUNTS, BOUNDS]);
-    } else if wants(plan, "_count") {
-        columns.push(COUNT);
-    }
-    if wants(plan, "_sum") {
-        columns.push(SUM);
+        columns.extend([COUNTS, BOUNDS]);
     }
     columns
 }
@@ -183,4 +187,64 @@ impl<'a> Histogram<'a> {
         }
         Ok(())
     }
+}
+
+/// Read native buckets only after label matching. Older datasets omitted the
+/// zero threshold, so the only recoverable default for those rows is zero.
+pub(super) fn native(
+    batch: &RecordBatch,
+    row: usize,
+    budget: &mut promql::ExecutionBudget,
+) -> Result<promql::NativeHistogram, ApiError> {
+    let invalid = || ApiError::execution("invalid OTLP exponential histogram");
+    let number = |name: &str| -> Result<Option<f64>, ApiError> {
+        if batch.column_by_name(name).is_none_or(|c| c.is_null(row)) {
+            return Ok(None);
+        }
+        find_numeric_column(batch, name)
+            .and_then(|c| c.value_at(row))
+            .map(Some)
+            .ok_or_else(invalid)
+    };
+    let integer = |name: &str| -> Result<i32, ApiError> {
+        let n = number(name)?.ok_or_else(invalid)?;
+        if n != f64::from(n as i32) {
+            return Err(invalid());
+        }
+        Ok(n as i32)
+    };
+    let pos = list(batch, "positive_bucket_count", row)?;
+    let neg = list(batch, "negative_bucket_count", row)?;
+    let len = pos
+        .as_ref()
+        .map_or(0, |a| a.len())
+        .saturating_add(neg.as_ref().map_or(0, |a| a.len()));
+    let bytes = promql::NativeHistogram::estimated_bytes(len.saturating_add(1));
+    budget.charge_state(bytes.saturating_add(len.saturating_mul(size_of::<f64>())))?;
+    let decode = |array: Option<ArrayRef>, offset: &str| -> Result<(i32, Vec<f64>), ApiError> {
+        let Some(array) = array.filter(|a| !a.is_empty()) else {
+            return Ok((0, Vec::new()));
+        };
+        let column = NumericColumn::from_array(array.as_ref()).ok_or_else(invalid)?;
+        let mut counts = Vec::with_capacity(array.len());
+        for i in 0..array.len() {
+            if i % 1024 == 0 {
+                budget.check()?;
+            }
+            counts.push(column.value_at(i).ok_or_else(invalid)?);
+        }
+        Ok((integer(offset)?, counts))
+    };
+    let (po, positive) = decode(pos, "positive_offset")?;
+    let (no, negative) = decode(neg, "negative_offset")?;
+    let histogram = promql::NativeHistogram::from_otlp(
+        integer("data_point_scale")?,
+        number("data_point_zero_threshold")?.unwrap_or(0.),
+        number("data_point_zero_count")?.ok_or_else(invalid)?,
+        number(COUNT)?.ok_or_else(invalid)?,
+        number(SUM)?,
+        (po, &positive),
+        (no, &negative),
+    )?;
+    Ok(histogram)
 }

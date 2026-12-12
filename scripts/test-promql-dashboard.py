@@ -140,6 +140,17 @@ def main():
                         ]},
                     },
                     {
+                        "name": "dashboard_latency",
+                        "exponentialHistogram": {"aggregationTemporality": 2, "dataPoints": [{
+                            "startTimeUnixNano": str(now_ns - 60_000_000_000),
+                            "timeUnixNano": str(now_ns - 10_000_000_000),
+                            "attributes": [], "exemplars": [], "flags": 0,
+                            "count": "2", "sum": 3.0, "scale": 0,
+                            "zeroCount": "0", "zeroThreshold": 0.0,
+                            "positive": {"offset": 0, "bucketCounts": ["2"]},
+                        }]},
+                    },
+                    {
                         "name": decoy_metric,
                         "gauge": {"dataPoints": [{
                             "timeUnixNano": str(now_ns - 5_000_000_000),
@@ -303,6 +314,16 @@ def main():
         post_data = expect_success(status, raw, "dashboard range POST")
         if post_data != range_data:
             fail("dashboard GET and form POST returned different range data")
+
+        status, raw = request(
+            "/prometheus/api/v1/query_range",
+            params={**range_params, "query": "histogram_avg(dashboard_latency)"},
+        )
+        native = expect_success(status, raw, "dashboard native histogram").get("result", [])
+        if len(native) != 1 or not native[0].get("values") or any(
+            float(value) != 1.5 for _, value in native[0]["values"]
+        ):
+            fail(f"dashboard expected numeric histogram averages: {native}")
 
         # Simulate eight dashboard panels refreshing together. Keep the scan
         # tight around the fixture and use the quoted dotted-name selector that

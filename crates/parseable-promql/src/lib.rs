@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! A bounded, float-sample PromQL evaluator for community metric streams.
+//! A bounded PromQL evaluator for float and native histogram samples.
 //!
 //! Parsing uses the independent `promql-parser` crate. Unsupported language
 //! features are rejected during planning, before any storage query is issued.
@@ -23,6 +23,8 @@ mod histogram;
 mod labels;
 mod matching;
 mod math;
+mod native;
+pub use native::{HistogramSample, NativeHistogram};
 mod ranking;
 mod rolling;
 mod spill;
@@ -70,6 +72,10 @@ const FUNCTIONS: &[&str] = &[
     "sort",
     "sort_desc",
     "histogram_quantile",
+    "histogram_count",
+    "histogram_sum",
+    "histogram_avg",
+    "histogram_fraction",
     "quantile_over_time",
     "stddev_over_time",
     "label_join",
@@ -146,13 +152,17 @@ pub struct Sample {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     pub labels: Labels,
+    /// Both sample lists are strictly ordered and cannot share timestamps.
     pub samples: Vec<Sample>,
+    pub histograms: Vec<HistogramSample>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstantSample {
     pub labels: Labels,
+    /// Carries the evaluation time. The numeric value is NaN for a histogram.
     pub sample: Sample,
+    pub histogram: Option<Arc<NativeHistogram>>,
 }
 
 #[derive(Clone, Debug)]
@@ -618,10 +628,34 @@ impl QueryValue {
         match self {
             Self::Scalar(sample) => json!({"resultType": "scalar", "result": sample_json(&sample)}),
             Self::Vector(samples) => {
-                json!({"resultType": "vector", "result": samples.into_iter().map(|point| json!({"metric": point.labels, "value": sample_json(&point.sample)})).collect::<Vec<_>>()})
+                let result = samples.into_iter().map(|point| match point.histogram {
+                    Some(h) => json!({"metric":point.labels, "histogram":h.json(point.sample.timestamp_ms)}),
+                    None => json!({"metric":point.labels, "value":sample_json(&point.sample)}),
+                }).collect::<Vec<_>>();
+                json!({"resultType":"vector","result":result})
             }
             Self::Matrix(series) => {
-                json!({"resultType": "matrix", "result": series.into_iter().map(|series| json!({"metric": series.labels, "values": series.samples.iter().map(sample_json).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+                let result = series
+                    .into_iter()
+                    .map(|series| {
+                        let mut row = json!({"metric":series.labels});
+                        if !series.samples.is_empty() || series.histograms.is_empty() {
+                            row["values"] =
+                                Value::Array(series.samples.iter().map(sample_json).collect());
+                        }
+                        if !series.histograms.is_empty() {
+                            row["histograms"] = Value::Array(
+                                series
+                                    .histograms
+                                    .iter()
+                                    .map(|p| p.histogram.json(p.timestamp_ms))
+                                    .collect(),
+                            );
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                json!({"resultType":"matrix","result":result})
             }
         }
     }
@@ -652,10 +686,25 @@ fn validate_series(series: &[Series]) -> Result<(), PromqlError> {
     let mut labels = BTreeSet::new();
     for series in series {
         count = count
-            .checked_add(series.samples.len())
+            .checked_add(series.samples.len() + series.histograms.len())
             .ok_or_else(|| limit("input samples overflow"))?;
         if count > MAX_INPUT_SAMPLES {
             return Err(limit("more than 250000 input samples"));
+        }
+        if series
+            .histograms
+            .windows(2)
+            .any(|w| w[0].timestamp_ms >= w[1].timestamp_ms)
+            || series.histograms.iter().any(|h| {
+                series
+                    .samples
+                    .binary_search_by_key(&h.timestamp_ms, |s| s.timestamp_ms)
+                    .is_ok()
+            })
+        {
+            return Err(evaluation(
+                "conflicting or unordered native histogram samples",
+            ));
         }
         if !labels.insert(&series.labels) {
             return Err(evaluation("duplicate input label sets"));
@@ -732,7 +781,7 @@ pub fn evaluate_range_with_budget(
     validate_series(series)?;
     let mut context = Context::new(plan, series, start_ms, end_ms, budget)?;
     let empty_labels = Arc::new(Labels::new());
-    let mut matrix: BTreeMap<Arc<Labels>, Vec<Sample>> = BTreeMap::new();
+    let mut matrix = BTreeMap::<Arc<Labels>, SampleBuffer>::new();
     let mut output_samples = 0;
     for index in 0..steps {
         context.budget.start_step();
@@ -750,6 +799,7 @@ pub fn evaluate_range_with_budget(
                 matrix
                     .entry(Arc::clone(&empty_labels))
                     .or_default()
+                    .floats
                     .push(Sample {
                         timestamp_ms: context.timestamp_ms,
                         value: v,
@@ -770,10 +820,14 @@ pub fn evaluate_range_with_budget(
                         _ => None,
                     };
                     context.budget.output(labels, 1)?;
-                    entry.or_default().push(Sample {
-                        timestamp_ms: context.timestamp_ms,
-                        value: point.sample.value,
-                    });
+                    if let Some(h) = &point.histogram {
+                        context.budget.output_histogram(h)?;
+                    }
+                    entry.or_default().push(
+                        context.timestamp_ms,
+                        point.sample.value,
+                        point.histogram,
+                    );
                 }
             }
             EvalValue::Matrix(_) => return Err(evaluation("matrix in range query")),
@@ -787,13 +841,37 @@ pub fn evaluate_range_with_budget(
             .into_iter()
             .map(|(labels, samples)| Series {
                 labels: Arc::unwrap_or_clone(labels),
-                samples,
+                samples: samples.floats,
+                histograms: samples.histograms,
             })
             .collect(),
     ))
 }
 
+#[derive(Default)]
+struct SampleBuffer {
+    floats: Vec<Sample>,
+    histograms: Vec<HistogramSample>,
+}
+
+impl SampleBuffer {
+    fn push(&mut self, timestamp_ms: i64, value: f64, histogram: Option<Arc<NativeHistogram>>) {
+        if let Some(histogram) = histogram {
+            self.histograms.push(HistogramSample {
+                timestamp_ms,
+                histogram,
+            });
+        } else {
+            self.floats.push(Sample {
+                timestamp_ms,
+                value,
+            });
+        }
+    }
+}
+
 struct EvalSample {
+    histogram: Option<Arc<NativeHistogram>>,
     labels: Arc<Labels>,
     sample: Sample,
     /// When `Some(i)`, `labels` equals `Context::series[i].labels`, allowing O(1)
@@ -807,6 +885,7 @@ enum MatrixLabels {
 }
 
 struct EvalSeries {
+    histograms: Vec<HistogramSample>,
     labels: MatrixLabels,
     samples: Vec<Sample>,
 }
@@ -951,6 +1030,9 @@ impl<'a> Context<'a> {
             EvalValue::Vector(points) => {
                 for point in points {
                     self.budget.output(Some(&point.labels), 1)?;
+                    if let Some(h) = &point.histogram {
+                        self.budget.output_histogram(h)?;
+                    }
                 }
             }
             EvalValue::Matrix(matrix) => {
@@ -960,6 +1042,9 @@ impl<'a> Context<'a> {
                         MatrixLabels::Computed(labels) => labels.as_ref(),
                     };
                     self.budget.output(Some(labels), row.samples.len())?;
+                    for h in &row.histograms {
+                        self.budget.output_histogram(&h.histogram)?;
+                    }
                 }
             }
         }
@@ -976,6 +1061,7 @@ impl<'a> Context<'a> {
                         .map(|mut point| {
                             point.sample.timestamp_ms = self.timestamp_ms;
                             InstantSample {
+                                histogram: point.histogram,
                                 labels: Arc::unwrap_or_clone(point.labels),
                                 sample: point.sample,
                             }
@@ -992,6 +1078,7 @@ impl<'a> Context<'a> {
                             MatrixLabels::Computed(labels) => Arc::unwrap_or_clone(labels),
                         },
                         samples: s.samples,
+                        histograms: s.histograms,
                     })
                     .collect(),
             )),
@@ -1039,8 +1126,14 @@ impl<'a> Context<'a> {
                     .filter(|sample| sample.value.to_bits() != STALE_NAN_BITS)
                     .cloned()
                     .collect();
-                if !samples.is_empty() {
+                let hi = series.histograms.partition_point(|h| h.timestamp_ms <= end);
+                let lo = series.histograms[..hi].partition_point(|h| h.timestamp_ms <= start);
+                self.charge(hi - lo)?;
+                self.budget
+                    .temporary((hi - lo) * size_of::<HistogramSample>())?;
+                if !samples.is_empty() || hi > lo {
                     matrix.push(EvalSeries {
+                        histograms: series.histograms[lo..hi].to_vec(),
                         labels: MatrixLabels::Input(series_idx),
                         samples,
                     });
@@ -1057,19 +1150,34 @@ impl<'a> Context<'a> {
                 let end_index = series
                     .samples
                     .partition_point(|sample| sample.timestamp_ms <= end);
-                if let Some(sample) = end_index
-                    .checked_sub(1)
-                    .and_then(|index| series.samples.get(index))
+                let float = series.samples[..end_index].last();
+                let hi = series.histograms.partition_point(|h| h.timestamp_ms <= end);
+                let h = series.histograms[..hi].last();
+                let (sample, histogram) = if let Some(h) = h
+                    && h.timestamp_ms > start
+                    && float.is_none_or(|f| h.timestamp_ms > f.timestamp_ms)
+                {
+                    (
+                        Sample {
+                            timestamp_ms: h.timestamp_ms,
+                            value: f64::NAN,
+                        },
+                        Some(h.histogram.clone()),
+                    )
+                } else if let Some(sample) = float
                     && sample.timestamp_ms > start
                     && sample.value.to_bits() != STALE_NAN_BITS
                 {
-                    let labels = self.series_labels(series_idx)?;
-                    points.push(EvalSample {
-                        labels,
-                        sample: sample.clone(),
-                        series_idx: Some(series_idx),
-                    });
-                }
+                    (sample.clone(), None)
+                } else {
+                    continue;
+                };
+                points.push(EvalSample {
+                    labels: self.series_labels(series_idx)?,
+                    sample,
+                    histogram,
+                    series_idx: Some(series_idx),
+                });
             }
             Ok(EvalValue::Vector(points))
         }
@@ -1087,7 +1195,12 @@ impl<'a> Context<'a> {
                 EvalValue::Scalar(value) => Ok(EvalValue::Scalar(-value)),
                 EvalValue::Vector(mut points) => {
                     for point in &mut points {
-                        point.sample.value = -point.sample.value;
+                        if let Some(h) = &mut point.histogram {
+                            self.charge_histogram(h)?;
+                            Arc::make_mut(h).scale(-1.);
+                        } else {
+                            point.sample.value = -point.sample.value;
+                        }
                         point.sample.timestamp_ms = self.timestamp_ms;
                         self.remove_name(point)?;
                     }
@@ -1100,9 +1213,22 @@ impl<'a> Context<'a> {
             },
             Expr::Aggregate(expr) => {
                 let op = expr.op.to_string();
-                let EvalValue::Vector(points) = self.eval(&expr.expr)? else {
+                let EvalValue::Vector(mut points) = self.eval(&expr.expr)? else {
                     return Err(evaluation("aggregation requires instant vector"));
                 };
+                if points.iter().any(|p| p.histogram.is_some()) {
+                    self.charge(points.len())?;
+                    match op.as_str() {
+                        "sum" | "avg" => {
+                            return self.aggregate_native(&op, points, expr.modifier.as_ref());
+                        }
+                        "count" | "group" => {}
+                        "count_values" => {
+                            return Err(unsupported("count_values on native histograms"));
+                        }
+                        _ => points.retain(|p| p.histogram.is_none()),
+                    }
+                }
                 let mut quantile = None;
                 let mut count_label = None;
                 if let Some(param) = &expr.param {
@@ -1150,6 +1276,7 @@ impl<'a> Context<'a> {
                         .into_iter()
                         .map(|(labels, mut values)| EvalSample {
                             labels: Arc::new(labels),
+                            histogram: None,
                             sample: Sample {
                                 timestamp_ms: self.timestamp_ms,
                                 value: match quantile {
@@ -1193,6 +1320,11 @@ impl<'a> Context<'a> {
             ("quantile_over_time" | "histogram_quantile", [q, arg]) => {
                 (arg, Some(self.scalar_argument(q)?))
             }
+            ("histogram_fraction", [min, max, arg]) => {
+                let min = self.scalar_argument(min)?;
+                upper = Some(self.scalar_argument(max)?);
+                (arg, Some(min))
+            }
             ("clamp", [arg, min, max]) => {
                 let min = self.scalar_argument(min)?;
                 upper = Some(self.scalar_argument(max)?);
@@ -1215,7 +1347,16 @@ impl<'a> Context<'a> {
                 parameter.ok_or_else(|| evaluation("expected quantile"))?,
                 points,
             ),
-            EvalValue::Vector(points) if name == "scalar" => {
+            EvalValue::Vector(points)
+                if matches!(
+                    name,
+                    "histogram_count" | "histogram_sum" | "histogram_avg" | "histogram_fraction"
+                ) =>
+            {
+                self.histogram_stat(name, points, parameter.zip(upper))
+            }
+            EvalValue::Vector(mut points) if name == "scalar" => {
+                points.retain(|p| p.histogram.is_none());
                 Ok(EvalValue::Scalar(if points.len() == 1 {
                     points[0].sample.value
                 } else {
@@ -1233,7 +1374,35 @@ impl<'a> Context<'a> {
                 let mut points = Vec::with_capacity(matrix.len());
                 for mut series in matrix {
                     self.charge(series.samples.len())?;
-                    let value = if matches!(name, "deriv" | "predict_linear") {
+                    self.charge(series.histograms.len())?;
+                    let mut histogram = None;
+                    let value = if !series.histograms.is_empty()
+                        && matches!(
+                            name,
+                            "rate"
+                                | "irate"
+                                | "increase"
+                                | "delta"
+                                | "idelta"
+                                | "sum_over_time"
+                                | "avg_over_time"
+                                | "count_over_time"
+                                | "present_over_time"
+                                | "last_over_time"
+                                | "changes"
+                                | "resets"
+                        ) {
+                        match self.native_range(name, &series, window_end, range_ms)? {
+                            Some(native::RangeValue::Float(value)) => Some(value),
+                            Some(native::RangeValue::Histogram(h)) => {
+                                histogram = Some(h);
+                                Some(f64::NAN)
+                            }
+                            None => None,
+                        }
+                    } else if series.samples.is_empty() {
+                        None
+                    } else if matches!(name, "deriv" | "predict_linear") {
                         math::regression(&series.samples, self.timestamp_ms, parameter)
                     } else if let Some(q) = parameter {
                         self.charge_ordering(series.samples.len(), series.samples.len())?;
@@ -1256,6 +1425,7 @@ impl<'a> Context<'a> {
                             }
                         };
                         points.push(EvalSample {
+                            histogram,
                             labels,
                             sample: Sample {
                                 timestamp_ms: self.timestamp_ms,
@@ -1296,6 +1466,19 @@ impl<'a> Context<'a> {
                     .temporary(points.len() * size_of::<EvalSample>())?;
                 let mut result = Vec::with_capacity(points.len());
                 for mut point in points {
+                    if let Some(h) = &mut point.histogram {
+                        let factor = match op.as_str() {
+                            "*" => scalar,
+                            "/" if !scalar_left => 1. / scalar,
+                            _ => continue,
+                        };
+                        self.charge_histogram(h)?;
+                        Arc::make_mut(h).scale(factor);
+                        self.remove_name(&mut point)?;
+                        point.sample.timestamp_ms = self.timestamp_ms;
+                        result.push(point);
+                        continue;
+                    }
                     let (lhs, rhs) = if scalar_left {
                         (scalar, point.sample.value)
                     } else {
@@ -1625,6 +1808,27 @@ fn extrapolate(
     counter: bool,
     rate: bool,
 ) -> f64 {
+    delta
+        * extrapolation_factor(
+            first,
+            last,
+            count,
+            delta,
+            (start, timestamp_ms),
+            counter,
+            rate,
+        )
+}
+
+fn extrapolation_factor(
+    first: &Sample,
+    last: &Sample,
+    count: usize,
+    delta: f64,
+    (start, timestamp_ms): (i64, i64),
+    counter: bool,
+    rate: bool,
+) -> f64 {
     let range_ms = timestamp_ms - start;
     let interval = (last.timestamp_ms - first.timestamp_ms) as f64 / 1000.0;
     let average = interval / (count - 1) as f64;
@@ -1644,7 +1848,7 @@ fn extrapolate(
     if rate {
         factor /= range_ms as f64 / 1000.0;
     }
-    delta * factor
+    factor
 }
 
 fn step_count(start_ms: i64, end_ms: i64, step_ms: i64) -> Result<i64, PromqlError> {

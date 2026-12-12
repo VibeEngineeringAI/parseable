@@ -200,6 +200,7 @@ impl RollingPlan<'_> {
                 )?;
             }
             let mut row = Series {
+                histograms: Vec::new(),
                 labels: key,
                 samples: Vec::new(),
             };
@@ -243,6 +244,7 @@ impl RollingPlan<'_> {
                 if step.is_none() {
                     budget.output(Some(&row.labels), 1)?;
                     vector.push(InstantSample {
+                        histogram: None,
                         labels: std::mem::take(&mut row.labels),
                         sample: Sample {
                             timestamp_ms: s.time,
@@ -262,6 +264,7 @@ impl RollingPlan<'_> {
             return Ok(QueryValue::Matrix(results));
         }
         vector.extend(results.into_iter().map(|mut row| InstantSample {
+            histogram: None,
             labels: row.labels,
             sample: row.samples.pop().unwrap(),
         }));

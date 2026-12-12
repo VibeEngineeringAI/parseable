@@ -77,7 +77,7 @@ test('unsupported functions are absent and Mod-Enter calls the run callback', as
   await editor.click();
   await editor.press('Control+Space');
   await expect(page.getByRole('option', { name: /^ratefunction$/ })).toBeVisible();
-  await expect(page.getByRole('option', { name: /histogram_avg/ })).toHaveCount(0);
+  await expect(page.getByRole('option', { name: /histogram_stddev/ })).toHaveCount(0);
   await editor.press('Escape');
   await editor.press('ControlOrMeta+Enter');
   await expect(page.getByRole('status')).toHaveText('Run count: 1');
