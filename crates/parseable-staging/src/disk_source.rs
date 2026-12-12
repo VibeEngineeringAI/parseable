@@ -662,6 +662,71 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_time_ranges_select_only_their_own_indexed_file() {
+        use crate::{
+            StagingMemoryBudget,
+            writer::{MemWriter, Writer},
+        };
+        use arrow_array::TimestampMillisecondArray;
+        use arrow_schema::TimeUnit;
+        use parseable_common::time::TimeRange;
+
+        let dir = TempDir::new().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "p_timestamp",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        let mut writer = Writer {
+            mem: Some(MemWriter::with_budget(StagingMemoryBudget::new(0))),
+            disk: Default::default(),
+        };
+        for (name, times) in [
+            ("before.arrows", vec![59_998, 59_999]),
+            ("after.arrows", vec![60_000]),
+        ] {
+            let time = chrono::DateTime::from_timestamp_millis(times[0]).unwrap();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(TimestampMillisecondArray::from(times))],
+            )
+            .unwrap();
+            writer
+                .push_disk_and_memory(
+                    name,
+                    "time",
+                    &batch,
+                    dir.path().join(name),
+                    TimeRange::granularity_range(time, 1),
+                )
+                .unwrap();
+        }
+
+        let sources = writer.capture(&schema).unwrap().disk;
+        assert_eq!(sources.len(), 2);
+        for (start, end, expected, expected_rows) in [
+            (0, 60_000, "before.arrows", 2),
+            (60_000, 120_000, "after.arrows", 1),
+        ] {
+            let mut selected = Vec::new();
+            for source in &sources {
+                let (plan, folded) = source
+                    .plan_prefix_for_time_range(start, end, false)
+                    .unwrap();
+                assert_eq!(folded, 0);
+                for _ in &plan.messages {
+                    selected.push(source.path());
+                }
+                let (counts, folded) = source.plan_prefix_for_time_range(start, end, true).unwrap();
+                assert!(counts.messages.is_empty());
+                let matched = source.path() == writer.disk[expected].path();
+                assert_eq!(folded, if matched { expected_rows } else { 0 });
+            }
+            assert_eq!(selected, [writer.disk[expected].path()]);
+        }
+    }
+
+    #[test]
     fn indexed_time_range_folds_only_certified_rows_and_reads_boundaries() {
         use super::TimestampBounds;
         use crate::{
