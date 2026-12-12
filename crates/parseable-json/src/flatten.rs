@@ -271,6 +271,7 @@ fn flatten_inner<const CHARGE_STRUCTURAL: bool>(
                 validate_time_partition(nested_dict, time_partition, time_partition_limit)?;
                 validate_custom_partition(nested_dict, custom_partition)?;
             }
+            let prior = budget.used();
             if CHARGE_STRUCTURAL {
                 charge_structural_object(nested_dict, separator, budget)?;
             }
@@ -281,7 +282,9 @@ fn flatten_inner<const CHARGE_STRUCTURAL: bool>(
             }
             let original = std::mem::take(nested_dict);
             let mut map = Map::with_capacity(original.len());
-            flatten_object(&mut map, None, original, separator, budget)?;
+            // Array padding can fail after the base row and earlier arrays were charged.
+            flatten_object(&mut map, None, original, separator, budget)
+                .inspect_err(|_| budget.used = prior)?;
             *nested_dict = map;
         }
         Value::Array(arr) => {
@@ -3159,6 +3162,44 @@ mod tests {
         assert_eq!(budget.used(), cost);
         budget.charge_event(cost).unwrap();
         assert_eq!(budget.used().bytes, 2 * cost.bytes);
+    }
+
+    #[test]
+    fn rejected_array_padding_preserves_the_shared_utf8_budget() {
+        let first = r#"{"名":"雪"}"#.len();
+        let bytes = first + r#"{"観測_値":"🧊"}"#.len();
+        let mut budget = FlattenBudget::new(limits(1, 2, bytes));
+        // The second object's field fits exactly, but the empty element needs a null cell.
+        let mut batch = json!([{"名": "雪"}, {"観測": [{"値": "🧊"}, {}]}]);
+        let padded_bytes = bytes + std::mem::size_of::<Value>();
+        let mut exact = FlattenBudget::new(limits(1, 2, padded_bytes));
+        let mut control = batch.clone();
+        flatten(&mut control, "_", None, None, None, false, &mut exact).unwrap();
+        assert_eq!(control[1], json!({"観測_値": ["🧊", null]}));
+        assert_eq!(
+            exact.used(),
+            FlattenCost {
+                rows: 2,
+                bytes: padded_bytes
+            }
+        );
+
+        assert!(matches!(
+            flatten(&mut batch, "_", None, None, None, false, &mut budget),
+            Err(JsonFlattenError::BytesPerRequestLimitExceeded(limit)) if limit == bytes
+        ));
+        assert_eq!(
+            budget.used(),
+            FlattenCost {
+                rows: 1,
+                bytes: first
+            }
+        );
+
+        let mut later = json!({"観測": {"値": "🧊"}});
+        flatten(&mut later, "_", None, None, None, false, &mut budget).unwrap();
+        assert_eq!(later, json!({"観測_値": "🧊"}));
+        assert_eq!(budget.used(), FlattenCost { rows: 2, bytes });
     }
 
     #[test]
