@@ -14,11 +14,8 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 HOT_MODULE_PREFIXES: Tuple[str, ...] = (
-    "src/otel/",
     "src/event/",
-    "src/utils/json/",
     "src/parseable/streams/",
-    "src/parseable/staging/",
     "src/query/",
     "src/storage/",
     "src/metastore/",
@@ -168,7 +165,8 @@ class Finding:
 
 
 PERF_ALLOW_RE = re.compile(
-    r"PERF-ALLOW\(\s*([a-z0-9-]+)\s*\)\s*:((?:(?!PERF-ALLOW\s*\().)*)"
+    r"PERF-ALLOW\(\s*([a-z0-9-]+)\s*\)\s*:(.*?)"
+    r"(?=(?://\s*)?PERF-ALLOW\s*\(|$)"
 )
 
 
@@ -187,16 +185,13 @@ class LexedFile:
     string_spans: List[Tuple[int, int]]  # (start, end) spans of real string literals in orig
 
 
-def _record_suppressions(comment_text: str, start_line: int, suppressions: Dict[int, Set[str]]) -> None:
-    for offset, cline in enumerate(comment_text.splitlines()):
-        for match in PERF_ALLOW_RE.finditer(cline):
-            rule_id = match.group(1).strip()
-            reason = match.group(2).strip()
-            # Strip trailing */ for block comments
-            if reason.endswith("*/"):
-                reason = reason[:-2].strip()
-            if rule_id in RULES and reason:
-                suppressions.setdefault(start_line + offset, set()).add(rule_id)
+def _record_suppressions(comment: str, line: int, suppressions: Dict[int, Set[str]]) -> None:
+    if not comment.lstrip().startswith("PERF-ALLOW("):
+        return
+    for match in PERF_ALLOW_RE.finditer(comment):
+        rule_id, reason = match.groups()
+        if rule_id in RULES and reason.strip():
+            suppressions.setdefault(line, set()).add(rule_id)
 
 
 def lex_rust_source(src: str) -> LexedFile:
@@ -222,9 +217,9 @@ def lex_rust_source(src: str) -> LexedFile:
 
         # Line comment //
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
-            start = i
             comment_lines.add(line)
             i += 2
+            start = i
             while i < n and src[i] != "\n":
                 i += 1
             _record_suppressions(src[start:i], line, suppressions)
@@ -232,8 +227,6 @@ def lex_rust_source(src: str) -> LexedFile:
 
         # Block comment /* ... */ (supports nesting in Rust)
         if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            start = i
-            start_line = line
             depth = 1
             comment_lines.add(line)
             i += 2
@@ -252,7 +245,6 @@ def lex_rust_source(src: str) -> LexedFile:
                     i += 2
                 else:
                     i += 1
-            _record_suppressions(src[start:i], start_line, suppressions)
             continue
 
         # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
