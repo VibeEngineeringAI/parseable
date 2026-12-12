@@ -220,23 +220,27 @@ impl AlertTrait for ThresholdAlert {
     async fn eval_alert(&self) -> Result<Option<String>, AlertError> {
         self.validate_oss_query_type()?;
         if self.query_type == AlertQueryType::Promql {
-            super::promql_alerts::authorize_execution(&self.to_alert_config())
+            let config = self.to_alert_config();
+            super::promql_alerts::authorize_execution(&config)
                 .map_err(AlertError::InvalidAlertQuery)?;
+            let presence = super::promql_alerts::uses_vector_presence(&config);
             let samples = crate::handlers::http::promql::execute_alert_instant(
                 &self.datasets[0],
                 &self.query,
                 &self.tenant_id,
+                presence,
             )
             .await
             .map_err(|e| AlertError::InvalidAlertQuery(e.to_string()))?;
             return samples
                 .into_iter()
                 .find(|(_, value)| {
-                    evaluate_condition(
-                        &self.threshold_config.operator,
-                        *value,
-                        self.threshold_config.value,
-                    )
+                    presence
+                        || evaluate_condition(
+                            &self.threshold_config.operator,
+                            *value,
+                            self.threshold_config.value,
+                        )
                 })
                 .map(|(_, value)| self.create_threshold_message(value))
                 .transpose();

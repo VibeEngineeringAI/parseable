@@ -1113,7 +1113,7 @@ pub(crate) fn validate_alert_expression(query: &str) -> Result<(), String> {
     alert_query_plan(query).map(|_| ())
 }
 
-fn alert_vector(data: promql::QueryValue) -> Result<Vec<(Labels, f64)>, ApiError> {
+fn alert_vector(data: promql::QueryValue, presence: bool) -> Result<Vec<(Labels, f64)>, ApiError> {
     let promql::QueryValue::Vector(samples) = data else {
         return Err(ApiError::execution(
             "PromQL alerts require an instant vector",
@@ -1122,6 +1122,11 @@ fn alert_vector(data: promql::QueryValue) -> Result<Vec<(Labels, f64)>, ApiError
     samples
         .into_iter()
         .map(|point| {
+            // An imported alert tests vector membership. Preserve finite values
+            // for messages, using 1 for presence when no JSON number exists.
+            if presence && (point.histogram.is_some() || !point.sample.value.is_finite()) {
+                return Ok((point.labels, 1.0));
+            }
             if point.histogram.is_some() {
                 return Err(ApiError::execution(
                     "reduce native histograms to numeric values for alerts",
@@ -1154,6 +1159,7 @@ pub(crate) async fn execute_alert_instant(
     dataset: &str,
     query: &str,
     tenant: &Option<String>,
+    presence: bool,
 ) -> Result<Vec<(Labels, f64)>, AlertQueryError> {
     if !matches!(
         PARSEABLE.options.mode,
@@ -1181,7 +1187,7 @@ pub(crate) async fn execute_alert_instant(
             tenant,
             (now, now, None),
             None,
-            |data, _| alert_vector(data),
+            move |data, _| alert_vector(data, presence),
         )
         .await
     };
@@ -2849,9 +2855,19 @@ mod tests {
         };
         let query = |expr| {
             let plan = QueryPlan::parse(expr).unwrap();
-            alert_vector(promql::evaluate(&plan, std::slice::from_ref(&series), 1000).unwrap())
+            alert_vector(
+                promql::evaluate(&plan, std::slice::from_ref(&series), 1000).unwrap(),
+                false,
+            )
         };
         assert!(query("latency").is_err());
+        let vector = promql::evaluate(
+            &QueryPlan::parse("latency").unwrap(),
+            std::slice::from_ref(&series),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(alert_vector(vector, true).unwrap()[0].1, 1.0);
         assert_eq!(
             query("histogram_avg(latency)").unwrap(),
             vec![(Labels::new(), 1.5)]
@@ -2862,7 +2878,7 @@ mod tests {
     fn alert_values_preserve_labels_and_empty_is_not_zero() {
         let plan = QueryPlan::parse("up").unwrap();
         let empty = promql::evaluate(&plan, &[], 1000).unwrap();
-        assert!(alert_vector(empty).unwrap().is_empty());
+        assert!(alert_vector(empty, false).unwrap().is_empty());
         let labels = BTreeMap::from([("host".to_owned(), "one".to_owned())]);
         for value in [0.0, 12.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let vector = promql::QueryValue::Vector(vec![promql::InstantSample {
@@ -2873,7 +2889,11 @@ mod tests {
                     value,
                 },
             }]);
-            let result = alert_vector(vector);
+            assert_eq!(
+                alert_vector(vector.clone(), true).unwrap()[0].1,
+                if value.is_finite() { value } else { 1.0 }
+            );
+            let result = alert_vector(vector, false);
             if value.is_finite() {
                 assert_eq!(result.unwrap(), vec![(labels.clone(), value)]);
             } else {
