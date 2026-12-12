@@ -40,7 +40,7 @@ impl PartialEq for Candidate {
 impl Eq for Candidate {}
 
 impl Context<'_> {
-    fn charge_ordering(&mut self, len: usize, width: usize) -> Result<(), PromqlError> {
+    pub(super) fn charge_ordering(&mut self, len: usize, width: usize) -> Result<(), PromqlError> {
         self.charge(len.saturating_mul(width.max(1).ilog2() as usize + 1))
     }
 
@@ -82,7 +82,13 @@ impl Context<'_> {
         for (position, mut point) in points.into_iter().enumerate() {
             let group = grouping_labels(&point.labels, modifier, false);
             // Grow each heap on demand. Reserving k per group can be quadratic.
-            let heap = groups.entry(group).or_default();
+            let entry = groups.entry(group);
+            if let std::collections::btree_map::Entry::Vacant(group) = &entry {
+                self.budget.temporary(
+                    super::label_bytes(group.key()) + size_of::<BinaryHeap<Candidate>>(),
+                )?;
+            }
+            let heap = entry.or_default();
             point.sample.timestamp_ms = self.timestamp_ms;
             let value = point.sample.value;
             let candidate = Candidate {
@@ -91,6 +97,8 @@ impl Context<'_> {
                 point,
             };
             if heap.len() < k {
+                self.budget
+                    .temporary(size_of::<Candidate>() + size_of::<EvalSample>())?;
                 heap.push(candidate);
             } else if let Some(mut worst) = heap.peek_mut()
                 && candidate < *worst

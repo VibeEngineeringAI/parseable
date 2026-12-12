@@ -219,6 +219,14 @@ def main():
                 or float(ranked[0]["value"][1]) != 9.0):
             fail(f"dashboard topk returned the wrong winner: {ranked}")
 
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f'quantile(0.5, {{__name__="{metric}"}})'},
+        )
+        median = expect_success(status, raw, "dashboard median").get("result", [])
+        if len(median) != 1 or median[0]["metric"] or float(median[0]["value"][1]) != 5.75:
+            fail(f"unexpected dashboard median: {median}")
+
         conflict_status, conflict_raw = request(
             "/prometheus/api/v1/query",
             params={"query": metric_query, "stream": stream + "_other"},

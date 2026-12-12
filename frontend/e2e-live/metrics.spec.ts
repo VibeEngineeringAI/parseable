@@ -183,9 +183,16 @@ test('topk returns only the highest gauge in the chart and table', async ({ page
   await expect(table).not.toContainText('node-a');
 });
 
+test('window quantiles preserve host labels in the chart and table', async ({ page, request }) => {
+  await signIn(page);
+  const table = await runAndCompare(page, request, `quantile_over_time(0.5, ${gaugeQuery}[5m])`);
+  await expect(table).toContainText('3.25');
+  await expect(table).toContainText('7.5');
+});
+
 test('an unsupported real query displays the verbatim 422 execution message', async ({ page }) => {
   await signIn(page);
-  const query = `quantile(0.5, ${gaugeQuery})`;
+  const query = `histogram_quantile(0.5, ${gaugeQuery})`;
   await page.getByRole('textbox', { name: 'PromQL query A', exact: true }).fill(query);
   const failed = page.waitForResponse(
     (response) =>

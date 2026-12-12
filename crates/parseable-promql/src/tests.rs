@@ -378,7 +378,6 @@ fn unsupported_features_and_invalid_inputs_fail_explicitly() {
         "cpu offset 5m",
         "cpu @ 100",
         "rate(cpu[5m:1m])",
-        "quantile(0.5, cpu)",
         "histogram_quantile(0.9, cpu)",
         "cpu or other",
         "cpu * on (job) group_left other",
@@ -696,7 +695,8 @@ fn ranking_matches_full_sort_and_charges_each_step() {
             evaluate(&plan, &data, 0).unwrap(),
             QueryValue::Vector(sorted)
         );
-        let mut ctx = Context::new(&plan, &data, 0).unwrap();
+        let mut budget = ExecutionBudget::default();
+        let mut ctx = Context::new(&plan, &data, 0, &mut budget).unwrap();
         // Leave enough for the selector and scalar on a second step, but
         // not enough to pay for ordering all of the candidates again.
         ctx.eval(&plan.expr).unwrap();
@@ -730,4 +730,130 @@ fn tied_ranks_and_missing_series_match_promtool() {
     let loser = point("bottomk(1, sort_desc(cpu))", &data, 10_000);
     assert_eq!(loser.labels, data[0].labels);
     assert_eq!(loser.sample, data[0].samples[1]);
+}
+
+#[test]
+fn statistics_match_promtool_and_evaluate_fraction_at_each_step() {
+    let data = [
+        series(
+            "g",
+            &[("job", "api"), ("id", "a")],
+            &[(0, 1.), (10_000, 3.), (20_000, 5.)],
+        ),
+        series(
+            "g",
+            &[("job", "api"), ("id", "b")],
+            &[(0, 3.), (10_000, 3.), (20_000, 9.)],
+        ),
+        series("fraction", &[], &[(0, 0.), (10_000, 0.5), (20_000, 0.25)]),
+    ];
+    let plan = QueryPlan::parse("quantile by(job) (scalar(fraction), g)").unwrap();
+    let QueryValue::Matrix(result) = evaluate_range(&plan, &data, 0, 20_000, 10_000).unwrap()
+    else {
+        panic!("matrix")
+    };
+    assert_eq!(result.len(), 1);
+    assert_eq!(
+        result[0].labels,
+        Labels::from([("job".into(), "api".into())])
+    );
+    assert_eq!(
+        result[0]
+            .samples
+            .iter()
+            .map(|s| (s.timestamp_ms, s.value))
+            .collect::<Vec<_>>(),
+        [(0, 1.), (10_000, 3.), (20_000, 6.)]
+    );
+    for (expr, expected, id) in [
+        (
+            r#"quantile_over_time(scalar(fraction), g{id="a"}[30s])"#,
+            2.,
+            "a",
+        ),
+        (r#"stdvar_over_time(g{id="a"}[20s])"#, 1., "a"),
+        (r#"stddev_over_time(g{id="b"}[20s])"#, 3., "b"),
+    ] {
+        let p = point(expr, &data, 20_000);
+        assert_eq!(
+            p.labels,
+            Labels::from([("id".into(), id.into()), ("job".into(), "api".into())])
+        );
+        assert_eq!(
+            p.sample,
+            Sample {
+                timestamp_ms: 20_000,
+                value: expected
+            }
+        );
+    }
+    let p = point(r#"count_values by(job) ("id", g)"#, &data, 10_000);
+    assert_eq!(p.sample.value, 2.);
+    assert_eq!(
+        p.labels,
+        Labels::from([("id".into(), "3".into()), ("job".into(), "api".into())])
+    );
+    let p = point(r#"count_values without(id) ("id", g)"#, &data, 20_000);
+    assert_eq!(p.sample.value, 2.);
+    assert_eq!(p.labels, result[0].labels);
+}
+
+#[test]
+fn statistics_handle_special_values_empty_windows_and_label_collisions() {
+    let data = [series(
+        "g",
+        &[],
+        &[
+            (0, f64::NAN),
+            (1000, 1.),
+            (2000, 5.),
+            (3000, f64::from_bits(STALE_NAN_BITS)),
+        ],
+    )];
+    for name in [
+        "quantile_over_time(0.5, ",
+        "stddev_over_time(",
+        "stdvar_over_time(",
+    ] {
+        let expr = format!("{name}g[1s])");
+        assert_eq!(instant(&expr, &data, 3000), QueryValue::Vector(vec![]));
+        assert!(point(&expr, &data, 0).sample.value.is_nan());
+    }
+    for (q, expected) in [
+        ("-1", f64::NEG_INFINITY),
+        ("0.5", 1.),
+        ("0.75", 3.),
+        ("2", f64::INFINITY),
+    ] {
+        assert_eq!(
+            point(&format!("quantile_over_time({q}, g[4s])"), &data, 3000)
+                .sample
+                .value,
+            expected
+        );
+    }
+    assert!(point("quantile(NaN, g)", &data, 2000).sample.value.is_nan());
+    for (arg, expected) in [
+        ("+Inf", "+Inf"),
+        ("-Inf", "-Inf"),
+        ("NaN", "NaN"),
+        ("1e-7", "0.0000001"),
+    ] {
+        let p = point(&format!(r#"count_values("v", vector({arg}))"#), &[], 0);
+        assert_eq!(p.labels["v"], expected);
+    }
+    for expr in [
+        r#"count_values("", g)"#,
+        "count_values(1, g)",
+        "quantile(g, g)",
+        "quantile_over_time(1, g)",
+    ] {
+        assert!(QueryPlan::parse(expr).is_err(), "{expr}");
+    }
+    let duplicates = [series("a", &[], &[(0, 1.)]), series("b", &[], &[(0, 2.)])];
+    let plan = QueryPlan::parse(r#"stddev_over_time({__name__=~"a|b"}[1m])"#).unwrap();
+    assert!(matches!(
+        evaluate(&plan, &duplicates, 0),
+        Err(PromqlError::Evaluation(_))
+    ));
 }

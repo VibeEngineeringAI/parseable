@@ -27,7 +27,10 @@
     "vector",
     "time",
     "sort",
-    "sort_desc"
+    "sort_desc",
+    "quantile_over_time",
+    "stddev_over_time",
+    "stdvar_over_time"
   ],
   "aggregations": [
     "sum",
@@ -39,6 +42,8 @@
     "stddev",
     "stdvar",
     "topk",
-    "bottomk"
+    "bottomk",
+    "quantile",
+    "count_values"
   ]
 }

@@ -252,6 +252,25 @@ def main():
 
     check_bucket_ranking(stream, now_ns)
 
+    # The latest gauge values are 2.5 and 9. The blue window contains 1.25 and 2.5.
+    for expression, expected, expected_labels in [
+        (f"quantile(0.5, {metric})", 5.75, {}),
+        (f'count_values("reading", {query})', 1.0, {"reading": "2.5"}),
+        (f"quantile_over_time(0.5, {query}[2m])", 1.875, None),
+        (f"stddev_over_time({query}[2m])", 0.625, None),
+        (f"stdvar_over_time({query}[2m])", 0.390625, None),
+    ]:
+        status, raw = request(
+            "/prometheus/api/v1/query", {**instant_params, "query": expression}, stream=stream
+        )
+        data = assert_success(status, decode_json(status, raw, expression), expression)
+        result = data.get("result", [])
+        if expected_labels is None:
+            expected_labels = {key: value for key, value in labels.items() if key != "__name__"}
+        if (len(result) != 1 or result[0]["metric"] != expected_labels
+                or float(result[0]["value"][1]) != expected):
+            fail(f"unexpected {expression} result: {data}")
+
     counter_query = f'{counter}{{scenario="counter",job="{job}"}}'
     counter_time = now_ns / 1_000_000_000 + 2
     for function in ("rate", "increase", "resets"):
@@ -315,7 +334,7 @@ def main():
 
     status, body = request(
         "/prometheus/api/v1/query",
-        {"query": f"quantile(0.5, {metric})"},
+        {"query": f"histogram_quantile(0.5, {metric})"},
         stream=stream,
     )
     response = decode_json(status, body, "evaluation-error response")

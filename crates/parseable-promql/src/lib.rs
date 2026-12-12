@@ -18,7 +18,12 @@ use promql_parser::{
 use serde_json::{Value, json};
 use thiserror::Error;
 
+mod budget;
 mod ranking;
+mod statistics;
+
+use budget::label_bytes;
+pub use budget::{CancelOnDrop, ExecutionBudget, MAX_SCAN_BYTES};
 
 // promql-parser owns the argument and result types. Keep the supported subset
 // explicit and check the editor's capability list against it in the crate tests.
@@ -51,9 +56,23 @@ const FUNCTIONS: &[&str] = &[
     "time",
     "sort",
     "sort_desc",
+    "quantile_over_time",
+    "stddev_over_time",
+    "stdvar_over_time",
 ];
 const AGGREGATIONS: &[&str] = &[
-    "sum", "avg", "count", "min", "max", "group", "stddev", "stdvar", "topk", "bottomk",
+    "sum",
+    "avg",
+    "count",
+    "min",
+    "max",
+    "group",
+    "stddev",
+    "stdvar",
+    "topk",
+    "bottomk",
+    "quantile",
+    "count_values",
 ];
 
 pub const DEFAULT_LOOKBACK_MS: i64 = 300_000;
@@ -130,6 +149,8 @@ impl Selector {
 
 #[derive(Debug, Error)]
 pub enum PromqlError {
+    #[error("PromQL query cancelled")]
+    Cancelled,
     #[error("invalid PromQL: {0}")]
     Invalid(String),
     #[error("unsupported PromQL feature: {0}")]
@@ -429,7 +450,11 @@ fn validate_expr(
             }
             // A scalar parameter may itself contain selectors, including ranges.
             if let Some(param) = &expr.param {
-                child(param)?;
+                if expr.op.to_string() == "count_values" {
+                    statistics::value_label(param)?;
+                } else {
+                    child(param)?;
+                }
             }
             child(&expr.expr)
         }
@@ -489,17 +514,21 @@ impl QueryValue {
     }
 }
 
-fn sample_json(sample: &Sample) -> Value {
-    let value = if sample.value.is_nan() {
-        "NaN".into()
-    } else if sample.value == f64::INFINITY {
+fn sample_value(value: f64) -> String {
+    if value == f64::INFINITY {
         "+Inf".into()
-    } else if sample.value == f64::NEG_INFINITY {
+    } else if value == f64::NEG_INFINITY {
         "-Inf".into()
     } else {
-        sample.value.to_string()
-    };
-    json!([sample.timestamp_ms as f64 / 1000.0, value])
+        value.to_string()
+    }
+}
+
+fn sample_json(sample: &Sample) -> Value {
+    json!([
+        sample.timestamp_ms as f64 / 1000.0,
+        sample_value(sample.value)
+    ])
 }
 
 fn validate_series(series: &[Series]) -> Result<(), PromqlError> {
@@ -536,8 +565,18 @@ pub fn evaluate(
     series: &[Series],
     timestamp_ms: i64,
 ) -> Result<QueryValue, PromqlError> {
+    evaluate_with_budget(plan, series, timestamp_ms, &mut ExecutionBudget::default())
+}
+
+pub fn evaluate_with_budget(
+    plan: &QueryPlan,
+    series: &[Series],
+    timestamp_ms: i64,
+    budget: &mut ExecutionBudget,
+) -> Result<QueryValue, PromqlError> {
+    budget.check()?;
     validate_series(series)?;
-    let mut context = Context::new(plan, series, timestamp_ms)?;
+    let mut context = Context::new(plan, series, timestamp_ms, budget)?;
     let value = context.eval(&plan.expr)?;
     context.finish(value)
 }
@@ -548,6 +587,24 @@ pub fn evaluate_range(
     start_ms: i64,
     end_ms: i64,
     step_ms: i64,
+) -> Result<QueryValue, PromqlError> {
+    evaluate_range_with_budget(
+        plan,
+        series,
+        start_ms,
+        end_ms,
+        step_ms,
+        &mut ExecutionBudget::default(),
+    )
+}
+
+pub fn evaluate_range_with_budget(
+    plan: &QueryPlan,
+    series: &[Series],
+    start_ms: i64,
+    end_ms: i64,
+    step_ms: i64,
+    budget: &mut ExecutionBudget,
 ) -> Result<QueryValue, PromqlError> {
     if step_ms <= 0 || end_ms < start_ms {
         return Err(PromqlError::Invalid(
@@ -571,12 +628,14 @@ pub fn evaluate_range(
             "range queries require a scalar or instant-vector expression".into(),
         ));
     }
+    budget.check()?;
     validate_series(series)?;
-    let mut context = Context::new(plan, series, start_ms)?;
+    let mut context = Context::new(plan, series, start_ms, budget)?;
     let empty_labels = Arc::new(Labels::new());
     let mut matrix: BTreeMap<Arc<Labels>, Vec<Sample>> = BTreeMap::new();
     let mut output_samples = 0;
     for index in 0..steps {
+        context.budget.start_step();
         context.timestamp_ms = start_ms + index * step_ms;
         let value = context.eval(&plan.expr)?;
         match value {
@@ -585,6 +644,9 @@ pub fn evaluate_range(
                 if output_samples > MAX_OUTPUT_SAMPLES {
                     return Err(limit("more than 250000 output samples"));
                 }
+                context
+                    .budget
+                    .output((index == 0).then_some(&empty_labels), 1)?;
                 matrix
                     .entry(Arc::clone(&empty_labels))
                     .or_default()
@@ -600,7 +662,15 @@ pub fn evaluate_range(
                     return Err(limit("more than 250000 output samples"));
                 }
                 for point in points {
-                    matrix.entry(point.labels).or_default().push(Sample {
+                    let entry = matrix.entry(point.labels);
+                    let labels = match &entry {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            Some(entry.key().as_ref())
+                        }
+                        _ => None,
+                    };
+                    context.budget.output(labels, 1)?;
+                    entry.or_default().push(Sample {
                         timestamp_ms: context.timestamp_ms,
                         value: point.sample.value,
                     });
@@ -643,6 +713,7 @@ enum EvalValue {
 }
 
 struct Context<'a> {
+    budget: &'a mut ExecutionBudget,
     series: &'a [Series],
     timestamp_ms: i64,
     work: usize,
@@ -670,10 +741,14 @@ impl<'a> Context<'a> {
         plan: &'a QueryPlan,
         series: &'a [Series],
         timestamp_ms: i64,
+        budget: &'a mut ExecutionBudget,
     ) -> Result<Self, PromqlError> {
+        budget.begin_evaluation(series)?;
+        budget.charge_state(series.len() * 2 * size_of::<Option<Arc<Labels>>>())?;
         let label_work = input_label_work(series);
 
         let mut ctx = Self {
+            budget,
             series,
             timestamp_ms,
             work: 0,
@@ -687,53 +762,64 @@ impl<'a> Context<'a> {
         // scanning work once before regex matching rather than on every range step).
         for selector in &plan.selectors {
             ctx.charge(label_work.saturating_mul(selector.matchers.len().max(1)))?;
-            let matched: Vec<usize> = series
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| selector.matches(&s.labels))
-                .map(|(i, _)| i)
-                .collect();
+            let mut matched = Vec::new();
+            for (i, input) in series.iter().enumerate() {
+                if i % 256 == 0 {
+                    ctx.budget.check()?;
+                }
+                if selector.matches(&input.labels) {
+                    ctx.budget.charge_state(size_of::<usize>())?;
+                    matched.push(i);
+                }
+            }
             ctx.matched_series.push(matched);
         }
 
         Ok(ctx)
     }
 
-    fn series_labels(&mut self, idx: usize) -> Arc<Labels> {
+    fn series_labels(&mut self, idx: usize) -> Result<Arc<Labels>, PromqlError> {
         if let Some(arc) = &self.series_labels[idx] {
-            return Arc::clone(arc);
+            return Ok(Arc::clone(arc));
         }
+        self.budget
+            .charge_state(label_bytes(&self.series[idx].labels))?;
         let arc = Arc::new(self.series[idx].labels.clone());
         self.series_labels[idx] = Some(Arc::clone(&arc));
-        arc
+        Ok(arc)
     }
 
-    fn stripped_labels(&mut self, idx: usize) -> Arc<Labels> {
+    fn stripped_labels(&mut self, idx: usize) -> Result<Arc<Labels>, PromqlError> {
         if let Some(arc) = &self.stripped_labels[idx] {
-            return Arc::clone(arc);
+            return Ok(Arc::clone(arc));
         }
         let arc = if self.series[idx].labels.contains_key("__name__") {
+            self.budget
+                .charge_state(label_bytes(&self.series[idx].labels))?;
             let mut stripped = self.series[idx].labels.clone();
             stripped.remove("__name__");
             Arc::new(stripped)
         } else {
-            self.series_labels(idx)
+            self.series_labels(idx)?
         };
         self.stripped_labels[idx] = Some(Arc::clone(&arc));
-        arc
+        Ok(arc)
     }
 
-    fn remove_name(&mut self, point: &mut EvalSample) {
+    fn remove_name(&mut self, point: &mut EvalSample) -> Result<(), PromqlError> {
         if let Some(idx) = point.series_idx.take() {
-            point.labels = self.stripped_labels(idx);
+            point.labels = self.stripped_labels(idx)?;
         } else if point.labels.contains_key("__name__") {
+            self.budget.temporary(label_bytes(&point.labels))?;
             let mut labels = (*point.labels).clone();
             labels.remove("__name__");
             point.labels = Arc::new(labels);
         }
+        Ok(())
     }
 
     fn charge(&mut self, amount: usize) -> Result<(), PromqlError> {
+        self.budget.check()?;
         self.work = self.work.saturating_add(amount);
         if self.work > MAX_WORK {
             return Err(limit(
@@ -743,7 +829,21 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    fn finish(&self, value: EvalValue) -> Result<QueryValue, PromqlError> {
+    fn finish(&mut self, value: EvalValue) -> Result<QueryValue, PromqlError> {
+        match &value {
+            EvalValue::Scalar(_) => self.budget.output(None, 1)?,
+            EvalValue::Vector(points) => {
+                for point in points {
+                    self.budget.output(Some(&point.labels), 1)?;
+                }
+            }
+            EvalValue::Matrix(matrix) => {
+                for row in matrix {
+                    self.budget
+                        .output(Some(&self.series[row.series_idx].labels), row.samples.len())?;
+                }
+            }
+        }
         match value {
             EvalValue::Scalar(value) => Ok(QueryValue::Scalar(Sample {
                 timestamp_ms: self.timestamp_ms,
@@ -797,6 +897,8 @@ impl<'a> Context<'a> {
             .checked_sub(range.unwrap_or(DEFAULT_LOOKBACK_MS))
             .ok_or_else(|| limit("lookback timestamp overflows"))?;
         if range.is_some() {
+            self.budget
+                .temporary(matched_len * size_of::<EvalSeries>())?;
             let mut matrix = Vec::with_capacity(matched_len);
             for pos in 0..matched_len {
                 let series_idx = self.matched_series[selector_idx][pos];
@@ -807,6 +909,8 @@ impl<'a> Context<'a> {
                 let start_index = series.samples[..end_index]
                     .partition_point(|sample| sample.timestamp_ms <= start);
                 self.charge(end_index - start_index)?;
+                self.budget
+                    .temporary((end_index - start_index) * size_of::<Sample>())?;
                 let samples: Vec<_> = series.samples[start_index..end_index]
                     .iter()
                     .filter(|sample| sample.value.to_bits() != STALE_NAN_BITS)
@@ -821,6 +925,8 @@ impl<'a> Context<'a> {
             }
             Ok(EvalValue::Matrix(matrix))
         } else {
+            self.budget
+                .temporary(matched_len * size_of::<EvalSample>())?;
             let mut points = Vec::with_capacity(matched_len);
             for pos in 0..matched_len {
                 let series_idx = self.matched_series[selector_idx][pos];
@@ -834,7 +940,7 @@ impl<'a> Context<'a> {
                     && sample.timestamp_ms > start
                     && sample.value.to_bits() != STALE_NAN_BITS
                 {
-                    let labels = self.series_labels(series_idx);
+                    let labels = self.series_labels(series_idx)?;
                     points.push(EvalSample {
                         labels,
                         sample: sample.clone(),
@@ -859,7 +965,7 @@ impl<'a> Context<'a> {
                     for point in &mut points {
                         point.sample.value = -point.sample.value;
                         point.sample.timestamp_ms = self.timestamp_ms;
-                        self.remove_name(point);
+                        self.remove_name(point)?;
                     }
                     unique_eval_points(&points)?;
                     Ok(EvalValue::Vector(points))
@@ -873,31 +979,59 @@ impl<'a> Context<'a> {
                 let EvalValue::Vector(points) = self.eval(&expr.expr)? else {
                     return Err(evaluation("aggregation requires instant vector"));
                 };
+                let mut quantile = None;
+                let mut count_label = None;
                 if let Some(param) = &expr.param {
-                    let descending = match op.as_str() {
-                        "topk" => true,
-                        "bottomk" => false,
+                    match op.as_str() {
+                        "count_values" => count_label = Some(statistics::value_label(param)?),
+                        "quantile" => quantile = Some(self.scalar_argument(param)?),
+                        "topk" | "bottomk" => {
+                            let k = self.scalar_argument(param)?;
+                            return self.rank(op == "topk", k, points, expr.modifier.as_ref());
+                        }
                         _ => return Err(evaluation("unexpected aggregation parameter")),
-                    };
-                    let EvalValue::Scalar(k) = self.eval(param)? else {
-                        return Err(evaluation("ranking requires a scalar parameter"));
-                    };
-                    return self.rank(descending, k, points, expr.modifier.as_ref());
+                    }
                 }
                 self.charge(points.len())?;
                 let mut groups: BTreeMap<Labels, Vec<f64>> = BTreeMap::new();
                 for point in points {
-                    let labels = grouping_labels(&point.labels, expr.modifier.as_ref(), false);
-                    groups.entry(labels).or_default().push(point.sample.value);
+                    let labels = if let Some(name) = count_label {
+                        statistics::count_labels(
+                            &point.labels,
+                            expr.modifier.as_ref(),
+                            name,
+                            point.sample.value,
+                        )
+                    } else {
+                        grouping_labels(&point.labels, expr.modifier.as_ref(), false)
+                    };
+                    let entry = groups.entry(labels);
+                    if let std::collections::btree_map::Entry::Vacant(group) = &entry {
+                        self.budget.temporary(
+                            label_bytes(group.key())
+                                + size_of::<EvalSample>()
+                                + size_of::<Vec<f64>>(),
+                        )?;
+                    }
+                    self.budget.temporary(size_of::<f64>())?;
+                    entry.or_default().push(point.sample.value);
+                }
+                if quantile.is_some() {
+                    for values in groups.values() {
+                        self.charge_ordering(values.len(), values.len())?;
+                    }
                 }
                 Ok(EvalValue::Vector(
                     groups
                         .into_iter()
-                        .map(|(labels, values)| EvalSample {
+                        .map(|(labels, mut values)| EvalSample {
                             labels: Arc::new(labels),
                             sample: Sample {
                                 timestamp_ms: self.timestamp_ms,
-                                value: aggregate(&op, &values),
+                                value: match quantile {
+                                    Some(q) => statistics::quantile(q, &mut values, |v| *v),
+                                    None => aggregate(&op, &values),
+                                },
                             },
                             series_idx: None,
                         })
@@ -914,11 +1048,19 @@ impl<'a> Context<'a> {
         }
     }
 
+    fn scalar_argument(&mut self, expr: &Expr) -> Result<f64, PromqlError> {
+        match self.eval(expr)? {
+            EvalValue::Scalar(value) => Ok(value),
+            _ => Err(evaluation("expected a scalar argument")),
+        }
+    }
+
     fn call(&mut self, call: &parser::Call) -> Result<EvalValue, PromqlError> {
         let name = call.func.name;
-        let arg = match (name, call.args.args.as_slice()) {
+        let (arg, quantile) = match (name, call.args.args.as_slice()) {
             ("time", []) => return Ok(EvalValue::Scalar(self.timestamp_ms as f64 / 1000.0)),
-            (_, [arg]) => arg,
+            ("quantile_over_time", [q, arg]) => (arg, Some(self.scalar_argument(q)?)),
+            (_, [arg]) => (arg, None),
             _ => return Err(evaluation("unexpected function arguments")),
         };
         let value = self.eval(arg)?;
@@ -958,7 +1100,7 @@ impl<'a> Context<'a> {
                         "log10" => point.sample.value.log10(),
                         _ => return Err(evaluation("function requires range vector")),
                     };
-                    self.remove_name(point);
+                    self.remove_name(point)?;
                     point.sample.timestamp_ms = self.timestamp_ms;
                 }
                 unique_eval_points(&points)?;
@@ -967,19 +1109,25 @@ impl<'a> Context<'a> {
             EvalValue::Matrix(matrix) => {
                 let range_ms = matrix_range(arg)
                     .ok_or_else(|| evaluation("function requires a range selector"))?;
+                self.budget
+                    .temporary(matrix.len() * size_of::<EvalSample>())?;
                 let mut points = Vec::with_capacity(matrix.len());
-                for series in matrix {
+                for mut series in matrix {
                     self.charge(series.samples.len())?;
-                    if let Some(value) =
+                    let value = if let Some(q) = quantile {
+                        self.charge_ordering(series.samples.len(), series.samples.len())?;
+                        Some(statistics::quantile(q, &mut series.samples, |s| s.value))
+                    } else {
                         range_function(name, &series.samples, self.timestamp_ms, range_ms)
-                    {
+                    };
+                    if let Some(value) = value {
                         let (labels, series_idx) = if name == "last_over_time" {
                             (
-                                self.series_labels(series.series_idx),
+                                self.series_labels(series.series_idx)?,
                                 Some(series.series_idx),
                             )
                         } else {
-                            (self.stripped_labels(series.series_idx), None)
+                            (self.stripped_labels(series.series_idx)?, None)
                         };
                         points.push(EvalSample {
                             labels,
@@ -1018,6 +1166,8 @@ impl<'a> Context<'a> {
                     expr.lhs.value_type(),
                     promql_parser::parser::value::ValueType::Scalar
                 );
+                self.budget
+                    .temporary(points.len() * size_of::<EvalSample>())?;
                 let mut result = Vec::with_capacity(points.len());
                 for mut point in points {
                     let (lhs, rhs) = if scalar_left {
@@ -1028,7 +1178,7 @@ impl<'a> Context<'a> {
                     if let Some(value) = binary_value(&op, lhs, rhs, return_bool) {
                         if !comparison || return_bool {
                             point.sample.value = value;
-                            self.remove_name(&mut point);
+                            self.remove_name(&mut point)?;
                         }
                         point.sample.timestamp_ms = self.timestamp_ms;
                         result.push(point);
@@ -1043,6 +1193,8 @@ impl<'a> Context<'a> {
                 let mut right = BTreeMap::new();
                 for point in rhs {
                     let key = matching_labels(&point.labels, matching);
+                    self.budget
+                        .temporary(label_bytes(&key) + size_of::<EvalSample>())?;
                     if right.insert(key, point).is_some() {
                         return Err(evaluation(
                             "many-to-many matching: right side has duplicate matching labels",
@@ -1059,6 +1211,11 @@ impl<'a> Context<'a> {
                     {
                         // Like Prometheus, only left-side duplicates that
                         // produce a result conflict.
+                        self.budget.temporary(
+                            label_bytes(&key)
+                                + label_bytes(&point.labels)
+                                + size_of::<EvalSample>(),
+                        )?;
                         if !seen.insert(key) {
                             return Err(evaluation(
                                 "many-to-many matching: left side has duplicate matching labels",
@@ -1135,12 +1292,12 @@ fn aggregate(op: &str, values: &[f64]) -> f64 {
     match op {
         "sum" => compensated_sum(values.iter().copied()),
         "avg" => safe_mean(values.iter().copied()),
-        "count" => values.len() as f64,
+        "count" | "count_values" => values.len() as f64,
         "group" => 1.0,
         "min" => values.iter().copied().fold(f64::NAN, f64::min),
         "max" => values.iter().copied().fold(f64::NAN, f64::max),
         "stdvar" | "stddev" => {
-            let variance = population_variance(values);
+            let variance = population_variance(values.iter().copied());
             if op == "stddev" {
                 variance.sqrt()
             } else {
@@ -1225,8 +1382,9 @@ fn safe_mean(mut values: impl Iterator<Item = f64>) -> f64 {
 
 /// Welford's population variance avoids constructing a potentially overflowing
 /// total merely to calculate the mean, matching Prometheus aggregations.
-fn population_variance(values: &[f64]) -> f64 {
-    let Some(&first) = values.first() else {
+fn population_variance(mut values: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let count = values.len();
+    let Some(first) = values.next() else {
         return f64::NAN;
     };
     if !first.is_finite() {
@@ -1234,12 +1392,12 @@ fn population_variance(values: &[f64]) -> f64 {
     }
     let mut mean = first;
     let mut squared_deviations = 0.0;
-    for (index, &value) in values.iter().enumerate().skip(1) {
+    for (index, value) in values.enumerate() {
         let delta = value - mean;
-        mean += delta / (index + 1) as f64;
+        mean += delta / (index + 2) as f64;
         squared_deviations += delta * (value - mean);
     }
-    squared_deviations / values.len() as f64
+    squared_deviations / count as f64
 }
 
 fn binary_value(op: &str, lhs: f64, rhs: f64, return_bool: bool) -> Option<f64> {
@@ -1300,6 +1458,14 @@ fn range_function(name: &str, samples: &[Sample], timestamp_ms: i64, range_ms: i
                 delta / ((last.timestamp_ms - previous.timestamp_ms) as f64 / 1000.0)
             } else {
                 delta
+            })
+        }
+        "stddev_over_time" | "stdvar_over_time" => {
+            let variance = population_variance(samples.iter().map(|sample| sample.value));
+            Some(if name == "stddev_over_time" {
+                variance.sqrt()
+            } else {
+                variance
             })
         }
         "sum_over_time" => Some(compensated_sum(samples.iter().map(|sample| sample.value))),

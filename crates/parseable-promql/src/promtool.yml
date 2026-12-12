@@ -257,3 +257,59 @@ tests:
         eval_time: 10s
         exp_samples:
           - {labels: 'cpu{id="a"}', value: 1}
+  - name: statistics-interpolation-and-overwritten-label
+    interval: 10s
+    input_series:
+      - series: 'g{job="api",id="a"}'
+        values: '1 3 5'
+      - series: 'g{job="api",id="b"}'
+        values: '3 3 9'
+      - series: 'fraction'
+        values: '0 0.5 0.25'
+    promql_expr_test:
+      - expr: 'quantile by(job) (scalar(fraction), g)'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api"}', value: 6}
+      - expr: 'count_values by(job) ("id", g)'
+        eval_time: 10s
+        exp_samples:
+          - {labels: '{job="api",id="3"}', value: 2}
+      - expr: 'count_values without(id) ("id", g)'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api"}', value: 2}
+      - expr: 'quantile_over_time(scalar(fraction), g{id="a"}[30s])'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api",id="a"}', value: 2}
+      - expr: 'stdvar_over_time(g{id="a"}[20s])'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api",id="a"}', value: 1}
+      - expr: 'stddev_over_time(g{id="b"}[20s])'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api",id="b"}', value: 3}
+  - name: statistics-nan-staleness-and-label-formatting
+    interval: 1s
+    input_series:
+      - series: 'g'
+        values: 'NaN 1 5 stale'
+    promql_expr_test:
+      - expr: 'quantile_over_time(0.5, g[4s])'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'quantile_over_time(0.75, g[4s])'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{}', value: 3}
+      - expr: 'count_values("reading.value", vector(1e-7))'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{"reading.value"="0.0000001"}', value: 1}
+      - expr: 'count_values("v", vector(+Inf))'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{v="+Inf"}', value: 1}

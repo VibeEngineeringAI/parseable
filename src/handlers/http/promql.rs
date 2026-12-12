@@ -28,7 +28,7 @@ use crate::handlers::http::middleware::RouteExt;
 use crate::handlers::http::query::{Query, get_records_and_fields_for_authorized_query};
 use crate::otel::metrics::OTEL_METRICS_KNOWN_FIELD_LIST;
 use crate::parseable::PARSEABLE;
-use crate::promql::{self, Labels, QueryPlan, Sample, Series};
+use crate::promql::{self, ExecutionBudget, Labels, QueryPlan, Sample, Series};
 use crate::rbac::{Users, role::Action};
 use crate::utils::{
     actix::extract_session_key_from_req, get_tenant_id_from_request,
@@ -37,7 +37,6 @@ use crate::utils::{
 
 const MAX_RANGE_MS: i64 = 31 * 24 * 60 * 60 * 1000;
 const MAX_QUERY_BYTES: usize = 16 * 1024;
-const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const REQUEST_CAPACITY: usize = 32;
 const QUERY_CAPACITY: usize = 4;
 const PREVIEW_REQUEST_CAPACITY: usize = 8;
@@ -83,6 +82,17 @@ pub struct ApiError {
     status: StatusCode,
     kind: &'static str,
     message: String,
+}
+
+impl From<promql::PromqlError> for ApiError {
+    fn from(error: promql::PromqlError) -> Self {
+        match error {
+            promql::PromqlError::Cancelled => {
+                Self::unavailable("canceled", "PromQL query canceled")
+            }
+            _ => Self::execution(error.to_string()),
+        }
+    }
 }
 
 impl ApiError {
@@ -365,9 +375,10 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
         let plan = QueryPlan::parse("{__name__=~\".+\"}").expect("constant selector");
         let batches =
             load_batches(&plan, &dataset, &tenant, start, end, BatchPurpose::Metadata).await?;
-        let body = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let values = discover_labels(&batches, &selectors, name.as_deref())?;
+        let body = run_worker(permit, move |budget| {
+            let batches =
+                admit_batches(batches, promql::MAX_SERIES, promql::MAX_SCAN_BYTES, budget)?;
+            let values = discover_labels(&batches, &selectors, name.as_deref(), budget)?;
             let truncated = limit > 0 && values.len() > limit;
             let values: Vec<_> = values
                 .into_iter()
@@ -383,8 +394,7 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
             }
             serde_json::to_vec(&response).map_err(|e| ApiError::execution(e.to_string()))
         })
-        .await
-        .map_err(|_| ApiError::execution("PromQL metadata worker failed"))??;
+        .await?;
         Ok(HttpResponse::Ok()
             .content_type("application/json")
             .body(body))
@@ -398,6 +408,7 @@ fn discover_labels(
     batches: &[RecordBatch],
     selectors: &[QueryPlan],
     name: Option<&str>,
+    budget: &ExecutionBudget,
 ) -> Result<BTreeSet<String>, ApiError> {
     let mut result = BTreeSet::new();
     let mut work = 0usize;
@@ -418,6 +429,7 @@ fn discover_labels(
         let aggregation_temporality = find_numeric_column(batch, "aggregation_temporality");
         let mut label_cols = collect_label_columns(batch, &options)?;
         for row in 0..batch.num_rows() {
+            budget.check()?;
             let mt = metric_type.as_ref().and_then(|col| col.value_at(row));
             if mt != Some("gauge")
                 && !(mt == Some("sum")
@@ -640,23 +652,43 @@ async fn execute_query<T: Send + 'static>(
             ApiError::unavailable("unavailable", "PromQL query service unavailable")
         })?;
     let batches = load_batches(&plan, dataset, tenant, start, end, BatchPurpose::Query).await?;
-    // Retain the execution permit through conversion and output construction,
-    // even if the caller's timeout expires while this worker is running.
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    run_worker(permit, move |budget| {
+        let batches = admit_batches(
+            batches,
+            promql::MAX_INPUT_SAMPLES,
+            promql::MAX_SCAN_BYTES,
+            budget,
+        )?;
         // Read typed columns directly from each Arrow batch without
         // intermediate JSON serialization or per-row serde_json maps.
         let mut grouped = GroupedSeries::default();
         for batch in batches {
-            group_rows(&plan, &mut grouped, &batch)?;
+            group_rows(&plan, &mut grouped, &batch, budget)?;
         }
-        let series = finish_series(grouped)?;
+        let series = finish_series(grouped, budget)?;
         let data = match step {
-            Some(step) => promql::evaluate_range(&plan, &series, start, end, step),
-            None => promql::evaluate(&plan, &series, end),
-        }
-        .map_err(|e| ApiError::execution(e.to_string()))?;
+            Some(step) => {
+                promql::evaluate_range_with_budget(&plan, &series, start, end, step, budget)
+            }
+            None => promql::evaluate_with_budget(&plan, &series, end, budget),
+        }?;
+        budget.check()?;
         finish(data)
+    })
+    .await
+}
+
+/// Keep the permit on the worker until it actually stops. The guard stays on
+/// the caller so timeout, client disconnect and task abort all signal it.
+async fn run_worker<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce(&mut ExecutionBudget) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (mut budget, _cancel_on_drop) = ExecutionBudget::cancellable();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        budget.check()?;
+        work(&mut budget)
     })
     .await
     .map_err(|_| ApiError::execution("PromQL worker failed"))?
@@ -939,8 +971,8 @@ async fn load_batches(
         get_records_and_fields_for_authorized_query(&request, &[dataset.to_owned()], tenant)
             .await
             .map_err(|e| ApiError::execution(e.to_string()))?;
-    let batches = batches.unwrap_or_default();
-    admit_batches(batches, row_limit, MAX_BATCH_BYTES)
+    // Admission may compact Arrow buffers. Run it on the cancellable worker.
+    Ok(batches.unwrap_or_default())
 }
 
 /// Enforce PromQL's row and memory admission bounds.
@@ -957,19 +989,27 @@ fn admit_batches(
     mut batches: Vec<RecordBatch>,
     row_limit: usize,
     max_bytes: usize,
+    budget: &ExecutionBudget,
 ) -> Result<Vec<RecordBatch>, ApiError> {
-    if batches.iter().map(RecordBatch::num_rows).sum::<usize>() > row_limit {
+    let mut rows = 0usize;
+    let mut raw_bytes = 0usize;
+    for batch in &batches {
+        budget.check()?;
+        rows = rows.saturating_add(batch.num_rows());
+        raw_bytes = raw_bytes.saturating_add(batch.get_array_memory_size());
+    }
+    if rows > row_limit {
         return Err(ApiError::execution(
             "input sample/series limit exceeded; narrow the query or time range",
         ));
     }
-    let raw_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     if raw_bytes <= max_bytes {
         return Ok(batches);
     }
 
     let mut logical_bytes = 0usize;
     for batch in &batches {
+        budget.check()?;
         logical_bytes = logical_bytes.saturating_add(batch_logical_memory_size(batch));
         if logical_bytes > max_bytes {
             return Err(ApiError::execution(
@@ -979,6 +1019,7 @@ fn admit_batches(
     }
 
     for batch in &mut batches {
+        budget.check()?;
         compact_bloated_view_columns(batch)?;
     }
 
@@ -1754,7 +1795,9 @@ fn group_rows(
     plan: &QueryPlan,
     grouped: &mut GroupedSeries,
     batch: &RecordBatch,
+    budget: &mut ExecutionBudget,
 ) -> Result<(), ApiError> {
+    budget.check()?;
     if batch.num_rows() == 0 {
         return Ok(());
     }
@@ -1770,6 +1813,7 @@ fn group_rows(
     let mut row_labels: Vec<(&str, Cow<'_, str>)> = Vec::with_capacity(label_cols.len());
 
     for row in 0..batch.num_rows() {
+        budget.check()?;
         let name = metric_name
             .as_ref()
             .and_then(|col| col.value_at(row))
@@ -1830,9 +1874,23 @@ fn group_rows(
             timestamp_ms,
             value,
         };
+        budget.charge_state(size_of::<Sample>())?;
         if let Some(idx) = existing_idx {
             grouped.entries[idx].1.push(sample);
         } else {
+            // Repeated Arrow views can expand into many owned label sets.
+            // Charge new series before cloning any borrowed strings.
+            let mut bytes = size_of::<Series>()
+                + size_of::<SeriesBucket>()
+                + size_of::<u64>()
+                + size_of::<(String, String)>()
+                + "__name__".len()
+                + name.len();
+            for (key, value) in &row_labels {
+                bytes =
+                    bytes.saturating_add(size_of::<(String, String)>() + key.len() + value.len());
+            }
+            budget.charge_state(bytes)?;
             let owned = std::mem::take(&mut row_labels);
             grouped.insert(hash, name, owned, sample)?;
         }
@@ -1840,10 +1898,15 @@ fn group_rows(
     Ok(())
 }
 
-fn finish_series(mut grouped: GroupedSeries) -> Result<Vec<Series>, ApiError> {
+fn finish_series(
+    mut grouped: GroupedSeries,
+    budget: &ExecutionBudget,
+) -> Result<Vec<Series>, ApiError> {
+    budget.check()?;
     grouped.entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let mut series = Vec::with_capacity(grouped.entries.len());
     for (labels, mut samples) in grouped.entries {
+        budget.check()?;
         samples.sort_by_key(|sample| sample.timestamp_ms);
         if samples.windows(2).any(|pair| {
             pair[0].timestamp_ms == pair[1].timestamp_ms
@@ -1863,6 +1926,45 @@ fn finish_series(mut grouped: GroupedSeries) -> Result<Vec<Series>, ApiError> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn timeout_cancels_worker_but_keeps_slot_until_exit_and_allows_alerts() {
+        let interactive = Arc::new(Semaphore::new(1));
+        let alerts = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut worker = Box::pin(run_worker(
+            interactive.clone().try_acquire_owned().unwrap(),
+            move |budget| {
+                started_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let result = budget.check();
+                done_tx
+                    .send(matches!(result, Err(promql::PromqlError::Cancelled)))
+                    .unwrap();
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            result = &mut worker => panic!("worker exited early: {result:?}"),
+            started = started_rx => started.unwrap(),
+        }
+        assert!(tokio::time::timeout(Duration::ZERO, worker).await.is_err());
+        assert_eq!(interactive.available_permits(), 0);
+        run_worker(alerts.try_acquire_owned().unwrap(), |budget| {
+            budget.check()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        resume_tx.send(()).unwrap();
+        assert!(done_rx.await.unwrap());
+        let _permit = tokio::time::timeout(Duration::from_secs(5), interactive.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn saturated_preview_admission_preserves_browser_request_capacity() {
@@ -2017,6 +2119,11 @@ mod tests {
             "sum by (host) (up)",
             "rate(requests_total[5m])",
             "vector(1)",
+            "quantile(0.95, up)",
+            r#"count_values("v", up)"#,
+            "quantile_over_time(0.95, up[5m])",
+            "stddev_over_time(up[5m])",
+            "stdvar_over_time(up[5m])",
         ] {
             assert!(validate_alert_expression(query).is_ok(), "{query}");
         }
@@ -2056,11 +2163,12 @@ mod tests {
         plan: &QueryPlan,
         batches: &[RecordBatch],
     ) -> Result<Vec<Series>, ApiError> {
+        let mut budget = ExecutionBudget::default();
         let mut grouped = GroupedSeries::default();
         for batch in batches {
-            group_rows(plan, &mut grouped, batch)?;
+            group_rows(plan, &mut grouped, batch, &mut budget)?;
         }
-        finish_series(grouped)
+        finish_series(grouped, &budget)
     }
 
     fn metric_batch(
@@ -2154,19 +2262,35 @@ mod tests {
         assert_eq!(selectors.len(), 2);
         let gauge = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.0);
         let histogram = metric_batch("hidden", "histogram", None, "2026-01-01T00:00:00Z", 1.0);
-        let names =
-            discover_labels(&[gauge.clone(), histogram], &selectors, Some("__name__")).unwrap();
+        let names = discover_labels(
+            &[gauge.clone(), histogram],
+            &selectors,
+            Some("__name__"),
+            &ExecutionBudget::default(),
+        )
+        .unwrap();
         assert_eq!(names, BTreeSet::from(["up".to_owned()]));
-        let labels = discover_labels(std::slice::from_ref(&gauge), &[], None).unwrap();
+        let labels = discover_labels(
+            std::slice::from_ref(&gauge),
+            &[],
+            None,
+            &ExecutionBudget::default(),
+        )
+        .unwrap();
         assert_eq!(
             labels,
             BTreeSet::from(["__name__".to_owned(), "job".to_owned()])
         );
         let excluded = QueryPlan::parse("up{job=\"other\"}").unwrap();
         assert!(
-            discover_labels(&[gauge], &[excluded], Some("job"))
-                .unwrap()
-                .is_empty()
+            discover_labels(
+                &[gauge],
+                &[excluded],
+                Some("job"),
+                &ExecutionBudget::default()
+            )
+            .unwrap()
+            .is_empty()
         );
         for uri in ["/?match%5B%5D=sum(up)", "/?limit=1&limit=2", "/?unknown=1"] {
             assert!(metadata_parameters(&TestRequest::with_uri(uri).to_http_request()).is_err());
@@ -2362,7 +2486,13 @@ mod tests {
             .flat_map(|l| l.keys().cloned())
             .collect();
         assert_eq!(
-            discover_labels(std::slice::from_ref(&batch), &[], None).unwrap(),
+            discover_labels(
+                std::slice::from_ref(&batch),
+                &[],
+                None,
+                &ExecutionBudget::default()
+            )
+            .unwrap(),
             expected_keys
         );
         let expected_u64_vals: BTreeSet<String> = expected_labels
@@ -2370,7 +2500,7 @@ mod tests {
             .filter_map(|l| l.get("lbl_u64").cloned())
             .collect();
         assert_eq!(
-            discover_labels(&[batch], &[], Some("lbl_u64")).unwrap(),
+            discover_labels(&[batch], &[], Some("lbl_u64"), &ExecutionBudget::default()).unwrap(),
             expected_u64_vals
         );
     }
@@ -2422,7 +2552,8 @@ mod tests {
             raw_shared > TEST_LIMIT,
             "fixture raw size {raw_shared} must exceed test limit {TEST_LIMIT}"
         );
-        let admitted = admit_batches(shared_slices, 1000, TEST_LIMIT).unwrap();
+        let admitted =
+            admit_batches(shared_slices, 1000, TEST_LIMIT, &ExecutionBudget::default()).unwrap();
         assert_eq!(admitted.len(), 20);
         let compacted_bytes: usize = admitted
             .iter()
@@ -2462,7 +2593,13 @@ mod tests {
             .map(RecordBatch::get_array_memory_size)
             .sum();
         assert!(raw_distinct > TEST_LIMIT);
-        let admitted_distinct = admit_batches(distinct_slices, 1000, TEST_LIMIT).unwrap();
+        let admitted_distinct = admit_batches(
+            distinct_slices,
+            1000,
+            TEST_LIMIT,
+            &ExecutionBudget::default(),
+        )
+        .unwrap();
         assert_eq!(admitted_distinct.len(), 8);
         assert!(
             admitted_distinct
@@ -2488,7 +2625,8 @@ mod tests {
                 .sum::<usize>()
                 > TEST_LIMIT
         );
-        let admitted_inline = admit_batches(inline_slices, 1000, TEST_LIMIT).unwrap();
+        let admitted_inline =
+            admit_batches(inline_slices, 1000, TEST_LIMIT, &ExecutionBudget::default()).unwrap();
         assert!(
             admitted_inline
                 .iter()
@@ -2514,7 +2652,15 @@ mod tests {
         let half_b = medium_batch.slice(80, 120);
         let medium_limit = medium_batch.get_array_memory_size() + 24 * 1024;
         assert!(half_a.get_array_memory_size() + half_b.get_array_memory_size() > medium_limit);
-        assert!(admit_batches(vec![half_a, half_b], 1000, medium_limit).is_ok());
+        assert!(
+            admit_batches(
+                vec![half_a, half_b],
+                1000,
+                medium_limit,
+                &ExecutionBudget::default()
+            )
+            .is_ok()
+        );
 
         // 5. Sliced BinaryViewArray also compacts cleanly.
         let bin_vals: Vec<Vec<u8>> = (0..512).map(|_| vec![0xab; 128]).collect();
@@ -2532,7 +2678,7 @@ mod tests {
                 .sum::<usize>()
                 > TEST_LIMIT
         );
-        assert!(admit_batches(bin_slices, 1000, TEST_LIMIT).is_ok());
+        assert!(admit_batches(bin_slices, 1000, TEST_LIMIT, &ExecutionBudget::default()).is_ok());
 
         // 6. Genuinely oversized StringViewArray is still rejected.
         let oversized_vals: Vec<String> = (0..1024)
@@ -2543,13 +2689,25 @@ mod tests {
             Arc::new(StringViewArray::from(oversized_vals)) as ArrayRef,
         )])
         .unwrap();
-        let err = admit_batches(vec![oversized_batch], 10_000, TEST_LIMIT).unwrap_err();
+        let err = admit_batches(
+            vec![oversized_batch],
+            10_000,
+            TEST_LIMIT,
+            &ExecutionBudget::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
 
         // 7. Duplicate-view amplification (many slices referencing the same buffer
         //    so logical bytes exceed the limit) is still rejected.
         let repeated_slices: Vec<RecordBatch> = (0..8).map(|_| medium_batch.clone()).collect();
-        let err = admit_batches(repeated_slices, 10_000, TEST_LIMIT).unwrap_err();
+        let err = admit_batches(
+            repeated_slices,
+            10_000,
+            TEST_LIMIT,
+            &ExecutionBudget::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
     }
 
@@ -2611,9 +2769,10 @@ mod tests {
 
         // Gauge instant & range evaluation across live -> stale -> live
         let gauge_plan = QueryPlan::parse("cpu_usage").unwrap();
+        let mut budget = ExecutionBudget::default();
         let mut grouped = GroupedSeries::default();
-        group_rows(&gauge_plan, &mut grouped, &batch).unwrap();
-        let series = finish_series(grouped).unwrap();
+        group_rows(&gauge_plan, &mut grouped, &batch, &mut budget).unwrap();
+        let series = finish_series(grouped, &budget).unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].samples.len(), 3);
         assert_eq!(series[0].samples[1].value.to_bits(), promql::STALE_NAN_BITS);
@@ -2671,8 +2830,8 @@ mod tests {
         // Cumulative sum with NO_RECORDED_VALUE flag also produces STALE_NAN_BITS cleanly
         let sum_plan = QueryPlan::parse("http_requests_total").unwrap();
         let mut sum_grouped = GroupedSeries::default();
-        group_rows(&sum_plan, &mut sum_grouped, &batch).unwrap();
-        let sum_series = finish_series(sum_grouped).unwrap();
+        group_rows(&sum_plan, &mut sum_grouped, &batch, &mut budget).unwrap();
+        let sum_series = finish_series(sum_grouped, &budget).unwrap();
         assert_eq!(sum_series.len(), 1);
         assert_eq!(
             sum_series[0].samples[1].value.to_bits(),
