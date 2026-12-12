@@ -82,6 +82,15 @@ For optional multi-process ranking on Unix, build `cargo build --release -p pars
 
 With workers configured, the server sends complete numeric series for supported `topk(k, sum by (...) (rate(metric[window])))` queries. It retains dataset access and labels, merges partial sums at each timestamp and then ranks globally. A failed worker fails that query. Leave the setting unset for in-process evaluation.
 
+To replay 24 hours of synthetic OTLP histograms on Linux with two local workers, use Python 3.10+ and the default jemalloc build.
+
+```sh
+cargo build --locked -p parseable -p parseable-promql --bins
+python3 scripts/test-promql-replay.py target/debug/parseable target/debug/parseable-promql-worker --repeats 100
+```
+
+The replay checks every 30-second step over 1, 2, 6 and 24 hours, then stops one worker to verify failure handling. It reports loopback HTTP p50 and p99, process peak RSS (VmHWM in KiB for the server followed by each worker), and maximum allocated bytes per query on the coordinator evaluation thread. RSS includes ingestion. Allocation counts exclude SQL execution on other threads, HTTP serialization and workers.
+
 For production deployments, refer to the [installation guide ↗︎](https://www.parseable.com/docs/self-hosted/installation) for best practices and hardening tips.
 
 > [!TIP]
