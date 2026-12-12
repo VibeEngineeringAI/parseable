@@ -128,7 +128,7 @@ class TestPerfLintRules(unittest.TestCase):
             }
         }
         """
-        self.assertEqual(_rules_for("src/otel/logs.rs", bad), ["hot-loop-alloc"] * 5)
+        self.assertEqual(_rules_for("crates/parseable-otel/src/logs.rs", bad), ["hot-loop-alloc"] * 5)
         # Same code outside hot module should NOT fire hot-loop-alloc
         self.assertEqual(_rules_for("src/handlers/http/about.rs", bad), [])
 
@@ -142,7 +142,7 @@ class TestPerfLintRules(unittest.TestCase):
             }
         }
         """
-        self.assertEqual(_rules_for("src/otel/logs.rs", impl_not_loop), [])
+        self.assertEqual(_rules_for("crates/parseable-otel/src/logs.rs", impl_not_loop), [])
 
     # 5. inline-error-format
     def test_inline_error_format(self) -> None:
@@ -313,7 +313,7 @@ class TestPerfLintRules(unittest.TestCase):
         }
         """
         self.assertEqual(
-            _rules_for("src/parseable/staging/mod.rs", bad_opt_and_bools),
+            _rules_for("crates/parseable-staging/src/lib.rs", bad_opt_and_bools),
             ["layout-niche-or-repr-c", "layout-niche-or-repr-c"],
         )
 
@@ -325,7 +325,7 @@ class TestPerfLintRules(unittest.TestCase):
         }
         """
         self.assertEqual(
-            _rules_for("src/parseable/staging/mod.rs", bad_repr_c),
+            _rules_for("crates/parseable-staging/src/lib.rs", bad_repr_c),
             ["layout-niche-or-repr-c"],
         )
 
@@ -339,11 +339,36 @@ class TestPerfLintRules(unittest.TestCase):
             flag_b: bool,
         }
         """
-        self.assertEqual(_rules_for("src/parseable/staging/mod.rs", good), [])
+        self.assertEqual(_rules_for("crates/parseable-staging/src/lib.rs", good), [])
         self.assertEqual(_rules_for("src/handlers/http/about.rs", bad_repr_c), [])
 
 
 class TestPerfLintInfrastructure(unittest.TestCase):
+    def test_hot_module_paths(self) -> None:
+        src = "use std::collections::HashMap;"
+        for module in (
+            "crates/parseable-otel/src",
+            "crates/parseable-json/src",
+            "crates/parseable-staging/src",
+            "crates/parseable-event-format/src",
+            "crates/parseable-connectors/src/kafka",
+            "crates/parseable-query-core/src",
+            "src/event",
+            "src/parseable/streams",
+            "src/query",
+            "src/storage",
+            "src/metastore",
+            "src/connectors/kafka",
+        ):
+            for path in (f"{module}.rs", f"{module}/nested/item.rs"):
+                with self.subTest(path=path):
+                    self.assertEqual(_rules_for(path, src), ["std-hashmap-hot"])
+
+        for module in ("src/otel", "src/utils/json", "src/parseable/staging", "src/query_data"):
+            for path in (f"{module}.rs", f"{module}/item.rs"):
+                with self.subTest(path=path):
+                    self.assertEqual(_rules_for(path, src), [])
+
     def test_comment_string_and_lifetime_immunity(self) -> None:
         src = r'''
         // v.remove(0); std::thread::spawn(|| {});
@@ -357,7 +382,7 @@ class TestPerfLintInfrastructure(unittest.TestCase):
             s
         }
         '''
-        self.assertEqual(_rules_for("src/otel/mod.rs", src), [])
+        self.assertEqual(_rules_for("crates/parseable-otel/src/lib.rs", src), [])
 
     def test_cfg_test_exclusion_including_mid_file(self) -> None:
         src = """
@@ -398,7 +423,7 @@ class TestPerfLintInfrastructure(unittest.TestCase):
             "src/foo_test.rs",
             "src/foo_props.rs",
             "src/promql/tests.rs",
-            "src/utils/json/track_e.rs",
+            "crates/parseable-json/src/track_e.rs",
             "src/test_alloc.rs",
             "src/test_http.rs",
             "tests/integration.rs",
@@ -429,6 +454,36 @@ class TestPerfLintInfrastructure(unittest.TestCase):
             ("vec-front-shift", 9),
             ("vec-front-shift", 12),
             ("vec-front-shift", 15),
+        ])
+
+    def test_perf_allow_after_string_with_embedded_directive(self) -> None:
+        for literal in (
+            r'"\" // PERF-ALLOW(vec-front-shift): fake"',
+            'r##""# // PERF-ALLOW(vec-front-shift): fake"##',
+        ):
+            for trailing, expected in (
+                ("", ["vec-front-shift"]),
+                (" // PERF-ALLOW(vec-front-shift):", ["vec-front-shift"]),
+                (" // PERF-ALLOW(vec-front-shift): bounded tiny vec", []),
+            ):
+                with self.subTest(literal=literal, trailing=trailing):
+                    src = f"fn f(v: &mut Vec<&str>) {{\n    v.insert(0, {literal});{trailing}\n}}"
+                    self.assertEqual(_rules_for("src/app.rs", src), expected)
+
+    def test_perf_allow_requires_its_own_line_comment_reason(self) -> None:
+        src = """
+        /* PERF-ALLOW(std-hashmap-hot): example */
+        use std::collections::HashMap;
+        // Example: PERF-ALLOW(std-hashmap-hot): documented syntax
+        use std::collections::HashSet;
+        // PERF-ALLOW(std-hashmap-hot):  // PERF-ALLOW(tokio-sync-lock): async guard
+        type Cache = tokio::sync::Mutex<std::collections::HashSet<u32>>;
+        """
+        findings = perf_lint.lint_source("crates/parseable-json/src/lib.rs", src)
+        self.assertEqual([(f.rule, f.line) for f in findings], [
+            ("std-hashmap-hot", 3),
+            ("std-hashmap-hot", 5),
+            ("std-hashmap-hot", 7),
         ])
 
     def test_cli_exit_codes_strict_json_and_list_rules(self) -> None:
@@ -586,7 +641,7 @@ class TestPerfLintInfrastructure(unittest.TestCase):
             v.remove(0);
         }
         """
-        findings = perf_lint.lint_source("src/otel/mod.rs", src)
+        findings = perf_lint.lint_source("crates/parseable-otel/src/lib.rs", src)
         # Lines 5-8 should have 0 findings; lines 14 and 17 must both still be flagged!
         self.assertEqual(
             [(f.rule, f.line) for f in findings],
