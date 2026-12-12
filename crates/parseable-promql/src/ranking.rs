@@ -13,31 +13,31 @@ fn compare(a: f64, b: f64) -> Ordering {
         .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
-struct Candidate {
-    key: f64,
-    position: usize,
-    point: EvalSample,
+pub(super) struct Candidate<T = EvalSample> {
+    pub(super) key: f64,
+    pub(super) position: usize,
+    pub(super) point: T,
 }
 
-impl Ord for Candidate {
+impl<T> Ord for Candidate<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         compare(self.key, other.key).then_with(|| self.position.cmp(&other.position))
     }
 }
 
-impl PartialOrd for Candidate {
+impl<T> PartialOrd for Candidate<T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for Candidate {
+impl<T> PartialEq for Candidate<T> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
-impl Eq for Candidate {}
+impl<T> Eq for Candidate<T> {}
 
 impl Context<'_> {
     pub(super) fn charge_ordering(&mut self, len: usize, width: usize) -> Result<(), PromqlError> {

@@ -30,6 +30,7 @@ impl Drop for CancelOnDrop {
 pub struct ExecutionBudget {
     cancelled: Option<Arc<AtomicBool>>,
     state: usize,
+    peak: usize,
     scratch: usize,
     output: usize,
 }
@@ -78,8 +79,26 @@ impl ExecutionBudget {
         self.check_state()
     }
 
-    fn check_state(&self) -> Result<(), PromqlError> {
-        if self.state.saturating_add(self.scratch) > MAX_STATE_BYTES {
+    pub fn peak_state_bytes(&self) -> usize {
+        self.peak
+    }
+
+    pub(super) fn release(&mut self, bytes: usize) -> Result<(), PromqlError> {
+        self.state = self
+            .state
+            .checked_sub(bytes)
+            .ok_or_else(|| super::evaluation("inconsistent rolling input budget"))?;
+        Ok(())
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        MAX_STATE_BYTES.saturating_sub(self.state.saturating_add(self.scratch))
+    }
+
+    fn check_state(&mut self) -> Result<(), PromqlError> {
+        let live = self.state.saturating_add(self.scratch);
+        self.peak = self.peak.max(live);
+        if live > MAX_STATE_BYTES {
             return Err(limit("working state exceeds 64 MiB"));
         }
         Ok(())

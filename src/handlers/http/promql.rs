@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
+use std::io::{self, Read, Seek, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,11 @@ use arrow_array::{
 use arrow_json::writer::{EncoderOptions, NullableEncoder, make_encoder};
 use arrow_schema::{DataType, FieldRef, TimeUnit};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::{
+    SendableRecordBatchStream,
+    disk_manager::DiskManager,
+    spill_file::{SpillFile, SpillWriter},
+};
 use futures::StreamExt;
 use once_cell::sync::Lazy;
 use serde_json::{Number, Value, json};
@@ -380,7 +385,7 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
         let body = run_scan(
             permit,
             stream,
-            promql::MAX_SERIES,
+            ScanLimits::new(promql::MAX_SERIES, promql::MAX_SCAN_BYTES),
             move |batches, budget| {
                 let values = discover_label_stream(batches, &selectors, name.as_deref(), budget)?;
                 let truncated = limit > 0 && values.len() > limit;
@@ -671,15 +676,34 @@ async fn execute_query<T: Send + 'static>(
     run_scan(
         permit,
         stream,
-        promql::MAX_INPUT_SAMPLES,
+        ScanLimits::query(&plan),
         move |batches, budget| {
-            let series = read_series(&plan, batches, budget)?;
-            let data = match step {
-                Some(step) => {
-                    promql::evaluate_range_with_budget(&plan, &series, start, end, step, budget)
+            let data = if let Some(rolling) = plan.rolling() {
+                let mut grouped = GroupedSeries {
+                    rolling: Some(promql::RollingInput::new(|| {
+                        let runtime = crate::query::QUERY_SESSION.get_ctx().runtime_env();
+                        QuerySpill::create(&runtime.disk_manager)
+                    })),
+                    ..Default::default()
+                };
+                for batch in batches {
+                    group_rows(&plan, &mut grouped, &batch?, budget)?;
                 }
-                None => promql::evaluate_with_budget(&plan, &series, end, budget),
-            }?;
+                let labels = grouped
+                    .entries
+                    .into_iter()
+                    .map(|(labels, _)| labels)
+                    .collect();
+                rolling.evaluate(grouped.rolling.unwrap(), labels, start, end, step, budget)?
+            } else {
+                let series = read_series(&plan, batches, budget)?;
+                match step {
+                    Some(step) => {
+                        promql::evaluate_range_with_budget(&plan, &series, start, end, step, budget)
+                    }
+                    None => promql::evaluate_with_budget(&plan, &series, end, budget),
+                }?
+            };
             budget.check()?;
             finish(data)
         },
@@ -693,7 +717,7 @@ async fn execute_query<T: Send + 'static>(
 async fn run_scan<T: Send + 'static>(
     permit: tokio::sync::OwnedSemaphorePermit,
     stream: Option<SendableRecordBatchStream>,
-    row_limit: usize,
+    limits: ScanLimits,
     work: impl FnOnce(Scan, &mut ExecutionBudget) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let (tx, rx) = mpsc::channel(1);
@@ -711,10 +735,7 @@ async fn run_scan<T: Send + 'static>(
         Ok(())
     };
     let consumer = run_worker(permit, move |budget| {
-        let scan = Scan {
-            rx,
-            limits: ScanLimits::new(row_limit, promql::MAX_SCAN_BYTES),
-        };
+        let scan = Scan { rx, limits };
         work(scan, budget)
     });
     let (_, result) = tokio::try_join!(producer, consumer)?;
@@ -1019,7 +1040,7 @@ async fn load_batches(
                 ],
             ),
             String::new(),
-            promql::MAX_INPUT_SAMPLES,
+            ScanLimits::query(plan).rows_left,
         )
     };
     let query = format!(
@@ -1080,6 +1101,20 @@ struct ScanLimits {
 }
 
 impl ScanLimits {
+    fn query(plan: &QueryPlan) -> Self {
+        if plan.rolling().is_some() {
+            // The external sort releases batches as it consumes them. Bound
+            // cumulative scan work separately from the live Arrow batch.
+            Self {
+                rows_left: promql::MAX_ROLLING_SAMPLES,
+                bytes_left: promql::MAX_SCAN_BYTES.saturating_mul(512),
+                max_bytes: promql::MAX_SCAN_BYTES,
+            }
+        } else {
+            Self::new(promql::MAX_INPUT_SAMPLES, promql::MAX_SCAN_BYTES)
+        }
+    }
+
     fn new(rows: usize, bytes: usize) -> Self {
         Self {
             rows_left: rows,
@@ -1103,10 +1138,12 @@ impl ScanLimits {
             })?;
         let oversized = || ApiError::execution("input data exceeds 64 MiB; narrow the query");
         let logical_bytes = batch_logical_memory_size(batch);
-        self.bytes_left = self
-            .bytes_left
-            .checked_sub(logical_bytes)
-            .ok_or_else(oversized)?;
+        if logical_bytes > self.max_bytes {
+            return Err(oversized());
+        }
+        self.bytes_left = self.bytes_left.checked_sub(logical_bytes).ok_or_else(|| {
+            ApiError::execution("cumulative scan byte limit exceeded; narrow the query")
+        })?;
         let raw = batch.get_array_memory_size();
         if raw > self.max_bytes || (raw > 4096 && raw > logical_bytes.saturating_mul(2)) {
             compact_bloated_view_columns(batch)?;
@@ -1779,11 +1816,54 @@ enum SeriesBucket {
     Many(Vec<usize>),
 }
 
+// Keep the DataFusion file guard alive through the last merge read. Writes
+// go through its quota-accounting writer, including on cancellation paths.
+struct QuerySpill {
+    writer: Box<dyn SpillWriter>,
+    reader: std::fs::File,
+    _guard: Arc<dyn SpillFile>,
+}
+
+impl QuerySpill {
+    fn create(manager: &Arc<DiskManager>) -> io::Result<Box<dyn promql::Spill>> {
+        let file = manager
+            .create_tmp_file("ordering PromQL samples")
+            .map_err(io::Error::other)?;
+        let reader = std::fs::File::open(
+            file.path()
+                .ok_or_else(|| io::Error::other("expected local spill storage"))?,
+        )?;
+        let writer = file.open_writer().map_err(io::Error::other)?;
+        Ok(Box::new(Self {
+            writer,
+            reader,
+            _guard: file,
+        }))
+    }
+}
+
+impl Write for QuerySpill {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl promql::Spill for QuerySpill {
+    fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.reader.seek(io::SeekFrom::Start(offset))?;
+        self.reader.read_exact(dst)
+    }
+}
+
 /// Groups Arrow rows into Prometheus series by hashing borrowed `(key, value)`
 /// label pairs, avoiding per-row `BTreeMap` and `String` allocations on repeat
 /// rows and unmatched rows.
 #[derive(Default)]
 struct GroupedSeries {
+    rolling: Option<promql::RollingInput>,
     entries: Vec<(Labels, Vec<Sample>)>,
     by_hash: rustc_hash::FxHashMap<u64, SeriesBucket>,
 }
@@ -1813,8 +1893,7 @@ impl GroupedSeries {
         hash: u64,
         metric_name: &str,
         sorted_labels: Vec<(&str, Cow<'_, str>)>,
-        sample: Sample,
-    ) -> Result<(), ApiError> {
+    ) -> Result<usize, ApiError> {
         if self.entries.len() >= promql::MAX_SERIES {
             return Err(ApiError::execution("series limit exceeded"));
         }
@@ -1824,7 +1903,7 @@ impl GroupedSeries {
         }
         labels.insert("__name__".to_owned(), metric_name.to_owned());
         let idx = self.entries.len();
-        self.entries.push((labels, vec![sample]));
+        self.entries.push((labels, Vec::new()));
         match self.by_hash.entry(hash) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(SeriesBucket::One(idx));
@@ -1837,7 +1916,7 @@ impl GroupedSeries {
                 SeriesBucket::Many(vec) => vec.push(idx),
             },
         }
-        Ok(())
+        Ok(idx)
     }
 }
 
@@ -1976,9 +2055,8 @@ fn group_rows(
             timestamp_ms,
             value,
         };
-        budget.charge_state(size_of::<Sample>())?;
-        if let Some(idx) = existing_idx {
-            grouped.entries[idx].1.push(sample);
+        let idx = if let Some(idx) = existing_idx {
+            idx
         } else {
             // Repeated Arrow views can expand into many owned label sets.
             // Charge new series before cloning any borrowed strings.
@@ -1994,7 +2072,13 @@ fn group_rows(
             }
             budget.charge_state(bytes)?;
             let owned = std::mem::take(&mut row_labels);
-            grouped.insert(hash, name, owned, sample)?;
+            grouped.insert(hash, name, owned)?
+        };
+        if let Some(input) = &mut grouped.rolling {
+            input.push(idx, sample, budget)?;
+        } else {
+            budget.charge_state(size_of::<Sample>())?;
+            grouped.entries[idx].1.push(sample);
         }
     }
     Ok(())
@@ -2328,6 +2412,73 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn rolling_limits_keep_other_plans_and_individual_batches_bounded() {
+        let query = |expr| ScanLimits::query(&QueryPlan::parse(expr).unwrap());
+        let rolling = query("topk(5,sum by (bucket)(rate(requests[15s])))");
+        assert_eq!(rolling.rows_left, promql::MAX_ROLLING_SAMPLES);
+        assert!(rolling.bytes_left > promql::MAX_SCAN_BYTES);
+        assert_eq!(rolling.max_bytes, promql::MAX_SCAN_BYTES);
+        for expr in [
+            "requests",
+            "increase(requests[15s])",
+            "rate(requests[15s]) + 1",
+            "rate({__name__=~\".+\"}[15s])",
+            "topk by (job) (5, rate(requests[15s]))",
+        ] {
+            let ordinary = query(expr);
+            assert_eq!(ordinary.rows_left, promql::MAX_INPUT_SAMPLES);
+            assert_eq!(ordinary.bytes_left, promql::MAX_SCAN_BYTES);
+        }
+    }
+
+    #[test]
+    fn rolling_spill_obeys_datafusion_quota_and_releases_file_on_cancel() {
+        let manager = Arc::new(
+            DiskManager::builder()
+                .with_max_temp_directory_size(16 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        );
+        let disk = manager.clone();
+        let (mut budget, cancel) = ExecutionBudget::cancellable();
+        let mut input = promql::RollingInput::new(move || QuerySpill::create(&disk));
+        for timestamp_ms in 0..=1_048_576 {
+            input
+                .push(
+                    0,
+                    Sample {
+                        timestamp_ms,
+                        value: timestamp_ms as f64,
+                    },
+                    &mut budget,
+                )
+                .unwrap();
+        }
+        assert_eq!(manager.used_disk_space(), input.spilled_bytes());
+        assert_eq!(manager.spilling_progress().active_files_count, 1);
+        {
+            let mut other = QuerySpill::create(&manager).unwrap();
+            assert!(other.write_all(&[1]).is_err());
+        }
+        drop(cancel);
+        let plan = QueryPlan::parse("rate(requests[1m])").unwrap();
+        let result = plan.rolling().unwrap().evaluate(
+            input,
+            vec![Labels::from([("__name__".into(), "requests".into())])],
+            0,
+            1_048_576,
+            None,
+            &mut budget,
+        );
+        assert!(matches!(result, Err(promql::PromqlError::Cancelled)));
+        assert_eq!(manager.used_disk_space(), 0);
+        assert_eq!(manager.spilling_progress().active_files_count, 0);
+        for dir in manager.temp_dir_paths() {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        }
+    }
+
     #[tokio::test]
     async fn streamed_groups_recheck_matchers_and_resolve_cross_batch_duplicates() {
         let first = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.);
@@ -2337,10 +2488,15 @@ mod tests {
         let scan = |batches: Vec<RecordBatch>, limit| {
             let stream = test_stream(futures::stream::iter(batches.into_iter().map(Ok)));
             let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-            run_scan(permit, stream, limit, |batches, budget| {
-                let plan = QueryPlan::parse(r#"{__name__=~"u[p]",job!="other"}"#).unwrap();
-                read_series(&plan, batches, budget)
-            })
+            run_scan(
+                permit,
+                stream,
+                ScanLimits::new(limit, promql::MAX_SCAN_BYTES),
+                |batches, budget| {
+                    let plan = QueryPlan::parse(r#"{__name__=~"u[p]",job!="other"}"#).unwrap();
+                    read_series(&plan, batches, budget)
+                },
+            )
         };
         let rows = scan(vec![last, first.clone(), ignored, first.clone()], 4)
             .await
@@ -2375,7 +2531,7 @@ mod tests {
         let result: Result<(), _> = run_scan(
             workers.clone().acquire_owned().await.unwrap(),
             stream,
-            2,
+            ScanLimits::new(2, promql::MAX_SCAN_BYTES),
             drain,
         )
         .await;
@@ -2389,7 +2545,7 @@ mod tests {
         let mut task = Box::pin(run_scan(
             workers.clone().acquire_owned().await.unwrap(),
             test_stream(pending),
-            2,
+            ScanLimits::new(2, promql::MAX_SCAN_BYTES),
             drain,
         ));
         tokio::select! {
@@ -2418,7 +2574,7 @@ mod tests {
         let mut scan = Box::pin(run_scan(
             permit,
             test_stream(source),
-            2,
+            ScanLimits::new(2, promql::MAX_SCAN_BYTES),
             move |batches, _| {
                 started.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2978,7 +3134,10 @@ mod tests {
             &ExecutionBudget::default(),
         )
         .unwrap_err();
-        assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
+        assert_eq!(
+            err.message,
+            "cumulative scan byte limit exceeded; narrow the query"
+        );
     }
 
     #[test]

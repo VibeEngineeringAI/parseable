@@ -20,11 +20,15 @@ use thiserror::Error;
 
 mod budget;
 mod ranking;
+mod rolling;
+mod spill;
 mod statistics;
 mod time;
 
 use budget::label_bytes;
 pub use budget::{CancelOnDrop, ExecutionBudget, MAX_SCAN_BYTES};
+pub use rolling::{MAX_ROLLING_SAMPLES, RollingPlan};
+pub use spill::{RollingInput, Spill};
 
 // promql-parser owns the argument and result types. Keep the supported subset
 // explicit and check the editor's capability list against it in the crate tests.
@@ -607,20 +611,7 @@ pub fn evaluate_range_with_budget(
     step_ms: i64,
     budget: &mut ExecutionBudget,
 ) -> Result<QueryValue, PromqlError> {
-    if step_ms <= 0 || end_ms < start_ms {
-        return Err(PromqlError::Invalid(
-            "step must be positive and end must not precede start".into(),
-        ));
-    }
-    let span = end_ms
-        .checked_sub(start_ms)
-        .ok_or_else(|| limit("query time span overflows"))?;
-    let steps = (span / step_ms)
-        .checked_add(1)
-        .ok_or_else(|| limit("evaluation step count overflows"))?;
-    if steps > MAX_STEPS as i64 {
-        return Err(limit("more than 11000 evaluation steps"));
-    }
+    let steps = step_count(start_ms, end_ms, step_ms)?;
     if matches!(
         plan.expr.value_type(),
         promql_parser::parser::value::ValueType::Matrix
@@ -730,13 +721,15 @@ struct Context<'a> {
     stripped_labels: Vec<Option<Arc<Labels>>>,
 }
 
-fn input_label_work(series: &[Series]) -> usize {
-    series.iter().fold(series.len(), |total, series| {
-        series.labels.iter().fold(total, |cost, (name, value)| {
-            cost.saturating_add(name.len())
-                .saturating_add(value.len())
-                .saturating_add(16)
-        })
+fn input_label_work<'a>(series: impl Iterator<Item = &'a Labels>) -> usize {
+    series.fold(0usize, |total, labels| {
+        labels
+            .iter()
+            .fold(total.saturating_add(1), |cost, (name, value)| {
+                cost.saturating_add(name.len())
+                    .saturating_add(value.len())
+                    .saturating_add(16)
+            })
     })
 }
 
@@ -750,7 +743,7 @@ impl<'a> Context<'a> {
     ) -> Result<Self, PromqlError> {
         budget.begin_evaluation(series)?;
         budget.charge_state(series.len() * 2 * size_of::<Option<Arc<Labels>>>())?;
-        let label_work = input_label_work(series);
+        let label_work = input_label_work(series.iter().map(|s| &s.labels));
 
         let mut ctx = Self {
             budget,
@@ -1543,10 +1536,31 @@ fn extrapolated_change(
             }
         }
     }
+    Some(extrapolate(
+        first,
+        last,
+        samples.len(),
+        delta,
+        (timestamp_ms - range_ms, timestamp_ms),
+        counter,
+        rate,
+    ))
+}
+
+fn extrapolate(
+    first: &Sample,
+    last: &Sample,
+    count: usize,
+    delta: f64,
+    (start, timestamp_ms): (i64, i64),
+    counter: bool,
+    rate: bool,
+) -> f64 {
+    let range_ms = timestamp_ms - start;
     let interval = (last.timestamp_ms - first.timestamp_ms) as f64 / 1000.0;
-    let average = interval / (samples.len() - 1) as f64;
+    let average = interval / (count - 1) as f64;
     let threshold = average * 1.1;
-    let mut to_start = (first.timestamp_ms - (timestamp_ms - range_ms)) as f64 / 1000.0;
+    let mut to_start = (first.timestamp_ms - start) as f64 / 1000.0;
     let mut to_end = (timestamp_ms - last.timestamp_ms) as f64 / 1000.0;
     if to_start >= threshold {
         to_start = average / 2.0;
@@ -1561,7 +1575,25 @@ fn extrapolated_change(
     if rate {
         factor /= range_ms as f64 / 1000.0;
     }
-    Some(delta * factor)
+    delta * factor
+}
+
+fn step_count(start_ms: i64, end_ms: i64, step_ms: i64) -> Result<i64, PromqlError> {
+    if step_ms <= 0 || end_ms < start_ms {
+        return Err(PromqlError::Invalid(
+            "step must be positive and end must not precede start".into(),
+        ));
+    }
+    let span = end_ms
+        .checked_sub(start_ms)
+        .ok_or_else(|| limit("query time span overflows"))?;
+    let steps = (span / step_ms)
+        .checked_add(1)
+        .ok_or_else(|| limit("evaluation step count overflows"))?;
+    if steps > MAX_STEPS as i64 {
+        return Err(limit("more than 11000 evaluation steps"));
+    }
+    Ok(steps)
 }
 
 #[cfg(test)]
