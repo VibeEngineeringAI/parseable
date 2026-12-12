@@ -182,6 +182,11 @@ impl RollingInput {
         Ok(())
     }
 
+    pub(super) fn series_len(&self, id: usize) -> usize {
+        let series = &self.series[id];
+        series.samples.len() + series.runs.iter().map(|run| run.remaining).sum::<usize>()
+    }
+
     pub(super) fn drain_series(
         &mut self,
         id: usize,

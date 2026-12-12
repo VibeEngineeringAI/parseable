@@ -76,6 +76,10 @@ Access the UI at http://localhost:8000. Log in with the default credentials `adm
 
 Source builds of this fork include a [community PromQL query API](docs/promql.md) for OTLP metrics, with instant and range queries and no Enterprise dependency. See the guide for the supported language subset and limits.
 
+For optional multi-process ranking on Unix, build `cargo build --release -p parseable-promql --bin parseable-promql-worker`. Start one worker per private absolute socket path, for example `target/release/parseable-promql-worker /run/parseable/rates-1.sock`. Use a directory restricted to the service account. Set `P_PROMQL_WORKER_SOCKETS` on the query server to a comma-separated list of up to eight such paths. For remote workers, use a trusted encrypted Unix socket forward. The worker also accepts `--stdio` for a single supervised connection.
+
+With workers configured, the server sends complete numeric series for supported `topk(k, sum by (...) (rate(metric[window])))` queries. It retains dataset access and labels, merges partial sums at each timestamp and then ranks globally. A failed worker fails that query. Leave the setting unset for in-process evaluation.
+
 For production deployments, refer to the [installation guide ↗︎](https://www.parseable.com/docs/self-hosted/installation) for best practices and hardening tips.
 
 > [!TIP]

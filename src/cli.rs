@@ -348,6 +348,15 @@ pub struct Options {
     )]
     pub promql_max_ingest_delay: u64,
 
+    #[cfg(unix)]
+    #[arg(
+        long,
+        env = "P_PROMQL_WORKER_SOCKETS",
+        value_delimiter = ',',
+        help = "Private Unix socket paths for up to eight PromQL rate workers. Empty uses the in-process evaluator."
+    )]
+    pub promql_worker_sockets: Vec<PathBuf>,
+
     // TLS/Security
     #[arg(
         long,

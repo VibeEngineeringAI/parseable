@@ -94,6 +94,7 @@ pub struct ApiError {
 impl From<promql::PromqlError> for ApiError {
     fn from(error: promql::PromqlError) -> Self {
         match error {
+            promql::PromqlError::Worker => Self::unavailable("unavailable", &error.to_string()),
             promql::PromqlError::Cancelled => {
                 Self::unavailable("canceled", "PromQL query canceled")
             }
@@ -647,6 +648,47 @@ pub(crate) async fn dashboard_query(
     .map_err(|_| ApiError::unavailable("timeout", "PromQL query timed out"))?
 }
 
+// Connect only after the authorized scan. Socket paths are server settings,
+// never part of a query. The blocking consumer holds its admission permit
+// until the last worker reply or error.
+#[cfg(unix)]
+fn rank_workers(
+    paths: &[std::path::PathBuf],
+    budget: &ExecutionBudget,
+) -> Result<Vec<promql::RankWorker>, promql::PromqlError> {
+    use promql::PromqlError::Worker;
+    if paths.len() > promql::MAX_RANK_WORKERS {
+        return Err(Worker);
+    }
+    let timeout = Duration::from_secs(2);
+    paths
+        .iter()
+        .map(|path| {
+            budget.check()?;
+            if !path.is_absolute() {
+                return Err(Worker);
+            }
+            let stream = tokio::runtime::Handle::current()
+                .block_on(async {
+                    tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path)).await
+                })
+                .map_err(|_| Worker)?
+                .map_err(|_| Worker)?
+                .into_std()
+                .map_err(|_| Worker)?;
+            stream.set_nonblocking(false).map_err(|_| Worker)?;
+            stream.set_read_timeout(Some(timeout)).map_err(|_| Worker)?;
+            stream
+                .set_write_timeout(Some(timeout))
+                .map_err(|_| Worker)?;
+            Ok(promql::RankWorker::new(
+                stream.try_clone().map_err(|_| Worker)?,
+                stream,
+            ))
+        })
+        .collect()
+}
+
 /// Shared storage/evaluation worker. Callers authorize the concrete dataset,
 /// bound admission and apply a deadline before entering this service.
 #[allow(clippy::too_many_arguments)]
@@ -694,7 +736,25 @@ async fn execute_query<T: Send + 'static>(
                     .into_iter()
                     .map(|(labels, _)| labels)
                     .collect();
-                rolling.evaluate(grouped.rolling.unwrap(), labels, start, end, step, budget)?
+                #[cfg(unix)]
+                let mut workers = if rolling.supports_workers() {
+                    rank_workers(&PARSEABLE.options.promql_worker_sockets, budget)?
+                } else {
+                    Vec::new()
+                };
+                #[cfg(not(unix))]
+                let mut workers = Vec::new();
+                let result = rolling.evaluate_with_workers(
+                    grouped.rolling.unwrap(),
+                    labels,
+                    (start, end, step),
+                    budget,
+                    &mut workers,
+                )?;
+                for (worker, connection) in workers.iter().enumerate() {
+                    tracing::debug!(worker,stats=?connection.stats(),"PromQL partial sums merged");
+                }
+                result
             } else {
                 let series = read_series(&plan, batches, budget)?;
                 match step {

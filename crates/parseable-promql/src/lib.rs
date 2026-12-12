@@ -27,7 +27,10 @@ mod time;
 
 use budget::label_bytes;
 pub use budget::{CancelOnDrop, ExecutionBudget, MAX_SCAN_BYTES};
-pub use rolling::{MAX_ROLLING_SAMPLES, RollingPlan};
+pub use rolling::{
+    MAX_ROLLING_SAMPLES, RollingPlan,
+    distributed::{MAX_RANK_WORKERS, RankWorker, WorkerStats, serve_rank_worker},
+};
 pub use spill::{RollingInput, Spill};
 
 // promql-parser owns the argument and result types. Keep the supported subset
@@ -155,6 +158,8 @@ impl Selector {
 
 #[derive(Debug, Error)]
 pub enum PromqlError {
+    #[error("PromQL ranking worker failed or returned incomplete data")]
+    Worker,
     #[error("PromQL query cancelled")]
     Cancelled,
     #[error("invalid PromQL: {0}")]

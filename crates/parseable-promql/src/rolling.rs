@@ -9,6 +9,9 @@ use super::{
     matrix_selector, parser::AggregateExpr, ranking::Candidate, step_count,
 };
 
+pub(super) mod distributed;
+use distributed::RankWorker;
+
 pub const MAX_ROLLING_SAMPLES: usize = 100_000_000;
 
 /// Only a single named metric can drop __name__ without producing collisions.
@@ -85,13 +88,35 @@ impl RollingPlan<'_> {
     /// so compensating additions and ranking ties are independent of scan order.
     pub fn evaluate(
         &self,
-        mut input: RollingInput,
+        input: RollingInput,
         labels: Vec<Labels>,
         start: i64,
         end: i64,
         step: Option<i64>,
         budget: &mut ExecutionBudget,
     ) -> Result<QueryValue, PromqlError> {
+        self.evaluate_with_workers(input, labels, (start, end, step), budget, &mut [])
+    }
+
+    pub fn supports_workers(&self) -> bool {
+        self.top.is_some() && self.sum.is_some()
+    }
+
+    /// Keep one authorized scan and one label dictionary. Workers see only
+    /// numeric samples, the evaluation grid and opaque group ordinals.
+    pub fn evaluate_with_workers(
+        &self,
+        mut input: RollingInput,
+        labels: Vec<Labels>,
+        (start, end, step): (i64, i64, Option<i64>),
+        budget: &mut ExecutionBudget,
+        workers: &mut [RankWorker],
+    ) -> Result<QueryValue, PromqlError> {
+        if !workers.is_empty() && !self.supports_workers() {
+            return Err(evaluation(
+                "worker execution requires topk over summed rates",
+            ));
+        }
         budget.check()?;
         let start = if step.is_some() { start } else { end };
         let stride = step.unwrap_or(1);
@@ -145,6 +170,7 @@ impl RollingPlan<'_> {
                 .checked_sub(ordering)
                 .ok_or_else(|| limit("rolling ranking work exceeds limit"))?;
         }
+        distributed::begin(workers, &steps, budget)?;
         let mut results = Vec::with_capacity(groups.len());
         let mut winners = 0;
         let mut output = 0;
@@ -155,12 +181,24 @@ impl RollingPlan<'_> {
             if ids.windows(2).any(|ids| labels[ids[0]] == labels[ids[1]]) {
                 return Err(evaluation("duplicate rolling series"));
             }
-            for id in ids {
-                let mut window = Window::new(&mut steps, &mut remaining, self.sum.is_some());
-                input.drain_series(id, budget, |sample, b| window.push(sample, b))?;
-                window.finish(budget)?;
-            }
             let position = results.len();
+            if workers.is_empty() {
+                for id in ids {
+                    let mut window = Window::new(&mut steps, &mut remaining, self.sum.is_some());
+                    input.drain_series(id, budget, |sample, b| window.push(sample, b))?;
+                    window.finish(budget)?;
+                }
+            } else {
+                distributed::merge_group(
+                    workers,
+                    position,
+                    &ids,
+                    &mut input,
+                    &mut steps,
+                    &mut remaining,
+                    budget,
+                )?;
+            }
             let mut row = Series {
                 labels: key,
                 samples: Vec::new(),
@@ -196,6 +234,7 @@ impl RollingPlan<'_> {
             }
             results.push(row);
         }
+        distributed::finish(workers)?;
         let mut vector = Vec::new();
         for s in steps {
             budget.check()?;
@@ -249,6 +288,24 @@ fn append(
     Ok(())
 }
 
+fn duplicate(previous: &mut Option<(i64, u64)>, sample: &Sample) -> Result<bool, PromqlError> {
+    let current = (sample.timestamp_ms, sample.value.to_bits());
+    if let Some((time, bits)) = previous.replace(current) {
+        if time > current.0 {
+            return Err(evaluation("unordered counter samples"));
+        }
+        if time == current.0 {
+            if bits != current.1 {
+                return Err(evaluation(
+                    "conflicting samples at the same millisecond in one series",
+                ));
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Both window edges advance monotonically. Record the first sample and its
 // ordinal once per step. At the right edge the last sample and count are then
 // known without retaining the full lookback, even for a dense single series.
@@ -262,6 +319,7 @@ struct Window<'a> {
     resets: VecDeque<Sample>,
     remaining: &'a mut usize,
     aggregate: bool,
+    rates: usize,
 }
 
 impl<'a> Window<'a> {
@@ -276,24 +334,16 @@ impl<'a> Window<'a> {
             resets: VecDeque::new(),
             remaining,
             aggregate,
+            rates: 0,
         }
     }
 
     fn push(&mut self, sample: Sample, budget: &mut ExecutionBudget) -> Result<(), PromqlError> {
         budget.check()?;
         let t = sample.timestamp_ms;
-        if let Some((prev, bits)) = self.previous
-            && prev == t
-        {
-            return if bits == sample.value.to_bits() {
-                Ok(())
-            } else {
-                Err(evaluation(
-                    "conflicting samples at the same millisecond in one series",
-                ))
-            };
+        if duplicate(&mut self.previous, &sample)? {
+            return Ok(());
         }
-        self.previous = Some((t, sample.value.to_bits()));
         if sample.value.to_bits() == STALE_NAN_BITS {
             return Ok(());
         }
@@ -354,6 +404,7 @@ impl<'a> Window<'a> {
             }
             delta += reset.value;
         }
+        self.rates += 1;
         let rate = extrapolate(&first, last, count, delta, step.bounds, true, true);
         match &mut step.value {
             StepValue::Sum(sum) => sum.add(rate),
@@ -367,10 +418,11 @@ impl<'a> Window<'a> {
         Ok(())
     }
 
-    fn finish(mut self, budget: &mut ExecutionBudget) -> Result<(), PromqlError> {
+    fn finish(mut self, budget: &mut ExecutionBudget) -> Result<(usize, usize), PromqlError> {
         while self.closed < self.steps.len() {
             self.close(budget)?;
         }
-        budget.release(self.resets.capacity() * size_of::<Sample>())
+        budget.release(self.resets.capacity() * size_of::<Sample>())?;
+        Ok((self.seen, self.rates))
     }
 }
