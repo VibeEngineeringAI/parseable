@@ -225,6 +225,7 @@ def main():
     owner_user_created = False
     alert_id = None
     no_data_alert_id = None
+    missing_alert_id = None
     owner_alert_id = None
     target_id = None
     original_policy = None
@@ -501,6 +502,30 @@ def main():
         if runtime.get("instances"):
             fail(f"empty vector should not create alert instances: {runtime}")
 
+        # The same selector wrapped in absent should fire for the missing host.
+        missing_rule = {
+            **no_data_rule,
+            "title": f"PromQL absent smoke {suffix}",
+            "query": f"absent({no_data_rule['query']})",
+            "thresholdConfig": {"operator": ">", "value": 0},
+            "promqlConfig": {"holdDuration": "0s"},
+        }
+        status, raw = request(f"{API_PREFIX}/alerts", method="POST", body=missing_rule)
+        created = decoded(status, raw, "create absent alert")
+        if status != 200:
+            fail(f"absent alert creation failed: HTTP {status}: {created}")
+        missing_alert_id = created.get("id") or created.get("data", {}).get("id")
+        if not missing_alert_id:
+            fail(f"absent alert creation returned no ID: {created}")
+        evaluate(missing_alert_id)
+        runtime = wait_runtime(
+            missing_alert_id,
+            lambda r: (instance(r, "missing") or {}).get("state") == "firing",
+            "absent host firing",
+        )
+        if runtime.get("health") != "ok" or instance(runtime, "missing")["labels"] != {"host": "missing"}:
+            fail(f"unexpected absent alert instance: {runtime}")
+
         # Removing the dataset makes the firing rule's next evaluation fail.
         # Its existing series remains firing through the error discontinuity.
         status, raw = request(
@@ -523,6 +548,10 @@ def main():
             status, raw = request(f"{API_PREFIX}/alerts/{alert_id}", method="DELETE")
             if status not in (200, 204):
                 cleanup_errors.append(f"alert DELETE returned HTTP {status}: {raw.decode(errors='replace')}")
+        if missing_alert_id:
+            status, raw = request(f"{API_PREFIX}/alerts/{missing_alert_id}", method="DELETE")
+            if status not in (200, 204):
+                cleanup_errors.append(f"absent alert DELETE returned HTTP {status}: {raw.decode(errors='replace')}")
         if no_data_alert_id:
             status, raw = request(f"{API_PREFIX}/alerts/{no_data_alert_id}", method="DELETE")
             if status not in (200, 204):

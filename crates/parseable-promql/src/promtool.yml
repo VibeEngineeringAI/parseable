@@ -367,3 +367,48 @@ tests:
       - expr: 'histogram_quantile(0.5, latency_bucket{le!="+Inf"}) != bool histogram_quantile(0.5, latency_bucket{le!="+Inf"})'
         eval_time: 0s
         exp_samples: [{labels: '{job="api"}', value: 1}]
+  - name: absence-math-and-time
+    interval: 5s
+    input_series:
+      - series: 'g{job="api",host="a"}'
+        values: '2 12 22 stale'
+    promql_expr_test:
+      - expr: 'absent(g{job="api",host=~"b.*",zone!="eu"})'
+        eval_time: 10s
+        exp_samples: [{labels: '{job="api"}', value: 1}]
+      - expr: 'absent((g{job="api",host="b"}))'
+        eval_time: 10s
+        exp_samples: [{labels: '{job="api",host="b"}', value: 1}]
+      - expr: 'absent(g{job="api",job=~".*",host="b"})'
+        eval_time: 10s
+        exp_samples: [{labels: '{host="b"}', value: 1}]
+      - expr: 'absent(sum(g{host="b"}))'
+        eval_time: 10s
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'absent(g{job="api"})'
+        eval_time: 15s
+        exp_samples: [{labels: '{job="api"}', value: 1}]
+      - expr: 'absent_over_time(g{job="api"}[5s])'
+        eval_time: 15s
+        exp_samples: [{labels: '{job="api"}', value: 1}]
+      - expr: 'absent_over_time(g[10s])'
+        eval_time: 15s
+        exp_samples: []
+      - expr: 'predict_linear(g[15s] offset 5s, 10)'
+        eval_time: 15s
+        exp_samples: [{labels: '{host="a",job="api"}', value: 52}]
+      - expr: 'deriv(g[15s])'
+        eval_time: 10s
+        exp_samples: [{labels: '{host="a",job="api"}', value: 2}]
+      - expr: 'round(vector(-2.5))'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: -2}]
+      - expr: 'clamp(g,scalar(vector(10)),15)'
+        eval_time: 10s
+        exp_samples: [{labels: '{host="a",job="api"}', value: 15}]
+      - expr: 'day_of_week() + days_in_month(vector(1709164800))'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: 33}]
+      - expr: 'sin(vector(pi()/2))'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: 1}]

@@ -19,6 +19,10 @@ describe('PromQL completion', () => {
   it('filters unsupported functions, aggregations, modifiers and snippets without filtering metadata', () => {
     const options = [
       { label: 'rate', type: 'function' },
+      { label: 'absent', type: 'function' },
+      { label: 'predict_linear', type: 'function' },
+      { label: 'clamp', type: 'function' },
+      { label: 'histogram_avg', type: 'function' },
       { label: 'histogram_quantile', type: 'function' },
       { label: 'sum', type: 'keyword', detail: 'aggregation' },
       { label: 'sort', type: 'function' },
@@ -45,6 +49,9 @@ describe('PromQL completion', () => {
     ];
     expect(filterSupportedCompletions(options).map((option) => option.label)).toEqual([
       'rate',
+      'absent',
+      'predict_linear',
+      'clamp',
       'histogram_quantile',
       'sum',
       'sort',

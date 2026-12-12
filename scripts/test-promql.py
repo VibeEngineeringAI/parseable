@@ -330,6 +330,11 @@ def main():
 
     # The latest gauge values are 2.5 and 9. The blue window contains 1.25 and 2.5.
     for expression, expected, expected_labels in [
+        (f'absent({metric}{{scenario="missing",job=~".+"}})', 1.0, {"scenario": "missing"}),
+        (f'absent_over_time({metric}{{scenario="missing"}}[2m])', 1.0, {"scenario": "missing"}),
+        (f"round(clamp_max({query}, 2.25), 0.5)", 2.5, None),
+        (f"deriv({query}[2m])", 0.125, None),
+        (f"predict_linear({query}[2m], 10)", 12.5, None),
         (f"quantile(0.5, {metric})", 5.75, {}),
         (f'count_values("reading", {query})', 1.0, {"reading": "2.5"}),
         (f"quantile_over_time(0.5, {query}[2m])", 1.875, None),

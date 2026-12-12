@@ -2514,10 +2514,13 @@ mod tests {
             "quantile_over_time(0.95, up[5m])",
             "stddev_over_time(up[5m])",
             "stdvar_over_time(up[5m])",
+            "absent(up)",
+            r#"absent_over_time(up{job="api"}[5m])"#,
+            "clamp(predict_linear(up[5m], 60), 0, 1)",
         ] {
             assert!(validate_alert_expression(query).is_ok(), "{query}");
         }
-        for query in ["1", "scalar(up)", "up[5m]", "up[32d]", "absent(up)"] {
+        for query in ["1", "scalar(up)", "up[5m]", "up[32d]", "histogram_avg(up)"] {
             assert!(validate_alert_expression(query).is_err(), "{query}");
         }
     }

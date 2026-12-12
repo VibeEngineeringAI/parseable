@@ -1012,3 +1012,143 @@ fn classic_histogram_quantiles_match_promtool_and_preserve_non_bucket_labels() {
         QueryValue::Vector(vec![])
     );
 }
+
+#[test]
+fn absence_infers_only_unambiguous_nonempty_equalities() {
+    let data = [series(
+        "g",
+        &[("job", "api"), ("host", "a")],
+        &[
+            (0, 2.),
+            (5000, 12.),
+            (10000, 22.),
+            (15000, f64::from_bits(STALE_NAN_BITS)),
+        ],
+    )];
+    let job = Labels::from([("job".into(), "api".into())]);
+    for (expr, time, labels) in [
+        (
+            r#"absent(g{job="api",host=~"b.*",zone!="eu"})"#,
+            10000,
+            job.clone(),
+        ),
+        (
+            r#"absent((g{job="api",host="b"}))"#,
+            10000,
+            Labels::from([("job".into(), "api".into()), ("host".into(), "b".into())]),
+        ),
+        (
+            r#"absent(g{job="api",job=~".*",host="b",empty=""})"#,
+            10000,
+            Labels::from([("host".into(), "b".into())]),
+        ),
+        (r#"absent(sum(g{host="b"}))"#, 10000, Labels::new()),
+        (r#"absent(g{job="api"})"#, 15000, job.clone()),
+        (r#"absent_over_time(g{job="api"}[5s])"#, 15000, job),
+    ] {
+        let result = point(expr, &data, time);
+        assert_eq!(result.labels, labels, "{expr}");
+        assert_eq!(result.sample.timestamp_ms, time);
+        near(result.sample.value, 1.);
+    }
+    for (expr, time) in [("absent(g)", 10000), ("absent_over_time(g[10s])", 15000)] {
+        assert_eq!(instant(expr, &data, time), QueryValue::Vector(vec![]));
+    }
+    let plan = QueryPlan::parse("absent_over_time(g[10s])").unwrap();
+    let QueryValue::Matrix(rows) = evaluate_range(&plan, &data, 10000, 25000, 5000).unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]
+            .samples
+            .iter()
+            .map(|s| s.timestamp_ms)
+            .collect::<Vec<_>>(),
+        [20000, 25000]
+    );
+}
+
+#[test]
+fn linear_regression_uses_relative_seconds_and_evaluation_time() {
+    let base = 1_755_000_000_000;
+    let data = [series(
+        "g",
+        &[("host", "a")],
+        &[(base, 2.), (base + 5000, 12.), (base + 10000, 22.)],
+    )];
+    for (expr, value) in [
+        ("deriv(g[15s] offset 5s)", 2.),
+        ("predict_linear(g[15s] offset 5s,10)", 52.),
+        ("predict_linear(g[15s],scalar(vector(-5)))", 22.),
+        ("clamp(g,scalar(vector(10)),15)", 15.),
+    ] {
+        let p = point(expr, &data, base + 15000);
+        assert_eq!(p.labels, Labels::from([("host".into(), "a".into())]));
+        near(p.sample.value, value);
+    }
+    assert_eq!(
+        instant("deriv(g[1s])", &data, base),
+        QueryValue::Vector(vec![])
+    );
+    let data = [series("g", &[], &[(base, 1.), (base + 1, 2.)])];
+    near(point("deriv(g[1s])", &data, base + 1).sample.value, 1000.);
+    let data = [series("g", &[], &[(0, f64::INFINITY), (1, f64::INFINITY)])];
+    assert!(
+        point("predict_linear(g[1s], 1)", &data, 1)
+            .sample
+            .value
+            .is_nan()
+    );
+}
+
+#[test]
+fn math_calendar_and_trig_preserve_prometheus_semantics() {
+    for (expr, value) in [
+        ("round(vector(-2.5))", -2.),
+        ("round(vector(1.25),0.5)", 1.5),
+        ("clamp_min(vector(-1),0)", 0.),
+        ("clamp_max(vector(5),3)", 3.),
+        ("sgn(vector(-99))", -1.),
+        ("sgn(vector(-0))", 0.),
+        ("year()", 1970.),
+        ("month()", 1.),
+        ("day_of_month()", 1.),
+        ("day_of_week() + days_in_month(vector(1709164800))", 33.),
+        ("day_of_year(vector(1709164800))", 60.),
+        ("hour(vector(3660))", 1.),
+        ("minute(vector(3660))", 1.),
+        ("sin(vector(pi()/2))", 1.),
+        ("deg(rad(vector(17)))", 17.),
+        ("asin(sin(vector(0.5)))", 0.5),
+        ("acos(cos(vector(0.5)))", 0.5),
+        ("atan(tan(vector(0.5)))", 0.5),
+        ("asinh(sinh(vector(0.5)))", 0.5),
+        ("acosh(cosh(vector(0.5)))", 0.5),
+        ("atanh(tanh(vector(0.5)))", 0.5),
+    ] {
+        let p = point(expr, &[], 0);
+        assert!(p.labels.is_empty());
+        near(p.sample.value, value);
+    }
+    assert_eq!(
+        instant("clamp(vector(1),2,1)", &[], 0),
+        QueryValue::Vector(vec![])
+    );
+    for expr in [
+        "clamp(vector(1),0/0,1)",
+        "clamp_max(vector(0/0),1)",
+        "sgn(vector(0/0))",
+        "round(vector(1),0)",
+    ] {
+        assert!(point(expr, &[], 0).sample.value.is_nan(), "{expr}");
+    }
+    for expr in [
+        "clamp(vector(1),0)",
+        "round(vector(1),vector(1))",
+        "deriv(g)",
+        "absent(g[1m])",
+    ] {
+        assert!(QueryPlan::parse(expr).is_err(), "{expr}");
+    }
+}

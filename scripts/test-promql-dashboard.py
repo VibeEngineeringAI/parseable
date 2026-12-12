@@ -227,6 +227,15 @@ def main():
         if len(median) != 1 or median[0]["metric"] or float(median[0]["value"][1]) != 5.75:
             fail(f"unexpected dashboard median: {median}")
 
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f"round(clamp_min({metric_query}, 2))"},
+        )
+        rounded = expect_success(status, raw, "dashboard math").get("result", [])
+        if (len(rounded) != 1 or rounded[0]["metric"].get("scenario") != "blue"
+                or float(rounded[0]["value"][1]) != 3.0):
+            fail(f"unexpected dashboard math result: {rounded}")
+
         conflict_status, conflict_raw = request(
             "/prometheus/api/v1/query",
             params={"query": metric_query, "stream": stream + "_other"},

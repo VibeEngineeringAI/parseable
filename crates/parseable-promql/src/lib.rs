@@ -20,6 +20,7 @@ use thiserror::Error;
 
 mod budget;
 mod histogram;
+mod math;
 mod ranking;
 mod rolling;
 mod spill;
@@ -68,6 +69,38 @@ const FUNCTIONS: &[&str] = &[
     "histogram_quantile",
     "quantile_over_time",
     "stddev_over_time",
+    "absent",
+    "absent_over_time",
+    "clamp",
+    "clamp_min",
+    "clamp_max",
+    "round",
+    "sgn",
+    "deriv",
+    "predict_linear",
+    "year",
+    "month",
+    "day_of_month",
+    "day_of_week",
+    "day_of_year",
+    "days_in_month",
+    "hour",
+    "minute",
+    "pi",
+    "deg",
+    "rad",
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atanh",
+    "cos",
+    "cosh",
+    "sin",
+    "sinh",
+    "tan",
+    "tanh",
     "stdvar_over_time",
 ];
 const AGGREGATIONS: &[&str] = &[
@@ -1066,28 +1099,37 @@ impl<'a> Context<'a> {
 
     fn call(&mut self, call: &parser::Call) -> Result<EvalValue, PromqlError> {
         let name = call.func.name;
-        let (arg, quantile) = match (name, call.args.args.as_slice()) {
+        let mut upper = None;
+        let (arg, parameter) = match (name, call.args.args.as_slice()) {
             ("time", []) => return Ok(EvalValue::Scalar(self.timestamp_ms as f64 / 1000.0)),
+            ("pi", []) => return Ok(EvalValue::Scalar(std::f64::consts::PI)),
+            (_, []) => {
+                let value = math::calendar(name, self.timestamp_ms as f64 / 1000.)?;
+                return self.singleton(Labels::new(), value);
+            }
             ("quantile_over_time" | "histogram_quantile", [q, arg]) => {
                 (arg, Some(self.scalar_argument(q)?))
+            }
+            ("clamp", [arg, min, max]) => {
+                let min = self.scalar_argument(min)?;
+                upper = Some(self.scalar_argument(max)?);
+                (arg, Some(min))
+            }
+            ("clamp_min" | "clamp_max" | "round" | "predict_linear", [arg, scalar]) => {
+                (arg, Some(self.scalar_argument(scalar)?))
             }
             (_, [arg]) => (arg, None),
             _ => return Err(evaluation("unexpected function arguments")),
         };
         let value = self.eval(arg)?;
         match value {
-            EvalValue::Scalar(value) if name == "vector" => {
-                Ok(EvalValue::Vector(vec![EvalSample {
-                    labels: Arc::new(Labels::new()),
-                    sample: Sample {
-                        timestamp_ms: self.timestamp_ms,
-                        value,
-                    },
-                    series_idx: None,
-                }]))
+            EvalValue::Scalar(value) if name == "vector" => self.singleton(Labels::new(), value),
+            EvalValue::Vector(points) if name == "absent" => self.absent(arg, points.is_empty()),
+            EvalValue::Matrix(matrix) if name == "absent_over_time" => {
+                self.absent(arg, matrix.is_empty())
             }
             EvalValue::Vector(points) if name == "histogram_quantile" => self.histogram_quantile(
-                quantile.ok_or_else(|| evaluation("expected quantile"))?,
+                parameter.ok_or_else(|| evaluation("expected quantile"))?,
                 points,
             ),
             EvalValue::Vector(points) if name == "scalar" => {
@@ -1100,27 +1142,7 @@ impl<'a> Context<'a> {
             EvalValue::Vector(points) if matches!(name, "sort" | "sort_desc") => {
                 self.sort_vector(points, name == "sort_desc")
             }
-            EvalValue::Vector(mut points) => {
-                self.charge(points.len())?;
-                for point in &mut points {
-                    point.sample.value = match name {
-                        "timestamp" => point.sample.timestamp_ms as f64 / 1000.0,
-                        "abs" => point.sample.value.abs(),
-                        "ceil" => point.sample.value.ceil(),
-                        "floor" => point.sample.value.floor(),
-                        "sqrt" => point.sample.value.sqrt(),
-                        "exp" => point.sample.value.exp(),
-                        "ln" => point.sample.value.ln(),
-                        "log2" => point.sample.value.log2(),
-                        "log10" => point.sample.value.log10(),
-                        _ => return Err(evaluation("function requires range vector")),
-                    };
-                    self.remove_name(point)?;
-                    point.sample.timestamp_ms = self.timestamp_ms;
-                }
-                unique_eval_points(&points)?;
-                Ok(EvalValue::Vector(points))
-            }
+            EvalValue::Vector(points) => self.transform(points, name, parameter, upper),
             EvalValue::Matrix(matrix) => {
                 let selector = matrix_selector(arg)
                     .ok_or_else(|| evaluation("function requires a range selector"))?;
@@ -1133,7 +1155,9 @@ impl<'a> Context<'a> {
                 let mut points = Vec::with_capacity(matrix.len());
                 for mut series in matrix {
                     self.charge(series.samples.len())?;
-                    let value = if let Some(q) = quantile {
+                    let value = if matches!(name, "deriv" | "predict_linear") {
+                        math::regression(&series.samples, self.timestamp_ms, parameter)
+                    } else if let Some(q) = parameter {
                         self.charge_ordering(series.samples.len(), series.samples.len())?;
                         Some(statistics::quantile(q, &mut series.samples, |s| s.value))
                     } else {
