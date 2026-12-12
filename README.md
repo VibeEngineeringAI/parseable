@@ -99,7 +99,7 @@ The replay checks every 30-second step over 1, 2, 6 and 24 hours, then stops one
 
 ### Partitioned PromQL range scans
 
-The optional `parseable-promql-scan` client divides the evaluation timestamps of `topk(k, sum by (...) (rate(metric[window])))` across up to eight Parseable servers. Use trusted servers with the **same immutable dataset**, identical labels and the same access policy. Each server authorizes the query and scans all series for its assigned timestamps. The client cannot detect divergent replicas or provide a snapshot across concurrent writes.
+The optional `parseable-promql-scan` client partitions the evaluation of `topk(k, sum by (...) (rate(metric[window])))` across up to eight Parseable servers. Use trusted servers with the **same immutable dataset**, identical labels and the same access policy. Each server authorizes the query independently. The client cannot detect divergent replicas or provide a snapshot across concurrent writes.
 
 Build the client and run it with `P_USERNAME` and `P_PASSWORD` set for those servers. Use HTTPS origins or loopback HTTP through private tunnels. The example uses Unix milliseconds and includes both endpoints.
 
@@ -110,11 +110,39 @@ target/debug/parseable-promql-scan --node https://scan-a.example.org --node http
   --partitions 64 --query 'topk(5, sum by (bucket) (rate(tigris_request_duration_0000_count[15s])))'
 ```
 
-The client sends one request at a time per server. Each request uses the original grid and a zero-based `scan_partition=index/count` on `/prometheus/api/v1/query_range`. The server derives its scan bounds and returns an internal reply capped at 8 MiB. Ordinary requests keep their Prometheus response format. Each partition retains the 100-million-row scan limit. Choose up to 128 partitions, with at least one step each. Native histograms and anchored selectors are unsupported on this path.
+Choose a strategy for up to 128 partitions on `/prometheus/api/v1/query_range`. Both strategies require unanchored selectors and numeric rolling input. Classic histogram count projections work on this path.
 
-The client writes the merged Prometheus matrix to stdout only after every partition succeeds. Per-partition counts go to stderr. Use `--expect-scanned N` to fail a replay if the physical row total differs. Steps shorter than the rate window require overlapping reads. Longer steps assign gaps to the preceding scan to preserve duplicate checks.
+* `--strategy time` (default) assigns disjoint evaluation timestamps using `scan_partition=index/count`. Each partition needs at least one step and may scan up to 100 million rows. Steps shorter than the rate window reread overlapping history. Longer steps assign gaps to the preceding scan to preserve duplicate checks.
+* `--strategy series` sends `series_shard=index/count` for the full grid. Servers filter by the persisted UInt64 series hash, compute rates and return unranked group sums. The coordinator combines compensated sums in shard order and ranks once globally. Missing hashes or a logical series split across shards fail the request. This mode caps the combined input at 100 million rows and expanded samples, with 64 MiB each for encoded and decoded replies. Changing shard count can change floating-point rounding near ties. Filtered row counts do not measure physical storage I/O.
+
+The client allows one request at a time per server and caps each reply at 8 MiB. Use `--retries 1` with two or more replicas to retry a transient transport or availability failure on another node. Retries default to zero. Per-partition counts, node and attempts go to stderr. Use `--expect-scanned N` to check the total rows returned by the scans. The client writes a Prometheus matrix to stdout only after every partition and count check succeeds.
 
 For a local replay with two isolated servers and four workers, build the server as above and run `python3 scripts/test-promql-partitions.py target/debug/parseable target/debug/parseable-promql-worker target/debug/parseable-promql-scan`. Run `cargo test --locked -p parseable-promql --all-features` for seeded simulations and cancellation tests. The Linux command `cargo bench --locked -p parseable-promql --bench rolling_scale -- 150000000` checks three synthetic partitions in one process.
+
+### Inspecting and reusing PromQL results
+
+On ordinary instant and range requests, `explain=true` returns the authorized plan, selector bounds, steps, worker eligibility and limits without scanning samples. Use `stats=all` on an execution to see timings in seconds, input counts, spill bytes, peak logical state, worker counters and reused steps under `data.stats`.
+
+Range caching is off by default. Add `cache_ttl=10s` (maximum 30 seconds) to opt into bounded staleness for the same unanchored queries supported by the partition client. Each request still requires authorization. A process holds up to 64 entries and 16 MiB of estimated cache state, keyed by tenant, dataset instance, expression and step. Aligned windows can reuse a prefix and evaluate the remaining steps with their full history. Extending an entry keeps its original deadline. Late writes and backfills may be invisible until expiry. Omit the option for fresh results. Partition requests use their own reply format and exclude these options.
+
+Metrics Explorer displays native histogram samples as tables and range heatmaps with exact bucket boundaries. A dash marks a missing interval. To check Grafana, configure a Prometheus datasource at the server's `/prometheus` prefix with Basic authentication and a custom `X-P-Stream` header. Run `python3 scripts/test-promql-grafana.py target/debug/parseable target/debug/parseable-promql-worker --grafana-home /path/to/grafana` to test a local distribution. Omit the final option for HTTP contract checks alone.
+
+Run `python3 scripts/test-promql-sparse.py target/debug/parseable target/debug/parseable-promql-worker --promtool /path/to/promtool` to compare the same sparse sample expectations against Parseable and Prometheus. A counter sampled every 30 minutes has too few points for a 15-second rate. The fixture checks that absence along with a longer rate window, stale markers, recovery and resets.
+
+### Prometheus rule files
+
+Install PyYAML and set `PARSEABLE_URL`, `P_USERNAME` and `P_PASSWORD`. Use distinct groups for recording rules and alerts. The server schedules imported alerts independently. Only static labels and annotations are supported. Alert intervals must be whole minutes and holds can last up to 30 days.
+
+```sh
+python3 scripts/prometheus_rules.py check rules.yml --stream metrics
+python3 scripts/prometheus_rules.py import-alerts rules.yml --stream metrics
+python3 scripts/prometheus_rules.py record-once rules.yml --stream metrics --state-dir ./rule-state
+python3 scripts/prometheus_rules.py record rules.yml --stream metrics --state-dir ./rule-state
+```
+
+`check --offline` checks the file structure. Online checks also validate alerts through `POST /api/v1/alerts/validate` and evaluate recording expressions without writing results. Use a single importer. It preflights alert definitions, skips matching imports and refuses drift. Creation is per alert, so rerun after partial failures. Attach notification targets separately. Imported alerts fire on vector presence, including zero and negative values. Native histogram and non-finite members use 1 to indicate presence in numeric notifications.
+
+Use a single POSIX recording writer and preserve its state directory across runs. It writes finite float gauges via OTLP, tracks acknowledged label sets and marks vanished series stale. Reserve output metric names for this writer. A crash between ingestion and checkpointing can require manual reconciliation. The scheduler skips missed ticks and continues independent groups after an error. Use `record-once --time UNIX_SECOND` for a specific tick. Check the integration with `PARSEABLE_RULE_TEST_BINARY=target/debug/parseable python3 -B scripts/test-prometheus-rules.py`.
 
 For production deployments, refer to the [installation guide ↗︎](https://www.parseable.com/docs/self-hosted/installation) for best practices and hardening tips.
 

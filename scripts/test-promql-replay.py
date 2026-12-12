@@ -37,8 +37,8 @@ def port():
         return sock.getsockname()[1]
 
 
-def wait_ready(proc, ready):
-    for _ in range(150):
+def wait_ready(proc, ready, attempts=150):
+    for _ in range(attempts):
         if proc.poll() is not None:
             raise RuntimeError(f"process exited with {proc.returncode}")
         try:
@@ -126,7 +126,7 @@ def stages(log, hours):
     return coordinator, workers
 
 
-def start_node(args, root, stack, password):
+def start_node(args, root, stack, password, *, startup_attempts=150):
     paths = [root / "w0", root / "w1"]
     for directory in ["data", "staging"]:
         (root / directory).mkdir()
@@ -160,7 +160,7 @@ def start_node(args, root, stack, password):
         with urllib.request.urlopen(req, timeout=35) as response:
             return response.read()
 
-    wait_ready(server, lambda: send("/api/v1/liveness") is not None)
+    wait_ready(server, lambda: send("/api/v1/liveness") is not None, startup_attempts)
     return base, send, server, workers, log
 
 
