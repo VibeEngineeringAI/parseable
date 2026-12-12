@@ -2515,6 +2515,8 @@ mod tests {
             "stddev_over_time(up[5m])",
             "stdvar_over_time(up[5m])",
             "absent(up)",
+            r#"label_join(up, "route", "/", "job", "host")"#,
+            r#"label_replace(up, "target", "$1", "host", "(.*)")"#,
             "up unless on (job) maintenance",
             "up / on (host) group_left(zone) quota",
             "quota > bool on (host) group_right(zone) up",

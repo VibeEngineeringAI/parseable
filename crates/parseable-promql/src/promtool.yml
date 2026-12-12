@@ -459,3 +459,27 @@ tests:
         exp_samples:
           - {labels: '{host="a",core="0",zone="eu"}', value: 1}
           - {labels: '{host="a",core="1",zone="eu"}', value: 0}
+  - name: label-operations
+    interval: 1s
+    input_series:
+      - series: 'up{host="web:80",zone="west"}'
+        values: '7'
+    promql_expr_test:
+      - expr: 'label_join(up,"route","/","zone","missing","host")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80",zone="west",route="west//web:80"}', value: 7}]
+      - expr: 'label_replace(up,"host","${name}-$2","host","(?P<name>.*):([0-9]+)")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web-80",zone="west"}', value: 7}]
+      - expr: 'label_replace(up,"zone","","host",".*:80")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80"}', value: 7}]
+      - expr: 'label_replace(up,"zone","other","host","web")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80",zone="west"}', value: 7}]
+      - expr: 'label_replace(up,"__name__","down","unknown","^$")'
+        eval_time: 0s
+        exp_samples: [{labels: 'down{host="web:80",zone="west"}', value: 7}]
+      - expr: 'label_join(up,"zone",",")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80"}', value: 7}]

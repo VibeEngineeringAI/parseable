@@ -246,6 +246,16 @@ def main():
                 or float(delta[0]["value"][1]) != 6.5):
             fail(f"unexpected joined dashboard series: {delta}")
 
+        route = f'label_join({metric_query},"route","/","job","scenario")'
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f'label_replace({route},"team","$1","route",".*/(.*)")'},
+        )
+        named = expect_success(status, raw, "dashboard labels").get("result", [])
+        if (len(named) != 1 or named[0]["metric"].get("route") != f"{job}/blue"
+                or named[0]["metric"].get("team") != "blue"):
+            fail(f"unexpected dashboard labels: {named}")
+
         conflict_status, conflict_raw = request(
             "/prometheus/api/v1/query",
             params={"query": metric_query, "stream": stream + "_other"},

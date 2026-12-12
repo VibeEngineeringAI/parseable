@@ -20,6 +20,7 @@ use thiserror::Error;
 
 mod budget;
 mod histogram;
+mod labels;
 mod matching;
 mod math;
 mod ranking;
@@ -70,6 +71,8 @@ const FUNCTIONS: &[&str] = &[
     "histogram_quantile",
     "quantile_over_time",
     "stddev_over_time",
+    "label_join",
+    "label_replace",
     "absent",
     "absent_over_time",
     "clamp",
@@ -211,9 +214,10 @@ pub enum PromqlError {
 #[derive(Debug)]
 pub struct QueryPlan {
     // The AST stays at a stable address when the plan moves into a worker.
-    // Selector addresses are identity keys only and are never dereferenced.
+    // Selector and call addresses are identity keys only and are never dereferenced.
     expr: Box<Expr>,
     selector_ptrs: Vec<usize>,
+    label_ops: BTreeMap<usize, labels::LabelOp>,
     selectors: Vec<Selector>,
     history_ms: i64,
 }
@@ -265,6 +269,7 @@ impl QueryPlan {
         let mut plan = Self {
             expr: Box::new(expr),
             selector_ptrs: Vec::new(),
+            label_ops: BTreeMap::new(),
             selectors: Vec::new(),
             history_ms: DEFAULT_LOOKBACK_MS,
         };
@@ -274,6 +279,7 @@ impl QueryPlan {
             &mut plan.selectors,
             &mut plan.selector_ptrs,
             &mut plan.history_ms,
+            &mut plan.label_ops,
             0,
             &mut count,
         )?;
@@ -314,17 +320,11 @@ fn validate_selector(
         return Err(unsupported("OR label matchers"));
     }
     let mut matchers = vs.matchers.matchers.clone();
-    // Prometheus regex matching enables dot-newline and disables Unicode character
-    // classes (Go's RE2 uses ASCII \d/\w/\s). Compile explicitly with these flags.
     for matcher in &mut matchers {
         let negative = matches!(matcher.op, MatchOp::NotRe(_));
         if matches!(matcher.op, MatchOp::Re(_) | MatchOp::NotRe(_)) {
             validate_regex_subset(&matcher.value)?;
-            let build = |pattern: &str| {
-                regex::RegexBuilder::new(&format!("^(?:{})$", re2_ascii_classes(pattern)))
-                    .dot_matches_new_line(true)
-                    .build()
-            };
+            let build = |pattern: &str| label_regex(pattern).build();
             // Like promql-parser, retry with literal `{` escaped, since Go accepts
             // `/api/{id}` but Rust rejects it as an invalid repetition.
             let regex = build(&matcher.value)
@@ -344,6 +344,14 @@ fn validate_selector(
         matchers,
     });
     Ok(())
+}
+
+// Both selectors and label_replace use fully anchored RE2 expressions,
+// dot-newline matching and ASCII character classes.
+fn label_regex(pattern: &str) -> regex::RegexBuilder {
+    let mut builder = regex::RegexBuilder::new(&format!("^(?:{})$", re2_ascii_classes(pattern)));
+    builder.dot_matches_new_line(true);
+    builder
 }
 
 fn re2_ascii_classes(pattern: &str) -> String {
@@ -463,6 +471,7 @@ fn validate_expr(
     selectors: &mut Vec<Selector>,
     selector_ptrs: &mut Vec<usize>,
     history: &mut i64,
+    label_ops: &mut BTreeMap<usize, labels::LabelOp>,
     depth: usize,
     count: &mut usize,
 ) -> Result<(), PromqlError> {
@@ -470,8 +479,17 @@ fn validate_expr(
     if depth > MAX_DEPTH || *count > MAX_NODES {
         return Err(limit("expression is too complex"));
     }
-    let mut child =
-        |expr: &Expr| validate_expr(expr, selectors, selector_ptrs, history, depth + 1, count);
+    let mut child = |expr: &Expr| {
+        validate_expr(
+            expr,
+            selectors,
+            selector_ptrs,
+            history,
+            label_ops,
+            depth + 1,
+            count,
+        )
+    };
     match expr {
         Expr::NumberLiteral(_) => Ok(()),
         Expr::VectorSelector(vs) => {
@@ -537,6 +555,18 @@ fn validate_expr(
             let name = call.func.name;
             if !FUNCTIONS.contains(&name) {
                 return Err(unsupported(format!("function {name}")));
+            }
+            if matches!(name, "label_join" | "label_replace") {
+                child(&call.args.args[0])?;
+                *count += call.args.args.len() - 1;
+                if *count > MAX_NODES {
+                    return Err(limit("expression is too complex"));
+                }
+                label_ops.insert(
+                    std::ptr::from_ref(call).addr(),
+                    labels::LabelOp::compile(call)?,
+                );
+                return Ok(());
             }
             for arg in &call.args.args {
                 child(arg)?;
@@ -762,6 +792,7 @@ struct Context<'a> {
     timestamp_ms: i64,
     work: usize,
     selector_ptrs: &'a [usize],
+    label_ops: &'a BTreeMap<usize, labels::LabelOp>,
     selectors: &'a [Selector],
     start_ms: i64,
     end_ms: i64,
@@ -806,6 +837,7 @@ impl<'a> Context<'a> {
             selectors: &plan.selectors,
             work: 0,
             selector_ptrs: &plan.selector_ptrs,
+            label_ops: &plan.label_ops,
             matched_series: Vec::with_capacity(plan.selectors.len()),
             series_labels: vec![None; series.len()],
             stripped_labels: vec![None; series.len()],
@@ -1114,6 +1146,7 @@ impl<'a> Context<'a> {
         let mut upper = None;
         let (arg, parameter) = match (name, call.args.args.as_slice()) {
             ("time", []) => return Ok(EvalValue::Scalar(self.timestamp_ms as f64 / 1000.0)),
+            ("label_join" | "label_replace", _) => return self.label_function(call),
             ("pi", []) => return Ok(EvalValue::Scalar(std::f64::consts::PI)),
             (_, []) => {
                 let value = math::calendar(name, self.timestamp_ms as f64 / 1000.)?;

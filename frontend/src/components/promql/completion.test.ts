@@ -20,6 +20,8 @@ describe('PromQL completion', () => {
     const options = [
       { label: 'rate', type: 'function' },
       { label: 'absent', type: 'function' },
+      { label: 'label_join', type: 'function' },
+      { label: 'label_replace', type: 'function' },
       { label: 'predict_linear', type: 'function' },
       { label: 'clamp', type: 'function' },
       { label: 'histogram_avg', type: 'function' },
@@ -54,6 +56,8 @@ describe('PromQL completion', () => {
     expect(filterSupportedCompletions(options).map((option) => option.label)).toEqual([
       'rate',
       'absent',
+      'label_join',
+      'label_replace',
       'predict_linear',
       'clamp',
       'histogram_quantile',

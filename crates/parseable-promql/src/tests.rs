@@ -1278,3 +1278,109 @@ fn joins_reject_ambiguous_keys_and_colliding_output_labels() {
     }
     assert!(QueryPlan::parse("cpu / on(host) group_left(host) quota").is_err());
 }
+
+#[test]
+fn label_functions_match_promtool_and_leave_cached_selectors_untouched() {
+    let data = [series(
+        "up",
+        &[("host", "web:80"), ("zone", "west")],
+        &[(0, 7.)],
+    )];
+    for (query, name, value) in [
+        (
+            r#"label_join(up,"route","/","zone","missing","host")"#,
+            "route",
+            "west//web:80",
+        ),
+        (
+            r#"label_replace(up,"host","${name}-$2","host","(?P<name>.*):([0-9]+)")"#,
+            "host",
+            "web-80",
+        ),
+        (r#"label_replace(up,"zone","","host",".*:80")"#, "zone", ""),
+        (
+            r#"label_replace(up,"zone","other","host","web")"#,
+            "zone",
+            "west",
+        ),
+        (
+            r#"label_replace(up,"__name__","down","unknown","^$")"#,
+            "__name__",
+            "down",
+        ),
+        (r#"label_join(up,"zone",",")"#, "zone", ""),
+        (
+            r#"label_join(up,"service.name","/","__name__","host")"#,
+            "service.name",
+            "up/web:80",
+        ),
+    ] {
+        let plan = QueryPlan::parse(query).unwrap();
+        assert_eq!(plan.selectors().len(), 1);
+        let QueryValue::Matrix(rows) = evaluate_range(&plan, &data, 0, 1000, 1000).unwrap() else {
+            panic!()
+        };
+        let mut expected = data[0].labels.clone();
+        if value.is_empty() {
+            expected.remove(name);
+        } else {
+            expected.insert(name.into(), value.into());
+        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].labels, expected, "{query}");
+        assert_eq!(
+            rows[0].samples,
+            [
+                Sample {
+                    timestamp_ms: 0,
+                    value: 7.
+                },
+                Sample {
+                    timestamp_ms: 1000,
+                    value: 7.
+                }
+            ]
+        );
+    }
+    let query = r#"abs(label_replace(label_join(up,"route","/","zone","host"),"host","$1","route","(.*):80")) + on(zone) group_left up"#;
+    let p = point(query, &data, 0);
+    assert_eq!(p.labels["host"], "west/web");
+    assert_eq!(p.labels["route"], "west/web:80");
+    assert!(!p.labels.contains_key("__name__"));
+    near(p.sample.value, 14.);
+}
+
+#[test]
+fn label_operations_reject_invalid_arguments_collisions_and_excessive_expansion() {
+    for expr in [
+        r#"label_join(up,"","/","host")"#,
+        r#"label_join(up,"route","/","")"#,
+        r#"label_replace(up,"zone","x","host","(")"#,
+        r#"label_replace(up,"zone","x","host","[a-z&&x]")"#,
+        r#"label_replace(up,"zone","x","host","(?=x)")"#,
+    ] {
+        assert!(QueryPlan::parse(expr).is_err(), "{expr}");
+    }
+    let data = [
+        series("up", &[("host", "a")], &[(0, 1.)]),
+        series("up", &[("host", "b")], &[(0, 2.)]),
+    ];
+    for expr in [
+        r#"label_join(up,"host","/","missing")"#,
+        r#"label_replace(up,"host","same","host",".*")"#,
+    ] {
+        assert!(matches!(
+            evaluate(&QueryPlan::parse(expr).unwrap(), &data, 0),
+            Err(PromqlError::Evaluation(_))
+        ));
+    }
+    let data = [series("up", &[("host", &"a".repeat(100_000))], &[(0, 1.)])];
+    let expr = format!(
+        r#"label_replace(up,"zone","{}","host","(.*)")"#,
+        "$1".repeat(300)
+    );
+    assert!(matches!(
+        evaluate(&QueryPlan::parse(&expr).unwrap(), &data, 0),
+        Err(PromqlError::Limit(_))
+    ));
+}
