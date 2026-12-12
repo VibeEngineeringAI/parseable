@@ -76,6 +76,10 @@ Access the UI at http://localhost:8000. Log in with the default credentials `adm
 
 Source builds of this fork include a [community PromQL query API](docs/promql.md) for OTLP metrics, with instant and range queries and no Enterprise dependency. See the guide for the supported language subset and limits.
 
+For missing-series alerts, `absent_over_time(up{job="api"}[5m])` returns a single sample with `job="api"` and value `1` when the window contains no live samples. The editor also supports set operators, grouped vector joins, label transformations, regression and calendar functions.
+
+Use a subquery such as `max_over_time(sum by (job) (rate(requests_total[5m]))[1h:1m])` to find the peak per-job rate over an hour. Each inner grid aligns to the Unix epoch and defaults to a 60-second resolution when omitted. Each window allows up to 11,000 inner steps and 250,000 intermediate samples. Nested windows share the query's work and memory budgets.
+
 Cumulative OTLP explicit histograms expose `<name>_count`, `<name>_sum` (when present) and `<name>_bucket` at query time. Each bucket includes all counts through its `le` bound, with `le="+Inf"` equal to the total count. Use `histogram_quantile(0.95, sum by (le) (rate(duration_bucket[5m])))` to handle counter resets per series before summing. Delta histograms are unsupported. Stored scalar names remain queryable. Queries reject collisions between stored and virtual series with identical names and labels, and bucket projections reserve `le`.
 
 For optional multi-process ranking on Unix, build `cargo build --release -p parseable-promql --bin parseable-promql-worker`. Start one worker per private absolute socket path, for example `target/release/parseable-promql-worker /run/parseable/rates-1.sock`. Use a directory restricted to the service account. Set `P_PROMQL_WORKER_SOCKETS` on the query server to a comma-separated list of up to eight such paths. For remote workers, use a trusted encrypted Unix socket forward. The worker also accepts `--stdio` for a single supervised connection.

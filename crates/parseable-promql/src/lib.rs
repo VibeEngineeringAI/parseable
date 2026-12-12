@@ -27,6 +27,7 @@ mod ranking;
 mod rolling;
 mod spill;
 mod statistics;
+mod subquery;
 mod time;
 
 use budget::label_bytes;
@@ -159,6 +160,7 @@ pub struct Selector {
     pub metric: Option<String>,
     pub matchers: Vec<Matcher>,
     time: time::SelectorTime,
+    grids: Vec<time::Grid>,
 }
 
 impl Selector {
@@ -341,6 +343,7 @@ fn validate_selector(
     selectors.push(Selector {
         metric: vs.name.clone(),
         time: time::SelectorTime::new(vs, window_ms)?,
+        grids: Vec::new(),
         matchers,
     });
     Ok(())
@@ -493,6 +496,7 @@ fn validate_expr(
     match expr {
         Expr::NumberLiteral(_) => Ok(()),
         Expr::VectorSelector(vs) => {
+            *history = (*history).max(DEFAULT_LOOKBACK_MS);
             validate_selector(vs, DEFAULT_LOOKBACK_MS, selectors, selector_ptrs)
         }
         Expr::MatrixSelector(ms) => {
@@ -573,7 +577,29 @@ fn validate_expr(
             }
             Ok(())
         }
-        Expr::Subquery(_) => Err(unsupported("subqueries")),
+        Expr::Subquery(sub) => {
+            let grid = time::Grid::new(sub)?;
+            let first = selectors.len();
+            let mut nested_history = 0;
+            validate_expr(
+                &sub.expr,
+                selectors,
+                selector_ptrs,
+                &mut nested_history,
+                label_ops,
+                depth + 1,
+                count,
+            )?;
+            *history = (*history).max(
+                nested_history
+                    .checked_add(grid.range)
+                    .ok_or_else(|| limit("subquery history overflows"))?,
+            );
+            for selector in &mut selectors[first..] {
+                selector.grids.push(grid);
+            }
+            Ok(())
+        }
         Expr::StringLiteral(_) => Err(unsupported("string expressions")),
         Expr::Extension(_) => Err(unsupported("extension expressions")),
     }
@@ -775,8 +801,13 @@ struct EvalSample {
     series_idx: Option<usize>,
 }
 
+enum MatrixLabels {
+    Input(usize),
+    Computed(Arc<Labels>),
+}
+
 struct EvalSeries {
-    series_idx: usize,
+    labels: MatrixLabels,
     samples: Vec<Sample>,
 }
 
@@ -924,8 +955,11 @@ impl<'a> Context<'a> {
             }
             EvalValue::Matrix(matrix) => {
                 for row in matrix {
-                    self.budget
-                        .output(Some(&self.series[row.series_idx].labels), row.samples.len())?;
+                    let labels = match &row.labels {
+                        MatrixLabels::Input(i) => &self.series[*i].labels,
+                        MatrixLabels::Computed(labels) => labels.as_ref(),
+                    };
+                    self.budget.output(Some(labels), row.samples.len())?;
                 }
             }
         }
@@ -953,7 +987,10 @@ impl<'a> Context<'a> {
                 matrix
                     .into_iter()
                     .map(|s| Series {
-                        labels: self.series[s.series_idx].labels.clone(),
+                        labels: match s.labels {
+                            MatrixLabels::Input(i) => self.series[i].labels.clone(),
+                            MatrixLabels::Computed(labels) => Arc::unwrap_or_clone(labels),
+                        },
                         samples: s.samples,
                     })
                     .collect(),
@@ -1004,7 +1041,7 @@ impl<'a> Context<'a> {
                     .collect();
                 if !samples.is_empty() {
                     matrix.push(EvalSeries {
-                        series_idx,
+                        labels: MatrixLabels::Input(series_idx),
                         samples,
                     });
                 }
@@ -1044,6 +1081,7 @@ impl<'a> Context<'a> {
             Expr::NumberLiteral(number) => Ok(EvalValue::Scalar(number.val)),
             Expr::VectorSelector(vs) => self.select(vs, false),
             Expr::MatrixSelector(ms) => self.select(&ms.vs, true),
+            Expr::Subquery(sub) => self.subquery(sub),
             Expr::Paren(expr) => self.eval(&expr.expr),
             Expr::Unary(expr) => match self.eval(&expr.expr)? {
                 EvalValue::Scalar(value) => Ok(EvalValue::Scalar(-value)),
@@ -1189,12 +1227,7 @@ impl<'a> Context<'a> {
             }
             EvalValue::Vector(points) => self.transform(points, name, parameter, upper),
             EvalValue::Matrix(matrix) => {
-                let selector = matrix_selector(arg)
-                    .ok_or_else(|| evaluation("function requires a range selector"))?;
-                let range_ms = selector.range.as_millis() as i64;
-                let (_, window_end) = self.selectors[self.selector_index(&selector.vs)]
-                    .time
-                    .window(self.start_ms, self.end_ms, self.timestamp_ms)?;
+                let (range_ms, window_end) = self.range_window(arg)?;
                 self.budget
                     .temporary(matrix.len() * size_of::<EvalSample>())?;
                 let mut points = Vec::with_capacity(matrix.len());
@@ -1209,13 +1242,18 @@ impl<'a> Context<'a> {
                         range_function(name, &series.samples, window_end, range_ms)
                     };
                     if let Some(value) = value {
-                        let (labels, series_idx) = if name == "last_over_time" {
-                            (
-                                self.series_labels(series.series_idx)?,
-                                Some(series.series_idx),
-                            )
-                        } else {
-                            (self.stripped_labels(series.series_idx)?, None)
+                        let (labels, series_idx) = match series.labels {
+                            MatrixLabels::Input(i) if name == "last_over_time" => {
+                                (self.series_labels(i)?, Some(i))
+                            }
+                            MatrixLabels::Input(i) => (self.stripped_labels(i)?, None),
+                            MatrixLabels::Computed(mut labels) => {
+                                if name != "last_over_time" && labels.contains_key("__name__") {
+                                    self.budget.temporary(label_bytes(&labels))?;
+                                    Arc::make_mut(&mut labels).remove("__name__");
+                                }
+                                (labels, None)
+                            }
                         };
                         points.push(EvalSample {
                             labels,

@@ -483,3 +483,34 @@ tests:
       - expr: 'label_join(up,"zone",",")'
         eval_time: 0s
         exp_samples: [{labels: 'up{host="web:80"}', value: 7}]
+  - name: subquery-grids
+    interval: 5s
+    input_series:
+      - series: 'g{host="a"}'
+        values: '1 2 3 4 5 6 7'
+      - series: 'g{host="b"}'
+        values: '10 20 30 40 50 60 70'
+    promql_expr_test:
+      - expr: 'sum_over_time(sum(g)[15s:5s])'
+        eval_time: 21s
+        exp_samples: [{labels: '{}', value: 132}]
+      - expr: 'sum_over_time(sum(g)[15s:5s])'
+        eval_time: 20s
+        exp_samples: [{labels: '{}', value: 132}]
+      - expr: 'sum_over_time(sum(g offset 5s)[15s:5s] offset 5s)'
+        eval_time: 25s
+        exp_samples: [{labels: '{}', value: 99}]
+      - expr: 'sum_over_time(sum(g)[15s:5s] @ 20)'
+        eval_time: 30s
+        exp_samples: [{labels: '{}', value: 132}]
+      - expr: 'sum_over_time(sum_over_time(sum(g)[10s:5s])[10s:5s])'
+        eval_time: 20s
+        exp_samples: [{labels: '{}', value: 176}]
+      - expr: 'last_over_time(g[10s:5s])'
+        eval_time: 21s
+        exp_samples:
+          - {labels: 'g{host="a"}', value: 5}
+          - {labels: 'g{host="b"}', value: 50}
+      - expr: 'sum_over_time(vector(time())[15s:5s])'
+        eval_time: 21s
+        exp_samples: [{labels: '{}', value: 45}]

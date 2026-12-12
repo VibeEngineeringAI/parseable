@@ -1026,7 +1026,7 @@ fn scan_predicate(
         let (left, right) = selector
             .sample_bounds(start, end, step)
             .map_err(|e| ApiError::bad(e.to_string()))?;
-        if right < 0 {
+        if right < 0 || left > right {
             continue;
         }
         if right > 253_402_300_799_000 {
@@ -2515,6 +2515,7 @@ mod tests {
             "stddev_over_time(up[5m])",
             "stdvar_over_time(up[5m])",
             "absent(up)",
+            "max_over_time(sum by (host) (up)[30m:1m])",
             r#"label_join(up, "route", "/", "job", "host")"#,
             r#"label_replace(up, "target", "$1", "host", "(.*)")"#,
             "up unless on (job) maintenance",
@@ -2525,7 +2526,14 @@ mod tests {
         ] {
             assert!(validate_alert_expression(query).is_ok(), "{query}");
         }
-        for query in ["1", "scalar(up)", "up[5m]", "up[32d]", "histogram_avg(up)"] {
+        for query in [
+            "1",
+            "scalar(up)",
+            "up[5m]",
+            "up[32d]",
+            "max_over_time(up[32d:1h])",
+            "histogram_avg(up)",
+        ] {
             assert!(validate_alert_expression(query).is_err(), "{query}");
         }
     }

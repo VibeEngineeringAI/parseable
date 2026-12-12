@@ -240,6 +240,10 @@ describe('alert forms and payloads', () => {
   it('rejects selector history beyond 31 days', () => {
     expect(promqlSyntaxError('rate(up[32d])')).toContain('31 days');
     expect(promqlSyntaxError('rate(up[31d])')).toBeUndefined();
+    expect(promqlSyntaxError('max_over_time(rate(up[2d])[30d:1h])')).toContain('31 days');
+    expect(promqlSyntaxError('max_over_time(rate(up[1d])[30d:1h])')).toBeUndefined();
+    expect(promqlSyntaxError('max_over_time(up[31d:1h])')).toContain('31 days');
+    expect(promqlSyntaxError('sum_over_time(sum(up)[10m:5s])')).toBeUndefined();
   });
   it.each(['up', 'sum(up)', 'vector(1)', 'up + 1', '(up)', 'rate(up[5m])'])(
     'accepts instant vector %s',

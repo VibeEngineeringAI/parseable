@@ -374,11 +374,7 @@ fn stale_markers_remove_instant_series_and_are_ignored_in_ranges() {
 
 #[test]
 fn unsupported_features_and_invalid_inputs_fail_explicitly() {
-    for query in [
-        "rate(cpu[5m:1m])",
-        "histogram_avg(cpu)",
-        "sort_by_label(cpu, \"job\")",
-    ] {
+    for query in ["histogram_avg(cpu)", "sort_by_label(cpu, \"job\")"] {
         assert!(
             matches!(QueryPlan::parse(query), Err(PromqlError::Unsupported(_))),
             "query {query}"
@@ -1383,4 +1379,155 @@ fn label_operations_reject_invalid_arguments_collisions_and_excessive_expansion(
         evaluate(&QueryPlan::parse(&expr).unwrap(), &data, 0),
         Err(PromqlError::Limit(_))
     ));
+}
+
+#[test]
+fn subqueries_align_to_epoch_and_match_reference_at_nested_boundaries() {
+    let data = [
+        series(
+            "g",
+            &[("host", "a")],
+            &[
+                (0, 1.),
+                (5000, 2.),
+                (10000, 3.),
+                (15000, 4.),
+                (20000, 5.),
+                (25000, 6.),
+                (30000, 7.),
+            ],
+        ),
+        series(
+            "g",
+            &[("host", "b")],
+            &[
+                (0, 10.),
+                (5000, 20.),
+                (10000, 30.),
+                (15000, 40.),
+                (20000, 50.),
+                (25000, 60.),
+                (30000, 70.),
+            ],
+        ),
+    ];
+    for (expr, time, expected) in [
+        ("sum_over_time(sum(g)[15s:5s])", 21000, 132.),
+        ("sum_over_time(sum(g)[15s:5s])", 20000, 132.),
+        (
+            "sum_over_time(sum(g offset 5s)[15s:5s] offset 5s)",
+            25000,
+            99.,
+        ),
+        ("sum_over_time(sum(g)[15s:5s] @ 20)", 30000, 132.),
+        (
+            "sum_over_time(sum_over_time(sum(g)[10s:5s])[10s:5s])",
+            20000,
+            176.,
+        ),
+        ("sum_over_time(vector(time())[15s:5s])", 21000, 45.),
+        ("sum_over_time(vector(time())[15s:5s])", -1, -30.),
+        ("sum_over_time(vector(time())[2m:])", 121000, 180.),
+        ("sum_over_time(sum(g)[15s:5s] offset -5s)", 15000, 132.),
+        ("rate(sum(g)[15s:5s])", 20000, 2.2),
+    ] {
+        let p = point(expr, &data, time);
+        assert_eq!(p.sample.timestamp_ms, time);
+        assert!(p.labels.is_empty(), "{expr}");
+        near(p.sample.value, expected);
+    }
+    let QueryValue::Vector(points) = instant("last_over_time(g[10s:5s])", &data, 21000) else {
+        panic!()
+    };
+    assert_eq!(points.len(), 2);
+    for (p, s) in points.iter().zip(&data) {
+        assert_eq!(p.labels, s.labels);
+        near(p.sample.value, s.samples[4].value);
+    }
+    let QueryValue::Matrix(rows) = instant("sum(g)[10s:5s]", &data, 21000) else {
+        panic!()
+    };
+    assert_eq!(
+        rows[0].samples,
+        [
+            Sample {
+                timestamp_ms: 15000,
+                value: 44.
+            },
+            Sample {
+                timestamp_ms: 20000,
+                value: 55.
+            }
+        ]
+    );
+    assert_eq!(
+        instant("g[1s:5s]", &data, 23000),
+        QueryValue::Matrix(vec![])
+    );
+}
+
+#[test]
+fn subquery_scan_bounds_and_anchors_follow_outer_request() {
+    let plan = QueryPlan::parse("sum_over_time(sum(g offset 5s)[15s:5s] offset 5s)").unwrap();
+    assert_eq!(plan.required_history_ms(), 315_000);
+    assert_eq!(
+        plan.selectors()[0]
+            .sample_bounds(25_000, 36_000, Some(10_000))
+            .unwrap(),
+        (-294999, 25000)
+    );
+    let plan = QueryPlan::parse("sum_over_time(sum_over_time(g[10s:5s])[10s:5s] @ end())").unwrap();
+    assert_eq!(
+        plan.selectors()[0]
+            .sample_bounds(10_000, 21_000, Some(10_000))
+            .unwrap(),
+        (-289999, 20000)
+    );
+    let data = [series("g", &[], &[(10000, 1.), (20000, 3.), (21000, 7.)])];
+    let plan =
+        QueryPlan::parse("sum_over_time((g @ end() - g @ start())[10s:5s]) + time()").unwrap();
+    let QueryValue::Matrix(rows) = evaluate_range(&plan, &data, 10000, 21000, 10000).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        rows[0].samples,
+        [
+            Sample {
+                timestamp_ms: 10000,
+                value: 22.
+            },
+            Sample {
+                timestamp_ms: 20000,
+                value: 32.
+            }
+        ]
+    );
+}
+
+#[test]
+fn subquery_intermediate_work_and_cancellation_are_bounded() {
+    assert!(matches!(
+        QueryPlan::parse("sum_over_time(up[1h:1ms])"),
+        Err(PromqlError::Limit(_))
+    ));
+    let plan = QueryPlan::parse("sum_over_time(up[10s:1ms])").unwrap();
+    let data: Vec<_> = (0..26)
+        .map(|i| series("up", &[("id", &i.to_string())], &[(0, 1.)]))
+        .collect();
+    let mut budget = ExecutionBudget::default();
+    assert!(
+        matches!(evaluate_with_budget(&plan,&data,10000,&mut budget),Err(PromqlError::Limit(message)) if message.contains("intermediate"))
+    );
+    assert!(budget.peak_state_bytes() < 5 * 1024 * 1024);
+    let (mut budget, guard) = ExecutionBudget::cancellable();
+    let mut context = Context::new(&plan, &data, 0, 10000, &mut budget).unwrap();
+    drop(guard);
+    let Expr::Call(call) = plan.expr.as_ref() else {
+        panic!()
+    };
+    let Expr::Subquery(sub) = call.args.args[0].as_ref() else {
+        panic!()
+    };
+    assert!(matches!(context.subquery(sub), Err(PromqlError::Cancelled)));
 }

@@ -342,6 +342,8 @@ def main():
         (f"{query} unless on(scenario) {counter}", 2.5, labels),
         (f"{query} - on(job) group_left {counter}", -0.5, None),
         (f"{counter} - on(job) group_right {query}", 0.5, None),
+        (f"sum_over_time(({query} * 2)[30s:5s])", 30.0, None),
+        (f"sum_over_time(sum_over_time({query}[10s:5s])[10s:5s])", 10.0, None),
         (f"deriv({query}[2m])", 0.125, None),
         (f"predict_linear({query}[2m], 10)", 12.5, None),
         (f"quantile(0.5, {metric})", 5.75, {}),

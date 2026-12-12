@@ -139,14 +139,23 @@ export function promqlSyntaxError(query: string): string | undefined {
   const tree = parser.parse(query);
   let invalid = false,
     excessiveHistory = false;
+  const history = [0];
   tree.iterate({
     enter(node) {
       if (node.type.isError) invalid = true;
-      if (
-        node.name === 'NumberDurationLiteralInDurationContext' &&
-        (parseDuration(query.slice(node.from, node.to)) ?? 0) > 31 * 86400
-      )
-        excessiveHistory = true;
+      let seconds = history[history.length - 1];
+      if (node.name === 'SubqueryExpr' || node.name === 'MatrixSelector') {
+        // Only the first duration is the window. The second is the resolution.
+        const window = node.node.getChild('NumberDurationLiteralInDurationContext');
+        if (window) seconds += parseDuration(query.slice(window.from, window.to)) ?? 0;
+        if (node.name === 'SubqueryExpr') history.push(seconds);
+      } else if (node.name === 'VectorSelector' && node.node.parent?.name !== 'MatrixSelector') {
+        seconds += 300;
+      }
+      if (seconds > 31 * 86400) excessiveHistory = true;
+    },
+    leave(node) {
+      if (node.name === 'SubqueryExpr') history.pop();
     },
   });
   if (invalid) return 'Enter a valid PromQL expression.';

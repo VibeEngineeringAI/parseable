@@ -256,6 +256,14 @@ def main():
                 or named[0]["metric"].get("team") != "blue"):
             fail(f"unexpected dashboard labels: {named}")
 
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f"max_over_time(sum({all_scenarios})[15s:5s])"},
+        )
+        peak = expect_success(status, raw, "dashboard subquery").get("result", [])
+        if len(peak) != 1 or peak[0]["metric"] or float(peak[0]["value"][1]) != 11.5:
+            fail(f"unexpected dashboard subquery: {peak}")
+
         conflict_status, conflict_raw = request(
             "/prometheus/api/v1/query",
             params={"query": metric_query, "stream": stream + "_other"},

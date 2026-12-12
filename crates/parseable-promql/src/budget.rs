@@ -104,6 +104,15 @@ impl ExecutionBudget {
         Ok(())
     }
 
+    pub(super) fn scratch_bytes(&self) -> usize {
+        self.scratch
+    }
+
+    pub(super) fn restore_scratch(&mut self, checkpoint: usize) {
+        debug_assert!(checkpoint <= self.scratch);
+        self.scratch = checkpoint;
+    }
+
     pub(super) fn start_step(&mut self) {
         self.scratch = 0;
     }
