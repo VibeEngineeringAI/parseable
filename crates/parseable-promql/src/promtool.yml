@@ -345,3 +345,25 @@ tests:
         eval_time: 20s
         exp_samples:
           - {labels: '{}', value: 10}
+  - name: classic-histogram-interpolation
+    interval: 1s
+    input_series:
+      - series: 'latency_bucket{le="1.0",job="api"}'
+        values: '20 20'
+      - series: 'latency_bucket{le="2.0",job="api"}'
+        values: '100 19'
+      - series: 'latency_bucket{le="+Inf",job="api"}'
+        values: '100 40'
+    promql_expr_test:
+      - expr: 'histogram_quantile(0.5, latency_bucket)'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1.375}]
+      - expr: 'histogram_quantile(0.99, latency_bucket)'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1.9875}]
+      - expr: 'histogram_quantile(0.75, latency_bucket)'
+        eval_time: 1s
+        exp_samples: [{labels: '{job="api"}', value: 2}]
+      - expr: 'histogram_quantile(0.5, latency_bucket{le!="+Inf"}) != bool histogram_quantile(0.5, latency_bucket{le!="+Inf"})'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1}]

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 mod budget;
+mod histogram;
 mod ranking;
 mod rolling;
 mod spill;
@@ -64,6 +65,7 @@ const FUNCTIONS: &[&str] = &[
     "time",
     "sort",
     "sort_desc",
+    "histogram_quantile",
     "quantile_over_time",
     "stddev_over_time",
     "stdvar_over_time",
@@ -1066,7 +1068,9 @@ impl<'a> Context<'a> {
         let name = call.func.name;
         let (arg, quantile) = match (name, call.args.args.as_slice()) {
             ("time", []) => return Ok(EvalValue::Scalar(self.timestamp_ms as f64 / 1000.0)),
-            ("quantile_over_time", [q, arg]) => (arg, Some(self.scalar_argument(q)?)),
+            ("quantile_over_time" | "histogram_quantile", [q, arg]) => {
+                (arg, Some(self.scalar_argument(q)?))
+            }
             (_, [arg]) => (arg, None),
             _ => return Err(evaluation("unexpected function arguments")),
         };
@@ -1082,6 +1086,10 @@ impl<'a> Context<'a> {
                     series_idx: None,
                 }]))
             }
+            EvalValue::Vector(points) if name == "histogram_quantile" => self.histogram_quantile(
+                quantile.ok_or_else(|| evaluation("expected quantile"))?,
+                points,
+            ),
             EvalValue::Vector(points) if name == "scalar" => {
                 Ok(EvalValue::Scalar(if points.len() == 1 {
                     points[0].sample.value

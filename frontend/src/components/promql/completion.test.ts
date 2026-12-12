@@ -45,6 +45,7 @@ describe('PromQL completion', () => {
     ];
     expect(filterSupportedCompletions(options).map((option) => option.label)).toEqual([
       'rate',
+      'histogram_quantile',
       'sum',
       'sort',
       'sort_desc',
@@ -57,6 +58,7 @@ describe('PromQL completion', () => {
       'topk(5, sum(rate(vector[5m])))',
       'topk',
       'sum(rate(vector[5m]))',
+      'histogram_quantile(0.99, vector)',
       'on',
       'offset',
       '@',

@@ -376,7 +376,7 @@ fn stale_markers_remove_instant_series_and_are_ignored_in_ranges() {
 fn unsupported_features_and_invalid_inputs_fail_explicitly() {
     for query in [
         "rate(cpu[5m:1m])",
-        "histogram_quantile(0.9, cpu)",
+        "histogram_avg(cpu)",
         "cpu or other",
         "cpu * on (job) group_left other",
     ] {
@@ -960,4 +960,55 @@ fn rate_extrapolation_uses_the_shifted_window_even_when_evaluation_is_later() {
         near(p.sample.value, 1.);
         assert_eq!(p.sample.timestamp_ms, 30_000);
     }
+}
+
+#[test]
+fn classic_histogram_quantiles_match_promtool_and_preserve_non_bucket_labels() {
+    let buckets = [("1.0", 20., 20.), ("2.0", 100., 19.), ("+Inf", 100., 40.)].map(|(le, a, b)| {
+        series(
+            "latency_bucket",
+            &[("le", le), ("job", "api")],
+            &[(0, a), (1000, b)],
+        )
+    });
+    for (q, time, expected) in [(0.5, 0, 1.375), (0.99, 0, 1.9875), (0.75, 1000, 2.)] {
+        let result = point(
+            &format!("histogram_quantile({q}, latency_bucket)"),
+            &buckets,
+            time,
+        );
+        assert_eq!(result.labels, Labels::from([("job".into(), "api".into())]));
+        assert_eq!(result.sample.timestamp_ms, time);
+        near(result.sample.value, expected);
+    }
+    assert!(
+        point("histogram_quantile(0.5, latency_bucket)", &buckets[..2], 0)
+            .sample
+            .value
+            .is_nan()
+    );
+    let infinite = [
+        series("b", &[("le", "2")], &[(0, 1.)]),
+        series("b", &[("le", "+Inf")], &[(0, f64::INFINITY)]),
+    ];
+    near(
+        point("histogram_quantile(0.5,b)", &infinite, 0)
+            .sample
+            .value,
+        2.,
+    );
+    let zero = [
+        series("b", &[("le", "2")], &[(0, 0.)]),
+        series("b", &[("le", "+Inf")], &[(0, 0.)]),
+    ];
+    assert!(
+        point("histogram_quantile(0.5,b)", &zero, 0)
+            .sample
+            .value
+            .is_nan()
+    );
+    assert_eq!(
+        instant("histogram_quantile(0.5,vector(1))", &[], 0),
+        QueryValue::Vector(vec![])
+    );
 }

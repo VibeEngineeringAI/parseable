@@ -98,6 +98,47 @@ def bucket_counter(now_ns):
     }
 
 
+def histogram(now_ns):
+    return {
+        "name": "latency",
+        "histogram": {
+            "aggregationTemporality": 2,
+            "dataPoints": [
+                {
+                    "timeUnixNano": str(now_ns - i * 5_000_000_000),
+                    "count": str(count),
+                    "sum": count * 1.2,
+                    "explicitBounds": [1., 2.],
+                    "bucketCounts": [str(count // 5), str(4 * count // 5), "0"],
+                }
+                # Reset between the first and second samples.
+                for i, count in [(2, 150), (1, 95), (0, 100)]
+            ],
+        },
+    }
+
+
+def check_histogram(stream, now_ns):
+    now = now_ns / 1_000_000_000
+    for expr, expected in [
+        ("latency_count", 100),
+        ("rate(latency_count[15s])", 10),
+        ("latency_sum", 120),
+        ('latency_bucket{le="+Inf"}', 100),
+        ("histogram_quantile(0.99, latency_bucket)", 1.9875),
+        ("histogram_quantile(0.5, sum by(le)(rate(latency_bucket[15s])))", 1.375),
+    ]:
+        status, raw = request("/prometheus/api/v1/query", {"query": expr, "time": now}, stream=stream)
+        rows = assert_success(status, decode_json(status, raw, expr), expr)["result"]
+        if len(rows) != 1 or not abs(float(rows[0]["value"][1]) - expected) < 1e-9:
+            fail(f"unexpected histogram result for {expr}: {rows}")
+    status, raw = request("/prometheus/api/v1/label/le/values", {
+        "match[]": "latency_bucket", "start": now - 60, "end": now + 1,
+    }, stream=stream)
+    if assert_success(status, decode_json(status, raw, "le"), "le") != ["+Inf", "1.0", "2.0"]:
+        fail("unexpected histogram bounds in label discovery")
+
+
 def check_bucket_ranking(stream, now_ns):
     query = "topk(5, sum by (bucket) (rate(tigris_request_duration_0000_count[15s])))"
     start = now_ns // 1_000_000 / 1000 + 10
@@ -163,6 +204,7 @@ def main():
                         "scope": {"name": "parseable-promql-smoke"},
                         "metrics": [
                             bucket_counter(now_ns),
+                            histogram(now_ns),
                             {
                                 "name": metric,
                                 "gauge": {
@@ -251,6 +293,7 @@ def main():
         fail(f"instant query returned {value!r}, expected latest blue sample 2.5")
 
     check_bucket_ranking(stream, now_ns)
+    check_histogram(stream, now_ns)
 
     # The samples were ingested 30 minutes after their source timestamps.
     # Exercise both directions of time travel outside the ordinary lookback.
@@ -367,7 +410,7 @@ def main():
 
     status, body = request(
         "/prometheus/api/v1/query",
-        {"query": f"histogram_quantile(0.5, {metric})"},
+        {"query": f"histogram_avg({metric})"},
         stream=stream,
     )
     response = decode_json(status, body, "evaluation-error response")

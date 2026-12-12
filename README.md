@@ -76,6 +76,8 @@ Access the UI at http://localhost:8000. Log in with the default credentials `adm
 
 Source builds of this fork include a [community PromQL query API](docs/promql.md) for OTLP metrics, with instant and range queries and no Enterprise dependency. See the guide for the supported language subset and limits.
 
+Cumulative OTLP explicit histograms expose `<name>_count`, `<name>_sum` (when present) and `<name>_bucket` at query time. Each bucket includes all counts through its `le` bound, with `le="+Inf"` equal to the total count. Use `histogram_quantile(0.95, sum by (le) (rate(duration_bucket[5m])))` to handle counter resets per series before summing. Delta histograms are unsupported. Stored scalar names remain queryable. Queries reject collisions between stored and virtual series with identical names and labels, and bucket projections reserve `le`.
+
 For optional multi-process ranking on Unix, build `cargo build --release -p parseable-promql --bin parseable-promql-worker`. Start one worker per private absolute socket path, for example `target/release/parseable-promql-worker /run/parseable/rates-1.sock`. Use a directory restricted to the service account. Set `P_PROMQL_WORKER_SOCKETS` on the query server to a comma-separated list of up to eight such paths. For remote workers, use a trusted encrypted Unix socket forward. The worker also accepts `--stdio` for a single supervised connection.
 
 With workers configured, the server sends complete numeric series for supported `topk(k, sum by (...) (rate(metric[window])))` queries. It retains dataset access and labels, merges partial sums at each timestamp and then ranks globally. A failed worker fails that query. Leave the setting unset for in-process evaluation.

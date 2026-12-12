@@ -199,7 +199,7 @@ test('anchored offsets keep each host visible at every range step', async ({ pag
 
 test('an unsupported real query displays the verbatim 422 execution message', async ({ page }) => {
   await signIn(page);
-  const query = `histogram_quantile(0.5, ${gaugeQuery})`;
+  const query = `histogram_avg(${gaugeQuery})`;
   await page.getByRole('textbox', { name: 'PromQL query A', exact: true }).fill(query);
   const failed = page.waitForResponse(
     (response) =>

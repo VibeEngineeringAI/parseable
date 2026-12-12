@@ -28,6 +28,7 @@
     "time",
     "sort",
     "sort_desc",
+    "histogram_quantile",
     "quantile_over_time",
     "stddev_over_time",
     "stdvar_over_time"
