@@ -135,7 +135,7 @@ fn execution_batch_size() -> usize {
     batch_size
 }
 
-fn sql_timeout_secs() -> u64 {
+pub(crate) fn sql_timeout_secs() -> u64 {
     let sql_timeout = PARSEABLE.options.sql_timeout;
     // As for the batch size: the options tests run with have a zero timeout,
     // under which no query that has to wait for anything can finish.

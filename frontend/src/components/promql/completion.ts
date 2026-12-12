@@ -14,8 +14,14 @@ import capabilities from './capabilities.json';
 
 const supportedFunctions = new Set(capabilities.functions);
 const supportedAggregations = new Set(capabilities.aggregations);
-const supportedKeywords = new Set(['by', 'without', 'bool', 'on', 'ignoring']);
-const unsupportedOperators = new Set([
+const supportedKeywords = new Set([
+  'by',
+  'without',
+  'bool',
+  'on',
+  'ignoring',
+  'group_left',
+  'group_right',
   'and',
   'or',
   'unless',
@@ -23,9 +29,8 @@ const unsupportedOperators = new Set([
   '@',
   'start()',
   'end()',
-  '</',
-  '>/',
 ]);
+const unsupportedOperators = new Set(['</', '>/']);
 
 export function filterSupportedCompletions(options: readonly Completion[]): Completion[] {
   return options.filter((option) => {

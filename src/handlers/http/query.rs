@@ -36,7 +36,8 @@ use arrow_schema::DataType;
 use bytes::Bytes;
 use chrono::Utc;
 use datafusion::error::DataFusionError;
-use datafusion::execution::context::SessionState;
+use datafusion::execution::{SendableRecordBatchStream, context::SessionState};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::sql::sqlparser::parser::ParserError;
 use futures::stream::once;
 use futures::{Stream, StreamExt, future};
@@ -185,6 +186,78 @@ pub async fn get_records_and_fields_for_authorized_query(
     authorized_tables: &[String],
     tenant_id: &Option<String>,
 ) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+    let query = plan_authorized_query(query_request, authorized_tables, tenant_id).await?;
+    let (records, fields) = execute(query, false, tenant_id).await?;
+
+    let records = match records {
+        Either::Left(vec_rb) => vec_rb,
+        Either::Right(_) => {
+            return Err(QueryError::CustomError("Reject streaming response".into()));
+        }
+    };
+
+    Ok((Some(records), Some(fields)))
+}
+
+/// Stream batches for a caller that has already authorized and loaded the datasets.
+pub(crate) async fn stream_for_authorized_query(
+    query_request: &Query,
+    authorized_tables: &[String],
+    tenant_id: &Option<String>,
+) -> Result<SendableRecordBatchStream, QueryError> {
+    let query = plan_authorized_query(query_request, authorized_tables, tenant_id).await?;
+    // execute(true) returns when the partitions have started. Keep one SQL
+    // deadline for setup and all subsequent reads, even across backpressure.
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(
+        crate::query::sql_timeout_secs(),
+    ));
+    let Either::Right(stream) = execute(query, true, tenant_id).await?.0 else {
+        return Err(QueryError::CustomError(
+            "Expected streaming response".into(),
+        ));
+    };
+    Ok(with_scan_deadline(stream, deadline))
+}
+
+fn with_scan_deadline(
+    stream: SendableRecordBatchStream,
+    deadline: tokio::time::Sleep,
+) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    let batches = futures::stream::try_unfold(
+        (stream, Box::pin(deadline)),
+        |(mut stream, mut deadline)| async move {
+            tokio::select! {
+                biased;
+                _ = &mut deadline => Err(DataFusionError::Execution("SQL scan timed out".into())),
+                batch = stream.next() => Ok(batch.transpose()?.map(|batch| (batch, (stream, deadline)))),
+            }
+        },
+    );
+    Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn promql_authorized_scan_timeout_ends_pending_reads_with_an_error() {
+    let pending = RecordBatchStreamAdapter::new(
+        Arc::new(arrow_schema::Schema::empty()),
+        futures::stream::pending(),
+    );
+    let mut stream = with_scan_deadline(
+        Box::pin(pending),
+        tokio::time::sleep(std::time::Duration::ZERO),
+    );
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("SQL scan timed out"));
+    assert!(stream.next().await.is_none());
+}
+
+async fn plan_authorized_query(
+    query_request: &Query,
+    authorized_tables: &[String],
+    tenant_id: &Option<String>,
+) -> Result<LogicalQuery, QueryError> {
     let time_range =
         TimeRange::parse_query_time(&query_request.start_time, &query_request.end_time)?;
     let sql = ReadOnlySql::parse(&query_request.query)?;
@@ -205,17 +278,7 @@ pub async fn get_records_and_fields_for_authorized_query(
         .catalog
         .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
 
-    let query: LogicalQuery = into_query(query_request, sql, &session_state, time_range).await?;
-    let (records, fields) = execute(query, false, tenant_id).await?;
-
-    let records = match records {
-        Either::Left(vec_rb) => vec_rb,
-        Either::Right(_) => {
-            return Err(QueryError::CustomError("Reject streaming response".into()));
-        }
-    };
-
-    Ok((Some(records), Some(fields)))
+    into_query(query_request, sql, &session_state, time_range).await
 }
 
 pub async fn query(req: HttpRequest, query_request: Query) -> Result<HttpResponse, QueryError> {

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Community PromQL HTTP API over existing OTLP metric datasets.
 
+mod histogram;
+
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
+use std::io::{self, Read, Seek, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,16 +22,22 @@ use arrow_array::{
 use arrow_json::writer::{EncoderOptions, NullableEncoder, make_encoder};
 use arrow_schema::{DataType, FieldRef, TimeUnit};
 use chrono::{DateTime, NaiveDateTime, Utc};
+use datafusion::execution::{
+    SendableRecordBatchStream,
+    disk_manager::DiskManager,
+    spill_file::{SpillFile, SpillWriter},
+};
+use futures::StreamExt;
 use once_cell::sync::Lazy;
 use serde_json::{Number, Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::event::format::LogSource;
 use crate::handlers::http::middleware::RouteExt;
-use crate::handlers::http::query::{Query, get_records_and_fields_for_authorized_query};
+use crate::handlers::http::query::{Query, stream_for_authorized_query};
 use crate::otel::metrics::OTEL_METRICS_KNOWN_FIELD_LIST;
 use crate::parseable::PARSEABLE;
-use crate::promql::{self, Labels, QueryPlan, Sample, Series};
+use crate::promql::{self, ExecutionBudget, Labels, QueryPlan, Sample, Series};
 use crate::rbac::{Users, role::Action};
 use crate::utils::{
     actix::extract_session_key_from_req, get_tenant_id_from_request,
@@ -37,7 +46,6 @@ use crate::utils::{
 
 const MAX_RANGE_MS: i64 = 31 * 24 * 60 * 60 * 1000;
 const MAX_QUERY_BYTES: usize = 16 * 1024;
-const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const REQUEST_CAPACITY: usize = 32;
 const QUERY_CAPACITY: usize = 4;
 const PREVIEW_REQUEST_CAPACITY: usize = 8;
@@ -83,6 +91,18 @@ pub struct ApiError {
     status: StatusCode,
     kind: &'static str,
     message: String,
+}
+
+impl From<promql::PromqlError> for ApiError {
+    fn from(error: promql::PromqlError) -> Self {
+        match error {
+            promql::PromqlError::Worker => Self::unavailable("unavailable", &error.to_string()),
+            promql::PromqlError::Cancelled => {
+                Self::unavailable("canceled", "PromQL query canceled")
+            }
+            _ => Self::execution(error.to_string()),
+        }
+    }
 }
 
 impl ApiError {
@@ -294,7 +314,7 @@ fn metadata_parameters(
             let plan = QueryPlan::parse(&value).map_err(|e| ApiError::bad(e.to_string()))?;
             if !matches!(
                 promql_parser::parser::parse(&value),
-                Ok(promql_parser::parser::Expr::VectorSelector(_))
+                Ok(promql_parser::parser::Expr::VectorSelector(vs)) if vs.at.is_none() && vs.offset.is_none()
             ) {
                 return Err(ApiError::bad("match[] must be an instant-vector selector"));
             }
@@ -363,28 +383,32 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
             ApiError::unavailable("unavailable", "PromQL query service unavailable")
         })?;
         let plan = QueryPlan::parse("{__name__=~\".+\"}").expect("constant selector");
-        let batches =
+        let stream =
             load_batches(&plan, &dataset, &tenant, start, end, BatchPurpose::Metadata).await?;
-        let body = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let values = discover_labels(&batches, &selectors, name.as_deref())?;
-            let truncated = limit > 0 && values.len() > limit;
-            let values: Vec<_> = values
-                .into_iter()
-                .take(if limit == 0 {
-                    promql::MAX_SERIES
-                } else {
-                    limit
-                })
-                .collect();
-            let mut response = json!({"status":"success", "data":values});
-            if truncated {
-                response["warnings"] = json!(["metadata results truncated to the requested limit"]);
-            }
-            serde_json::to_vec(&response).map_err(|e| ApiError::execution(e.to_string()))
-        })
-        .await
-        .map_err(|_| ApiError::execution("PromQL metadata worker failed"))??;
+        let body = run_scan(
+            permit,
+            stream,
+            ScanLimits::new(promql::MAX_SERIES, promql::MAX_SCAN_BYTES),
+            move |batches, budget| {
+                let values = discover_label_stream(batches, &selectors, name.as_deref(), budget)?;
+                let truncated = limit > 0 && values.len() > limit;
+                let values: Vec<_> = values
+                    .into_iter()
+                    .take(if limit == 0 {
+                        promql::MAX_SERIES
+                    } else {
+                        limit
+                    })
+                    .collect();
+                let mut response = json!({"status":"success", "data":values});
+                if truncated {
+                    response["warnings"] =
+                        json!(["metadata results truncated to the requested limit"]);
+                }
+                serde_json::to_vec(&response).map_err(|e| ApiError::execution(e.to_string()))
+            },
+        )
+        .await?;
         Ok(HttpResponse::Ok()
             .content_type("application/json")
             .body(body))
@@ -394,10 +418,11 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
         .map_err(|_| ApiError::unavailable("timeout", "PromQL metadata query timed out"))?
 }
 
-fn discover_labels(
-    batches: &[RecordBatch],
+fn discover_label_stream(
+    batches: impl Iterator<Item = Result<RecordBatch, ApiError>>,
     selectors: &[QueryPlan],
     name: Option<&str>,
+    budget: &ExecutionBudget,
 ) -> Result<BTreeSet<String>, ApiError> {
     let mut result = BTreeSet::new();
     let mut work = 0usize;
@@ -410,25 +435,18 @@ fn discover_labels(
     let options = EncoderOptions::default();
     let mut scratch = Vec::new();
     for batch in batches {
+        let batch = batch?;
+        let batch = &batch;
         if batch.num_rows() == 0 {
             continue;
         }
+        let mut hist = histogram::Histogram::new(batch, None);
         let metric_name = find_str_column(batch, "metric_name");
         let metric_type = find_str_column(batch, "metric_type");
         let aggregation_temporality = find_numeric_column(batch, "aggregation_temporality");
         let mut label_cols = collect_label_columns(batch, &options)?;
-        for row in 0..batch.num_rows() {
-            let mt = metric_type.as_ref().and_then(|col| col.value_at(row));
-            if mt != Some("gauge")
-                && !(mt == Some("sum")
-                    && aggregation_temporality
-                        .as_ref()
-                        .and_then(|col| col.value_at(row))
-                        == Some(2.0))
-            {
-                continue;
-            }
-            let labels = metric_labels_at(&metric_name, &mut label_cols, row, &mut scratch)?;
+        let mut discover = |labels: &Labels| -> Result<(), ApiError> {
+            budget.check()?;
             let bytes = labels
                 .iter()
                 .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(1))
@@ -443,21 +461,58 @@ fn discover_labels(
                 && !selectors
                     .iter()
                     .flat_map(QueryPlan::selectors)
-                    .any(|s| s.matches(&labels))
+                    .any(|s| s.matches(labels))
             {
-                continue;
+                return Ok(());
             }
             if let Some(name) = name {
                 if let Some(value) = labels.get(name) {
                     result.insert(value.clone());
                 }
             } else {
-                result.extend(labels.into_keys());
+                result.extend(labels.keys().cloned());
             }
             if result.len() > promql::MAX_SERIES {
                 return Err(ApiError::execution(
                     "metadata exceeds 10000 distinct values; narrow the query",
                 ));
+            }
+
+            Ok(())
+        };
+        for row in 0..batch.num_rows() {
+            budget.check()?;
+            let mt = metric_type.as_ref().and_then(|col| col.value_at(row));
+            if mt != Some("gauge")
+                && !(matches!(mt, Some("sum" | "histogram" | "exponential_histogram"))
+                    && aggregation_temporality
+                        .as_ref()
+                        .and_then(|col| col.value_at(row))
+                        == Some(2.0))
+            {
+                continue;
+            }
+            let mut labels = metric_labels_at(&metric_name, &mut label_cols, row, &mut scratch)?;
+            if mt == Some("histogram") {
+                let base = labels.remove("__name__").unwrap();
+                hist.visit(row, &base, false, |metric, le, _| {
+                    labels.insert("__name__".into(), metric.into());
+                    if let Some(le) = le {
+                        if labels.contains_key("le") {
+                            return Err(ApiError::execution(
+                                "histogram has a reserved le attribute",
+                            ));
+                        }
+                        labels.insert("le".into(), le);
+                        discover(&labels)?;
+                        labels.remove("le");
+                        Ok(())
+                    } else {
+                        discover(&labels)
+                    }
+                })?;
+            } else {
+                discover(&labels)?;
             }
         }
     }
@@ -622,6 +677,47 @@ pub(crate) async fn dashboard_query(
     .map_err(|_| ApiError::unavailable("timeout", "PromQL query timed out"))?
 }
 
+// Connect only after the authorized scan. Socket paths are server settings,
+// never part of a query. The blocking consumer holds its admission permit
+// until the last worker reply or error.
+#[cfg(unix)]
+fn rank_workers(
+    paths: &[std::path::PathBuf],
+    budget: &ExecutionBudget,
+) -> Result<Vec<promql::RankWorker>, promql::PromqlError> {
+    use promql::PromqlError::Worker;
+    if paths.len() > promql::MAX_RANK_WORKERS {
+        return Err(Worker);
+    }
+    let timeout = Duration::from_secs(2);
+    paths
+        .iter()
+        .map(|path| {
+            budget.check()?;
+            if !path.is_absolute() {
+                return Err(Worker);
+            }
+            let stream = tokio::runtime::Handle::current()
+                .block_on(async {
+                    tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path)).await
+                })
+                .map_err(|_| Worker)?
+                .map_err(|_| Worker)?
+                .into_std()
+                .map_err(|_| Worker)?;
+            stream.set_nonblocking(false).map_err(|_| Worker)?;
+            stream.set_read_timeout(Some(timeout)).map_err(|_| Worker)?;
+            stream
+                .set_write_timeout(Some(timeout))
+                .map_err(|_| Worker)?;
+            Ok(promql::RankWorker::new(
+                stream.try_clone().map_err(|_| Worker)?,
+                stream,
+            ))
+        })
+        .collect()
+}
+
 /// Shared storage/evaluation worker. Callers authorize the concrete dataset,
 /// bound admission and apply a deadline before entering this service.
 #[allow(clippy::too_many_arguments)]
@@ -639,24 +735,175 @@ async fn execute_query<T: Send + 'static>(
         slots.clone().acquire_owned().await.map_err(|_| {
             ApiError::unavailable("unavailable", "PromQL query service unavailable")
         })?;
-    let batches = load_batches(&plan, dataset, tenant, start, end, BatchPurpose::Query).await?;
-    // Retain the execution permit through conversion and output construction,
-    // even if the caller's timeout expires while this worker is running.
+    let stream = load_batches(
+        &plan,
+        dataset,
+        tenant,
+        start,
+        end,
+        BatchPurpose::Query(step),
+    )
+    .await?;
+    run_scan(
+        permit,
+        stream,
+        ScanLimits::query(&plan),
+        move |batches, budget| {
+            let data = if let Some(rolling) = plan.rolling() {
+                #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
+                let allocations = tracing::enabled!(tracing::Level::DEBUG)
+                    .then(|| tikv_jemalloc_ctl::thread::allocatedp::read().ok())
+                    .flatten()
+                    .map(|counter| {
+                        let start = counter.get();
+                        (counter, start)
+                    });
+                let mut scanned = 0;
+                let mut grouped = GroupedSeries {
+                    rolling: Some(promql::RollingInput::new(|| {
+                        let runtime = crate::query::QUERY_SESSION.get_ctx().runtime_env();
+                        QuerySpill::create(&runtime.disk_manager)
+                    })),
+                    ..Default::default()
+                };
+                for batch in batches {
+                    let batch = batch?;
+                    scanned += batch.num_rows();
+                    group_rows(&plan, &mut grouped, &batch, budget)?;
+                }
+                if grouped.rolling.is_none() {
+                    let series = finish_series(grouped, budget)?;
+                    let result = match step {
+                        Some(step) => promql::evaluate_range_with_budget(
+                            &plan, &series, start, end, step, budget,
+                        )?,
+                        None => promql::evaluate_with_budget(&plan, &series, end, budget)?,
+                    };
+                    budget.check()?;
+                    return finish(result);
+                }
+                let labels = grouped.entries.into_iter().map(|s| s.labels).collect();
+                #[cfg(unix)]
+                let mut workers = if rolling.supports_workers() {
+                    rank_workers(&PARSEABLE.options.promql_worker_sockets, budget)?
+                } else {
+                    Vec::new()
+                };
+                #[cfg(not(unix))]
+                let mut workers = Vec::new();
+                let result = rolling.evaluate_with_workers(
+                    grouped.rolling.unwrap(),
+                    labels,
+                    (start, end, step),
+                    budget,
+                    &mut workers,
+                )?;
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
+                    let alloc_bytes =
+                        allocations.map(|(counter, start)| counter.get().wrapping_sub(start));
+                    #[cfg(any(target_env = "msvc", feature = "hotpath"))]
+                    let alloc_bytes: Option<u64> = None;
+                    tracing::debug!(
+                        scanned,
+                        matched = grouped.expanded,
+                        state_bytes = budget.peak_state_bytes(),
+                        coordinator_alloc_bytes = ?alloc_bytes,
+                        "PromQL rolling evaluation complete"
+                    );
+                    for (worker, connection) in workers.iter().enumerate() {
+                        let stats = connection.stats();
+                        tracing::debug!(
+                            worker,
+                            series = stats.series,
+                            samples = stats.samples,
+                            live_samples = stats.live_samples,
+                            rates = stats.rates,
+                            partial_sums = stats.partial_sums,
+                            state_bytes = stats.peak_state_bytes,
+                            "PromQL partial sums merged"
+                        );
+                    }
+                }
+                result
+            } else {
+                let series = read_series(&plan, batches, budget)?;
+                match step {
+                    Some(step) => {
+                        promql::evaluate_range_with_budget(&plan, &series, start, end, step, budget)
+                    }
+                    None => promql::evaluate_with_budget(&plan, &series, end, budget),
+                }?
+            };
+            budget.check()?;
+            finish(data)
+        },
+    )
+    .await
+}
+
+// Only the blocking consumer owns grouped state. Reserve space before polling
+// DataFusion so a slow converter can queue at most one additional batch here.
+// An explicit end marker distinguishes success from a cancelled producer.
+async fn run_scan<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    stream: Option<SendableRecordBatchStream>,
+    limits: ScanLimits,
+    work: impl FnOnce(Scan, &mut ExecutionBudget) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (tx, rx) = mpsc::channel(1);
+    let producer = async move {
+        if let Some(mut stream) = stream {
+            while let Ok(slot) = tx.reserve().await {
+                match stream.next().await {
+                    Some(Ok(batch)) => slot.send(Some(batch)),
+                    Some(Err(e)) => return Err(ApiError::execution(e.to_string())),
+                    None => break,
+                }
+            }
+        }
+        let _ = tx.send(None).await;
+        Ok(())
+    };
+    let consumer = run_worker(permit, move |budget| {
+        let scan = Scan { rx, limits };
+        work(scan, budget)
+    });
+    let (_, result) = tokio::try_join!(producer, consumer)?;
+    Ok(result)
+}
+
+struct Scan {
+    rx: mpsc::Receiver<Option<RecordBatch>>,
+    limits: ScanLimits,
+}
+
+impl Iterator for Scan {
+    type Item = Result<RecordBatch, ApiError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.rx.blocking_recv() {
+            Some(Some(mut batch)) => Some(self.limits.admit(&mut batch).map(|()| batch)),
+            Some(None) => None,
+            None => Some(Err(ApiError::unavailable(
+                "canceled",
+                "PromQL scan canceled",
+            ))),
+        }
+    }
+}
+
+/// Keep the permit on the worker until it actually stops. The guard stays on
+/// the caller so timeout, client disconnect and task abort all signal it.
+async fn run_worker<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce(&mut ExecutionBudget) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (mut budget, _cancel_on_drop) = ExecutionBudget::cancellable();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        // Read typed columns directly from each Arrow batch without
-        // intermediate JSON serialization or per-row serde_json maps.
-        let mut grouped = GroupedSeries::default();
-        for batch in batches {
-            group_rows(&plan, &mut grouped, &batch)?;
-        }
-        let series = finish_series(grouped)?;
-        let data = match step {
-            Some(step) => promql::evaluate_range(&plan, &series, start, end, step),
-            None => promql::evaluate(&plan, &series, end),
-        }
-        .map_err(|e| ApiError::execution(e.to_string()))?;
-        finish(data)
+        budget.check()?;
+        work(&mut budget)
     })
     .await
     .map_err(|_| ApiError::execution("PromQL worker failed"))?
@@ -686,6 +933,11 @@ fn alert_vector(data: promql::QueryValue) -> Result<Vec<(Labels, f64)>, ApiError
     samples
         .into_iter()
         .map(|point| {
+            if point.histogram.is_some() {
+                return Err(ApiError::execution(
+                    "reduce native histograms to numeric values for alerts",
+                ));
+            }
             if !point.sample.value.is_finite() {
                 return Err(ApiError::execution(
                     "PromQL alert returned a non-finite value",
@@ -760,33 +1012,77 @@ fn sql_string(value: &str) -> String {
 fn sql_ident(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
-/// Quoted OTLP names become equality matchers rather than selector names.
-/// Push down only a necessary exact-name condition; Rust retains all matchers.
-fn exact_metric_filter(plan: &QueryPlan) -> String {
-    let names: Option<Vec<_>> = plan
-        .selectors()
-        .iter()
-        .map(|selector| {
-            selector.metric.as_deref().or_else(|| {
-                selector.matchers.iter().find_map(|matcher| {
-                    (matcher.name == "__name__"
-                        && matches!(matcher.op, promql_parser::label::MatchOp::Equal))
-                    .then_some(matcher.value.as_str())
-                })
-            })
-        })
-        .collect();
-    match names {
-        Some(names) if !names.is_empty() => format!(
-            " AND \"metric_name\" IN ({})",
-            names
-                .into_iter()
-                .map(sql_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        _ => String::new(),
+fn sample_predicate(from: i64, through: i64) -> String {
+    let stop = through + 1;
+    format!(
+        r#"CAST("time_unix_nano" AS TIMESTAMP) >= to_timestamp_millis({from}) AND CAST("time_unix_nano" AS TIMESTAMP) < to_timestamp_millis({stop})"#
+    )
+}
+
+/// Keep each selector's time and label predicates together. The outer scan
+/// window is only a partition hint and may include delayed ingestion.
+fn scan_predicate(
+    plan: &QueryPlan,
+    schema: &arrow_schema::Schema,
+    start: i64,
+    end: i64,
+    purpose: BatchPurpose,
+) -> Result<Option<(i64, i64, String)>, ApiError> {
+    let BatchPurpose::Query(step) = purpose else {
+        return Ok(Some((start, end, sample_predicate(start, end))));
+    };
+    let mut from = i64::MAX;
+    let mut through = i64::MIN;
+    let mut clauses = Vec::new();
+    for selector in plan.selectors() {
+        let (left, right) = selector
+            .sample_bounds(start, end, step)
+            .map_err(|e| ApiError::bad(e.to_string()))?;
+        if right < 0 || left > right {
+            continue;
+        }
+        if right > 253_402_300_799_000 {
+            return Err(ApiError::bad("selector timestamp exceeds year 9999"));
+        }
+        let left = left.max(0);
+        from = from.min(left);
+        through = through.max(right);
+        let mut terms = vec![sample_predicate(left, right)];
+        if let Some(metric) = &selector.metric {
+            terms.push(histogram::predicate(metric, schema));
+        }
+        for matcher in &selector.matchers {
+            if !matches!(matcher.op, promql_parser::label::MatchOp::Equal) {
+                continue;
+            }
+            // Numeric/JSON labels use the evaluator's stringification. Missing
+            // and null labels can match empty strings, so leave those to Rust.
+            if matcher.name == "__name__" {
+                terms.push(histogram::predicate(&matcher.value, schema));
+                continue;
+            }
+            let column = if matcher.name != "le"
+                && !matcher.value.is_empty()
+                && is_label_field(&matcher.name)
+                && schema.field_with_name(&matcher.name).is_ok_and(|field| {
+                    matches!(
+                        field.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )
+                }) {
+                &matcher.name
+            } else {
+                continue;
+            };
+            terms.push(format!(
+                "{} = {}",
+                sql_ident(column),
+                sql_string(&matcher.value)
+            ));
+        }
+        clauses.push(format!("({})", terms.join(" AND ")));
     }
+    Ok((!clauses.is_empty()).then(|| (from, through, clauses.join(" OR "))))
 }
 
 fn rfc3339(ms: i64) -> Result<String, ApiError> {
@@ -797,7 +1093,7 @@ fn rfc3339(ms: i64) -> Result<String, ApiError> {
 
 #[derive(Clone, Copy)]
 enum BatchPurpose {
-    Query,
+    Query(Option<i64>),
     Metadata,
 }
 
@@ -808,7 +1104,7 @@ async fn load_batches(
     start: i64,
     end: i64,
     purpose: BatchPurpose,
-) -> Result<Vec<arrow_array::RecordBatch>, ApiError> {
+) -> Result<Option<SendableRecordBatchStream>, ApiError> {
     let stream = PARSEABLE
         .get_stream(dataset, tenant)
         .map_err(|e| ApiError::bad(e.to_string()))?;
@@ -822,11 +1118,11 @@ async fn load_batches(
         ));
     }
     if plan.selectors().is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let schema = stream.get_schema();
     if schema.fields().is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     for name in ["metric_name", "time_unix_nano"] {
         if schema.field_with_name(name).is_err() {
@@ -834,33 +1130,44 @@ async fn load_batches(
         }
     }
     let metadata_only = matches!(purpose, BatchPurpose::Metadata);
-    let from = start
-        .saturating_sub(if metadata_only {
-            0
-        } else {
-            plan.required_history_ms()
-        })
-        .max(0);
-    let metric_filter = exact_metric_filter(plan);
-    let exclusive_end = end + 1;
+    let Some((from, through, predicate)) = scan_predicate(plan, &schema, start, end, purpose)?
+    else {
+        return Ok(None);
+    };
     // Discovery groups physical labels in SQL, so a busy stream with millions
     // of repeated samples does not exhaust the sample evaluator's input bound.
     let (projection, type_filter, row_limit) = if metadata_only {
-        if schema.field_with_name("data_point_value").is_err() {
-            return Ok(Vec::new());
-        }
         if schema.field_with_name("metric_type").is_err() {
             return Err(ApiError::execution("dataset is missing metric_type"));
         }
-        let fields = label_projection(
+        let mut fields = label_projection(
             &schema,
-            &["metric_name", "metric_type", "aggregation_temporality"],
+            &[
+                "metric_name",
+                "metric_type",
+                "aggregation_temporality",
+                histogram::BOUNDS,
+            ],
         );
-        let types = if schema.field_with_name("aggregation_temporality").is_ok() {
-            "(\"metric_type\" = 'gauge' OR (\"metric_type\" = 'sum' AND \"aggregation_temporality\" = 2))"
-        } else {
-            "\"metric_type\" = 'gauge'"
-        };
+        // Keep discovery independent of ever-changing counter values.
+        if schema.field_with_name("data_point_sum").is_ok() {
+            fields.push_str(r#", ("data_point_sum" IS NOT NULL) AS "data_point_sum""#);
+        }
+        let cumulative = schema.field_with_name("aggregation_temporality").is_ok();
+        let mut types = Vec::new();
+        if schema.field_with_name("data_point_value").is_ok() {
+            types.push(r#"("metric_type" = 'gauge' AND "data_point_value" IS NOT NULL)"#);
+            if cumulative {
+                types.push(r#"("metric_type" = 'sum' AND "aggregation_temporality" = 2 AND "data_point_value" IS NOT NULL)"#);
+            }
+        }
+        if cumulative && schema.field_with_name("data_point_count").is_ok() {
+            types.push(r#"("metric_type" IN ('histogram','exponential_histogram') AND "aggregation_temporality" = 2 AND "data_point_count" IS NOT NULL)"#);
+        }
+        if types.is_empty() {
+            return Ok(None);
+        }
+        let types = types.join(" OR ");
         let flags = if schema.field_with_name("data_point_flags").is_ok() {
             " AND (COALESCE(CAST(\"data_point_flags\" AS BIGINT), 0) & 1) = 0"
         } else {
@@ -868,30 +1175,19 @@ async fn load_batches(
         };
         (
             format!("DISTINCT {fields}"),
-            format!(" AND {types} AND \"data_point_value\" IS NOT NULL{flags}"),
+            format!(" AND ({types}){flags}"),
             promql::MAX_SERIES,
         )
     } else {
-        // Read only what sample evaluation uses; wide OTLP schemas also carry
-        // exemplars, descriptions and histogram buckets.
+        // A _count replay does not need the potentially wide bucket arrays.
         (
-            label_projection(
-                &schema,
-                &[
-                    "metric_name",
-                    "metric_type",
-                    "aggregation_temporality",
-                    "data_point_flags",
-                    "time_unix_nano",
-                    "data_point_value",
-                ],
-            ),
+            label_projection(&schema, &histogram::projection(plan)),
             String::new(),
-            promql::MAX_INPUT_SAMPLES,
+            ScanLimits::query(plan).rows_left,
         )
     };
     let query = format!(
-        "SELECT {projection} FROM {} WHERE CAST(\"time_unix_nano\" AS TIMESTAMP) >= to_timestamp_millis({from}) AND CAST(\"time_unix_nano\" AS TIMESTAMP) < to_timestamp_millis({exclusive_end}){metric_filter}{type_filter} LIMIT {}",
+        "SELECT {projection} FROM {} WHERE ({predicate}){type_filter} LIMIT {}",
         sql_ident(dataset),
         row_limit + 1
     );
@@ -920,7 +1216,7 @@ async fn load_batches(
         .unwrap_or(0);
     let (start_time, end_time) = sample_scan_bounds(
         from,
-        end,
+        through,
         created_ms,
         Utc::now().timestamp_millis(),
         PARSEABLE.options.promql_max_ingest_delay,
@@ -932,62 +1228,76 @@ async fn load_batches(
         end_time,
         send_null: false,
         fields: false,
-        streaming: false,
+        streaming: true,
         filter_tags: None,
     };
-    let (batches, _) =
-        get_records_and_fields_for_authorized_query(&request, &[dataset.to_owned()], tenant)
-            .await
-            .map_err(|e| ApiError::execution(e.to_string()))?;
-    let batches = batches.unwrap_or_default();
-    admit_batches(batches, row_limit, MAX_BATCH_BYTES)
+    stream_for_authorized_query(&request, &[dataset.to_owned()], tenant)
+        .await
+        .map(Some)
+        .map_err(|e| ApiError::execution(e.to_string()))
 }
 
-/// Enforce PromQL's row and memory admission bounds.
-///
-/// Sliced or filtered `StringViewArray` / `BinaryViewArray` columns retain full
-/// backing data and view buffers from the decoded Parquet row group, so a naive
-/// `get_array_memory_size()` sum can count unselected rows and shared buffers
-/// many times over and falsely trip the 64 MiB limit on selective queries.
-/// When the fast-path raw sum exceeds `max_bytes`, this checks logical bytes
-/// first (rejecting genuinely oversized inputs without copying), compacts
-/// bloated view columns to release dead backing buffers, and verifies the
-/// deduplicated physical memory size remains within `max_bytes`.
-fn admit_batches(
-    mut batches: Vec<RecordBatch>,
-    row_limit: usize,
+struct ScanLimits {
+    rows_left: usize,
+    bytes_left: usize,
     max_bytes: usize,
-) -> Result<Vec<RecordBatch>, ApiError> {
-    if batches.iter().map(RecordBatch::num_rows).sum::<usize>() > row_limit {
-        return Err(ApiError::execution(
-            "input sample/series limit exceeded; narrow the query or time range",
-        ));
-    }
-    let raw_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-    if raw_bytes <= max_bytes {
-        return Ok(batches);
-    }
+}
 
-    let mut logical_bytes = 0usize;
-    for batch in &batches {
-        logical_bytes = logical_bytes.saturating_add(batch_logical_memory_size(batch));
-        if logical_bytes > max_bytes {
-            return Err(ApiError::execution(
-                "input data exceeds 64 MiB; narrow the query",
-            ));
+impl ScanLimits {
+    fn query(plan: &QueryPlan) -> Self {
+        if plan.rolling().is_some() {
+            // The external sort releases batches as it consumes them. Bound
+            // cumulative scan work separately from the live Arrow batch.
+            Self {
+                rows_left: promql::MAX_ROLLING_SAMPLES,
+                bytes_left: promql::MAX_SCAN_BYTES.saturating_mul(512),
+                max_bytes: promql::MAX_SCAN_BYTES,
+            }
+        } else {
+            Self::new(promql::MAX_INPUT_SAMPLES, promql::MAX_SCAN_BYTES)
         }
     }
 
-    for batch in &mut batches {
-        compact_bloated_view_columns(batch)?;
+    fn new(rows: usize, bytes: usize) -> Self {
+        Self {
+            rows_left: rows,
+            bytes_left: bytes,
+            max_bytes: bytes,
+        }
     }
 
-    if batches_dedup_memory_size(&batches) > max_bytes {
-        return Err(ApiError::execution(
-            "input data exceeds 64 MiB; narrow the query",
-        ));
+    // Charge the entire scan, including rows later discarded by Rust matchers.
+    // Released batches cannot be deduplicated by buffer address: the allocator
+    // may already have reused their storage. Count live view bytes across batches
+    // and check physical backing within each batch before conversion.
+    fn admit(&mut self, batch: &mut RecordBatch) -> Result<(), ApiError> {
+        self.rows_left = self
+            .rows_left
+            .checked_sub(batch.num_rows())
+            .ok_or_else(|| {
+                ApiError::execution(
+                    "input sample/series limit exceeded; narrow the query or time range",
+                )
+            })?;
+        let oversized = || ApiError::execution("input data exceeds 64 MiB; narrow the query");
+        let logical_bytes = batch_logical_memory_size(batch);
+        if logical_bytes > self.max_bytes {
+            return Err(oversized());
+        }
+        self.bytes_left = self.bytes_left.checked_sub(logical_bytes).ok_or_else(|| {
+            ApiError::execution("cumulative scan byte limit exceeded; narrow the query")
+        })?;
+        let raw = batch.get_array_memory_size();
+        if raw > self.max_bytes || (raw > 4096 && raw > logical_bytes.saturating_mul(2)) {
+            compact_bloated_view_columns(batch)?;
+            if batch.get_array_memory_size() > self.max_bytes
+                && batches_dedup_memory_size(std::slice::from_ref(batch)) > self.max_bytes
+            {
+                return Err(oversized());
+            }
+        }
+        Ok(())
     }
-    Ok(batches)
 }
 
 fn byte_view_logical_memory_size<T: ByteViewType>(arr: &GenericByteViewArray<T>) -> usize {
@@ -1649,12 +1959,58 @@ enum SeriesBucket {
     Many(Vec<usize>),
 }
 
+// Keep the DataFusion file guard alive through the last merge read. Writes
+// go through its quota-accounting writer, including on cancellation paths.
+struct QuerySpill {
+    writer: Box<dyn SpillWriter>,
+    reader: std::fs::File,
+    _guard: Arc<dyn SpillFile>,
+}
+
+impl QuerySpill {
+    fn create(manager: &Arc<DiskManager>) -> io::Result<Box<dyn promql::Spill>> {
+        let file = manager
+            .create_tmp_file("ordering PromQL samples")
+            .map_err(io::Error::other)?;
+        let reader = std::fs::File::open(
+            file.path()
+                .ok_or_else(|| io::Error::other("expected local spill storage"))?,
+        )?;
+        let writer = file.open_writer().map_err(io::Error::other)?;
+        Ok(Box::new(Self {
+            writer,
+            reader,
+            _guard: file,
+        }))
+    }
+}
+
+impl Write for QuerySpill {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl promql::Spill for QuerySpill {
+    fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.reader.seek(io::SeekFrom::Start(offset))?;
+        self.reader.read_exact(dst)
+    }
+}
+
 /// Groups Arrow rows into Prometheus series by hashing borrowed `(key, value)`
 /// label pairs, avoiding per-row `BTreeMap` and `String` allocations on repeat
 /// rows and unmatched rows.
 #[derive(Default)]
 struct GroupedSeries {
-    entries: Vec<(Labels, Vec<Sample>)>,
+    rolling: Option<promql::RollingInput>,
+    virtual_series: Vec<bool>,
+    expanded: usize,
+    bucket_bytes: usize,
+    entries: Vec<Series>,
     by_hash: rustc_hash::FxHashMap<u64, SeriesBucket>,
 }
 
@@ -1668,13 +2024,12 @@ impl GroupedSeries {
         let bucket = self.by_hash.get(&hash)?;
         match bucket {
             SeriesBucket::One(idx) => {
-                labels_eq_borrowed(&self.entries[*idx].0, metric_name, sorted_labels)
+                labels_eq_borrowed(&self.entries[*idx].labels, metric_name, sorted_labels)
                     .then_some(*idx)
             }
-            SeriesBucket::Many(indices) => indices
-                .iter()
-                .copied()
-                .find(|&idx| labels_eq_borrowed(&self.entries[idx].0, metric_name, sorted_labels)),
+            SeriesBucket::Many(indices) => indices.iter().copied().find(|&idx| {
+                labels_eq_borrowed(&self.entries[idx].labels, metric_name, sorted_labels)
+            }),
         }
     }
 
@@ -1682,19 +2037,22 @@ impl GroupedSeries {
         &mut self,
         hash: u64,
         metric_name: &str,
-        sorted_labels: Vec<(&str, Cow<'_, str>)>,
-        sample: Sample,
-    ) -> Result<(), ApiError> {
+        sorted_labels: &[(&str, Cow<'_, str>)],
+    ) -> Result<usize, ApiError> {
         if self.entries.len() >= promql::MAX_SERIES {
             return Err(ApiError::execution("series limit exceeded"));
         }
         let mut labels = Labels::new();
         for (k, v) in sorted_labels {
-            labels.insert(k.to_owned(), v.into_owned());
+            labels.insert((*k).to_owned(), v.to_string());
         }
         labels.insert("__name__".to_owned(), metric_name.to_owned());
         let idx = self.entries.len();
-        self.entries.push((labels, vec![sample]));
+        self.entries.push(Series {
+            labels,
+            samples: Vec::new(),
+            histograms: Vec::new(),
+        });
         match self.by_hash.entry(hash) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(SeriesBucket::One(idx));
@@ -1707,7 +2065,7 @@ impl GroupedSeries {
                 SeriesBucket::Many(vec) => vec.push(idx),
             },
         }
-        Ok(())
+        Ok(idx)
     }
 }
 
@@ -1750,11 +2108,26 @@ fn labels_eq_borrowed(
     iter.next().is_none()
 }
 
+fn read_series(
+    plan: &QueryPlan,
+    batches: impl Iterator<Item = Result<RecordBatch, ApiError>>,
+    budget: &mut ExecutionBudget,
+) -> Result<Vec<Series>, ApiError> {
+    let mut grouped = GroupedSeries::default();
+    for batch in batches {
+        let batch = batch?;
+        group_rows(plan, &mut grouped, &batch, budget)?;
+    }
+    finish_series(grouped, budget)
+}
+
 fn group_rows(
     plan: &QueryPlan,
     grouped: &mut GroupedSeries,
     batch: &RecordBatch,
+    budget: &mut ExecutionBudget,
 ) -> Result<(), ApiError> {
+    budget.check()?;
     if batch.num_rows() == 0 {
         return Ok(());
     }
@@ -1765,11 +2138,13 @@ fn group_rows(
     let data_point_flags = find_numeric_column(batch, "data_point_flags");
     let time_unix_nano = TimestampColumn::try_from_batch(batch, "time_unix_nano")?;
     let data_point_value = find_numeric_column(batch, "data_point_value");
+    let mut hist = histogram::Histogram::new(batch, Some(plan));
     let mut label_cols = collect_label_columns(batch, &options)?;
     let mut scratch = Vec::new();
     let mut row_labels: Vec<(&str, Cow<'_, str>)> = Vec::with_capacity(label_cols.len());
 
     for row in 0..batch.num_rows() {
+        budget.check()?;
         let name = metric_name
             .as_ref()
             .and_then(|col| col.value_at(row))
@@ -1781,69 +2156,191 @@ fn group_rows(
                 row_labels.push((*key, label));
             }
         }
-        let hash = hash_borrowed_labels(name, &row_labels);
-        let existing_idx = grouped.find(hash, name, &row_labels);
-        if existing_idx.is_none()
-            && !plan
-                .selectors()
-                .iter()
-                .any(|selector| selector.matches_borrowed(name, &row_labels))
-        {
-            continue;
-        }
         let mt = metric_type
             .as_ref()
             .and_then(|col| col.value_at(row))
             .unwrap_or("");
-        if !matches!(mt, "gauge" | "sum") {
-            return Err(ApiError::execution(
-                "only gauge and cumulative sum metrics are supported; histogram/summary translation is not implemented",
-            ));
-        }
-        if mt == "sum"
-            && aggregation_temporality
-                .as_ref()
-                .and_then(|col| col.value_at(row))
-                != Some(2.0)
-        {
-            return Err(ApiError::execution(
-                "sum metrics require cumulative aggregation temporality",
-            ));
-        }
-        let is_stale = data_point_flags
+        let stale = data_point_flags
             .as_ref()
             .and_then(|col| col.value_at(row))
-            .is_some_and(|flags| flags.is_finite() && flags >= 0.0 && ((flags as u64) & 1) != 0);
-        let timestamp_ms = time_unix_nano
-            .as_ref()
-            .ok_or_else(|| ApiError::execution("missing metric timestamp"))?
-            .value_at(row)?;
-        let value = if is_stale {
-            f64::from_bits(promql::STALE_NAN_BITS)
-        } else {
-            data_point_value
+            .is_some_and(|flags| flags >= 0.0 && ((flags as u64) & 1) != 0);
+        let timestamp = || -> Result<i64, ApiError> {
+            if !matches!(mt, "gauge" | "sum" | "histogram" | "exponential_histogram") {
+                return Err(ApiError::execution("unsupported OTLP metric type"));
+            }
+            if mt != "gauge"
+                && aggregation_temporality
+                    .as_ref()
+                    .and_then(|col| col.value_at(row))
+                    != Some(2.0)
+            {
+                return Err(ApiError::execution(
+                    "sum and histogram metrics require cumulative aggregation temporality",
+                ));
+            }
+            time_unix_nano
                 .as_ref()
-                .and_then(|col| col.value_at(row))
-                .ok_or_else(|| ApiError::execution("metric is missing its numeric value"))?
+                .ok_or_else(|| ApiError::execution("missing metric timestamp"))?
+                .value_at(row)
         };
-        let sample = Sample {
-            timestamp_ms,
-            value,
+        let sample = |value: Option<f64>| -> Result<Sample, ApiError> {
+            let timestamp_ms = timestamp()?;
+            let value = if stale {
+                f64::from_bits(promql::STALE_NAN_BITS)
+            } else {
+                value.ok_or_else(|| ApiError::execution("metric is missing its numeric value"))?
+            };
+            Ok(Sample {
+                timestamp_ms,
+                value,
+            })
         };
-        if let Some(idx) = existing_idx {
-            grouped.entries[idx].1.push(sample);
+        if mt == "histogram" {
+            if plan
+                .selectors()
+                .iter()
+                .any(|s| s.metric.as_deref() == Some(name) && s.matches_borrowed(name, &row_labels))
+            {
+                return Err(ApiError::execution(
+                    "select a histogram with _count, _sum or _bucket",
+                ));
+            }
+            hist.visit(row, name, stale, |metric, le, value| {
+                budget.check()?;
+                if let Some(le) = le {
+                    // Bound the work of expansion even for filtered-out buckets.
+                    let bytes = row_labels.iter().fold(
+                        metric.len() + le.len() + size_of::<Sample>(),
+                        |n, (k, v)| n.saturating_add(k.len() + v.len()),
+                    );
+                    grouped.bucket_bytes = grouped.bucket_bytes.saturating_add(bytes);
+                    if grouped.bucket_bytes > promql::MAX_SCAN_BYTES {
+                        return Err(ApiError::execution(
+                            "histogram bucket expansion exceeds 64 MiB",
+                        ));
+                    }
+                    let index = row_labels
+                        .binary_search_by_key(&"le", |(k, _)| *k)
+                        .err()
+                        .ok_or_else(|| {
+                            ApiError::execution("histogram has a reserved le attribute")
+                        })?;
+                    row_labels.insert(index, ("le", Cow::Owned(le)));
+                    push_sample(plan, grouped, budget, metric, &row_labels, true, |_| {
+                        sample(value).map(LoadedSample::Float)
+                    })?;
+                    row_labels.remove(index);
+                    Ok(())
+                } else {
+                    push_sample(plan, grouped, budget, metric, &row_labels, true, |_| {
+                        sample(value).map(LoadedSample::Float)
+                    })
+                }
+            })?;
         } else {
-            let owned = std::mem::take(&mut row_labels);
-            grouped.insert(hash, name, owned, sample)?;
+            push_sample(plan, grouped, budget, name, &row_labels, false, |budget| {
+                if mt == "exponential_histogram" && !stale {
+                    let timestamp_ms = timestamp()?;
+                    return Ok(LoadedSample::Native(promql::HistogramSample {
+                        timestamp_ms,
+                        histogram: Arc::new(histogram::native(batch, row, budget)?),
+                    }));
+                }
+                sample(data_point_value.as_ref().and_then(|col| col.value_at(row)))
+                    .map(LoadedSample::Float)
+            })?;
         }
     }
     Ok(())
 }
 
-fn finish_series(mut grouped: GroupedSeries) -> Result<Vec<Series>, ApiError> {
-    grouped.entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    let mut series = Vec::with_capacity(grouped.entries.len());
-    for (labels, mut samples) in grouped.entries {
+enum LoadedSample {
+    Float(Sample),
+    Native(promql::HistogramSample),
+}
+
+fn push_sample(
+    plan: &QueryPlan,
+    grouped: &mut GroupedSeries,
+    budget: &mut ExecutionBudget,
+    name: &str,
+    row_labels: &[(&str, Cow<'_, str>)],
+    virtual_series: bool,
+    sample: impl FnOnce(&mut ExecutionBudget) -> Result<LoadedSample, ApiError>,
+) -> Result<(), ApiError> {
+    let hash = hash_borrowed_labels(name, row_labels);
+    let existing_idx = grouped.find(hash, name, row_labels);
+    if existing_idx.is_none()
+        && !plan
+            .selectors()
+            .iter()
+            .any(|selector| selector.matches_borrowed(name, row_labels))
+    {
+        return Ok(());
+    }
+    let sample = sample(budget)?;
+    if matches!(sample, LoadedSample::Native(_))
+        && let Some(input) = grouped.rolling.take()
+    {
+        input.materialize(&mut grouped.entries, budget)?;
+    }
+    grouped.expanded += 1;
+    if grouped.rolling.is_none() && grouped.expanded > promql::MAX_INPUT_SAMPLES {
+        return Err(ApiError::execution(
+            "input sample limit exceeded after histogram expansion",
+        ));
+    }
+    let idx = if let Some(idx) = existing_idx {
+        if grouped.virtual_series[idx] != virtual_series {
+            return Err(ApiError::execution(
+                "OTLP histogram series collides with a stored metric",
+            ));
+        }
+        idx
+    } else {
+        // Repeated Arrow views can expand into many owned label sets.
+        // Charge new series before cloning any borrowed strings.
+        let mut bytes = size_of::<Series>()
+            + size_of::<SeriesBucket>()
+            + size_of::<u64>()
+            + size_of::<(String, String)>()
+            + "__name__".len()
+            + name.len();
+        for (key, value) in row_labels {
+            bytes = bytes.saturating_add(size_of::<(String, String)>() + key.len() + value.len());
+        }
+        budget.charge_state(bytes)?;
+        grouped.virtual_series.push(virtual_series);
+        grouped.insert(hash, name, row_labels)?
+    };
+    match sample {
+        LoadedSample::Float(sample) => {
+            if let Some(input) = &mut grouped.rolling {
+                input.push(idx, sample, budget)?;
+            } else {
+                budget.charge_state(size_of::<Sample>())?;
+                grouped.entries[idx].samples.push(sample);
+            }
+        }
+        LoadedSample::Native(point) => {
+            budget.charge_state(size_of::<promql::HistogramSample>())?;
+            grouped.entries[idx].histograms.push(point);
+        }
+    }
+    Ok(())
+}
+
+fn finish_series(
+    mut grouped: GroupedSeries,
+    budget: &ExecutionBudget,
+) -> Result<Vec<Series>, ApiError> {
+    budget.check()?;
+    grouped
+        .entries
+        .sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
+    for row in &mut grouped.entries {
+        let samples = &mut row.samples;
+        budget.check()?;
         samples.sort_by_key(|sample| sample.timestamp_ms);
         if samples.windows(2).any(|pair| {
             pair[0].timestamp_ms == pair[1].timestamp_ms
@@ -1854,15 +2351,69 @@ fn finish_series(mut grouped: GroupedSeries) -> Result<Vec<Series>, ApiError> {
             ));
         }
         samples.dedup_by_key(|sample| sample.timestamp_ms);
-        series.push(Series { labels, samples });
+        let native = &mut row.histograms;
+        native.sort_unstable_by_key(|h| h.timestamp_ms);
+        if native
+            .windows(2)
+            .any(|w| w[0].timestamp_ms == w[1].timestamp_ms && w[0].histogram != w[1].histogram)
+            || native.iter().any(|h| {
+                samples
+                    .binary_search_by_key(&h.timestamp_ms, |s| s.timestamp_ms)
+                    .is_ok()
+            })
+        {
+            return Err(ApiError::execution(
+                "conflicting histogram samples at the same millisecond",
+            ));
+        }
+        native.dedup_by_key(|h| h.timestamp_ms);
     }
-    Ok(series)
+    Ok(grouped.entries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn timeout_cancels_worker_but_keeps_slot_until_exit_and_allows_alerts() {
+        let interactive = Arc::new(Semaphore::new(1));
+        let alerts = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut worker = Box::pin(run_worker(
+            interactive.clone().try_acquire_owned().unwrap(),
+            move |budget| {
+                started_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let result = budget.check();
+                done_tx
+                    .send(matches!(result, Err(promql::PromqlError::Cancelled)))
+                    .unwrap();
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            result = &mut worker => panic!("worker exited early: {result:?}"),
+            started = started_rx => started.unwrap(),
+        }
+        assert!(tokio::time::timeout(Duration::ZERO, worker).await.is_err());
+        assert_eq!(interactive.available_permits(), 0);
+        run_worker(alerts.try_acquire_owned().unwrap(), |budget| {
+            budget.check()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        resume_tx.send(()).unwrap();
+        assert!(done_rx.await.unwrap());
+        let _permit = tokio::time::timeout(Duration::from_secs(5), interactive.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn saturated_preview_admission_preserves_browser_request_capacity() {
@@ -2016,13 +2567,70 @@ mod tests {
             "up",
             "sum by (host) (up)",
             "rate(requests_total[5m])",
+            "rate(requests_total[5m] offset 1h)",
+            "up @ end()",
             "vector(1)",
+            "quantile(0.95, up)",
+            r#"count_values("v", up)"#,
+            "quantile_over_time(0.95, up[5m])",
+            "stddev_over_time(up[5m])",
+            "stdvar_over_time(up[5m])",
+            "absent(up)",
+            "histogram_avg(up)",
+            "histogram_fraction(0, 1, sum(rate(up[1m])))",
+            "max_over_time(sum by (host) (up)[30m:1m])",
+            r#"label_join(up, "route", "/", "job", "host")"#,
+            r#"label_replace(up, "target", "$1", "host", "(.*)")"#,
+            "up unless on (job) maintenance",
+            "up / on (host) group_left(zone) quota",
+            "quota > bool on (host) group_right(zone) up",
+            r#"absent_over_time(up{job="api"}[5m])"#,
+            "clamp(predict_linear(up[5m], 60), 0, 1)",
         ] {
             assert!(validate_alert_expression(query).is_ok(), "{query}");
         }
-        for query in ["1", "scalar(up)", "up[5m]", "up[32d]", "absent(up)"] {
+        for query in [
+            "1",
+            "scalar(up)",
+            "up[5m]",
+            "up[32d]",
+            "max_over_time(up[32d:1h])",
+            "histogram_stddev(up)",
+        ] {
             assert!(validate_alert_expression(query).is_err(), "{query}");
         }
+    }
+
+    #[test]
+    fn alerts_require_numeric_histogram_results() {
+        let series = Series {
+            labels: Labels::from([("__name__".into(), "latency".into())]),
+            samples: vec![],
+            histograms: vec![promql::HistogramSample {
+                timestamp_ms: 1000,
+                histogram: Arc::new(
+                    promql::NativeHistogram::from_otlp(
+                        0,
+                        0.,
+                        0.,
+                        2.,
+                        Some(3.),
+                        (0, &[2.]),
+                        (0, &[]),
+                    )
+                    .unwrap(),
+                ),
+            }],
+        };
+        let query = |expr| {
+            let plan = QueryPlan::parse(expr).unwrap();
+            alert_vector(promql::evaluate(&plan, std::slice::from_ref(&series), 1000).unwrap())
+        };
+        assert!(query("latency").is_err());
+        assert_eq!(
+            query("histogram_avg(latency)").unwrap(),
+            vec![(Labels::new(), 1.5)]
+        );
     }
 
     #[test]
@@ -2033,6 +2641,7 @@ mod tests {
         let labels = BTreeMap::from([("host".to_owned(), "one".to_owned())]);
         for value in [0.0, 12.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let vector = promql::QueryValue::Vector(vec![promql::InstantSample {
+                histogram: None,
                 labels: labels.clone(),
                 sample: Sample {
                     timestamp_ms: 1000,
@@ -2056,11 +2665,12 @@ mod tests {
         plan: &QueryPlan,
         batches: &[RecordBatch],
     ) -> Result<Vec<Series>, ApiError> {
+        let mut budget = ExecutionBudget::default();
         let mut grouped = GroupedSeries::default();
         for batch in batches {
-            group_rows(plan, &mut grouped, batch)?;
+            group_rows(plan, &mut grouped, batch, &mut budget)?;
         }
-        finish_series(grouped)
+        finish_series(grouped, &budget)
     }
 
     fn metric_batch(
@@ -2107,29 +2717,379 @@ mod tests {
         RecordBatch::try_from_iter(cols).unwrap()
     }
 
+    fn histogram_batch(temporality: i64, bounds: Vec<f64>, counts: Vec<i64>) -> RecordBatch {
+        use arrow_array::{
+            ListArray,
+            types::{Float64Type, Int64Type},
+        };
+        let base = metric_batch(
+            "duration",
+            "histogram",
+            Some(temporality),
+            "2026-01-01T00:00:00Z",
+            0.,
+        );
+        let mut cols: Vec<(&str, ArrayRef)> = base
+            .schema_ref()
+            .fields()
+            .iter()
+            .zip(base.columns())
+            .map(|(field, array)| (field.name().as_str(), array.clone()))
+            .collect();
+        cols.extend([
+            (
+                "data_point_count",
+                Arc::new(Int64Array::from(vec![100])) as ArrayRef,
+            ),
+            (
+                "data_point_sum",
+                Arc::new(Float64Array::from(vec![120.])) as ArrayRef,
+            ),
+            (
+                "data_point_explicit_bounds",
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+                    bounds.into_iter().map(Some),
+                )])) as ArrayRef,
+            ),
+            (
+                "data_point_bucket_counts",
+                Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([Some(
+                    counts.into_iter().map(Some),
+                )])) as ArrayRef,
+            ),
+        ]);
+        RecordBatch::try_from_iter(cols).unwrap()
+    }
+
     #[test]
-    fn exact_otlp_names_are_pushed_down_without_changing_selector_semantics() {
-        for query in ["up", "{__name__=\"up\"}", "{\"up\"}"] {
-            assert_eq!(
-                exact_metric_filter(&QueryPlan::parse(query).unwrap()),
-                " AND \"metric_name\" IN ('up')"
+    fn cumulative_histograms_share_discovery_and_query_names() {
+        let batches = [histogram_batch(2, vec![1., 2.], vec![20, 75, 5])];
+        let budget = ExecutionBudget::default();
+        let names = discover_labels(&batches, &[], Some("__name__"), &budget).unwrap();
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "duration_bucket".into(),
+                "duration_count".into(),
+                "duration_sum".into()
+            ])
+        );
+        let plan = QueryPlan::parse("duration_bucket").unwrap();
+        assert_eq!(
+            discover_labels(&batches, std::slice::from_ref(&plan), Some("le"), &budget).unwrap(),
+            BTreeSet::from(["1.0".into(), "2.0".into(), "+Inf".into()])
+        );
+        let buckets = batches_to_series(&plan, &batches).unwrap();
+        assert_eq!(buckets.len(), 3);
+        for (row, (le, count)) in buckets
+            .iter()
+            .zip([("+Inf", 100.), ("1.0", 20.), ("2.0", 95.)])
+        {
+            assert_eq!(row.labels["le"], le);
+            assert_eq!(row.samples[0].value, count);
+        }
+        for (query, expected) in [
+            ("duration_count", 100.),
+            (r#"{__name__="duration_sum"}"#, 120.),
+            (r#"duration_bucket{le="2.0"}"#, 95.),
+        ] {
+            let result = batches_to_series(&QueryPlan::parse(query).unwrap(), &batches).unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].samples[0].value, expected);
+        }
+        let count_plan = QueryPlan::parse("rate(duration_count[15s])").unwrap();
+        assert!(!histogram::projection(&count_plan).contains(&histogram::BOUNDS));
+        let sql = scan_predicate(
+            &count_plan,
+            batches[0].schema_ref(),
+            0,
+            10,
+            BatchPurpose::Query(None),
+        )
+        .unwrap()
+        .unwrap()
+        .2;
+        assert!(sql.contains("'duration_count'") && sql.contains("'duration'"));
+    }
+
+    #[test]
+    fn histograms_reject_collisions_delta_and_malformed_buckets() {
+        let count = QueryPlan::parse("duration_count").unwrap();
+        let buckets = QueryPlan::parse("duration_bucket").unwrap();
+        for batch in [
+            histogram_batch(1, vec![1., 2.], vec![20, 75, 5]),
+            histogram_batch(2, vec![1., 1.], vec![20, 75, 5]),
+            histogram_batch(2, vec![1., 2.], vec![20, 80]),
+            histogram_batch(2, vec![1., 2.], vec![20, 70, 5]),
+            histogram_batch(2, vec![1., 2.], vec![-1, 96, 5]),
+        ] {
+            assert!(batches_to_series(&buckets, &[batch]).is_err());
+        }
+        let raw = metric_batch(
+            "duration_count",
+            "gauge",
+            None,
+            "2026-01-01T00:00:00Z",
+            100.,
+        );
+        let hist = histogram_batch(2, vec![1., 2.], vec![20, 75, 5]);
+        assert!(batches_to_series(&count, std::slice::from_ref(&raw)).is_ok());
+        for batches in [[raw.clone(), hist.clone()], [hist, raw]] {
+            assert!(
+                batches_to_series(&count, &batches)
+                    .unwrap_err()
+                    .message
+                    .contains("collides")
             );
         }
+        assert!(
+            alert_query_plan("histogram_quantile(0.99,sum by(le)(rate(duration_bucket[5m])))")
+                .is_ok()
+        );
+    }
+
+    fn test_stream(
+        batches: impl futures::Stream<Item = datafusion::error::Result<RecordBatch>> + Send + 'static,
+    ) -> Option<SendableRecordBatchStream> {
+        let schema = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.).schema();
+        Some(Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, batches),
+        ))
+    }
+
+    #[test]
+    fn rolling_limits_keep_other_plans_and_individual_batches_bounded() {
+        let query = |expr| ScanLimits::query(&QueryPlan::parse(expr).unwrap());
+        let rolling = query("topk(5,sum by (bucket)(rate(requests[15s])))");
+        assert_eq!(rolling.rows_left, promql::MAX_ROLLING_SAMPLES);
+        assert!(rolling.bytes_left > promql::MAX_SCAN_BYTES);
+        assert_eq!(rolling.max_bytes, promql::MAX_SCAN_BYTES);
+        for expr in [
+            "requests",
+            "increase(requests[15s])",
+            "rate(requests[15s]) + 1",
+            "rate({__name__=~\".+\"}[15s])",
+            "topk by (job) (5, rate(requests[15s]))",
+        ] {
+            let ordinary = query(expr);
+            assert_eq!(ordinary.rows_left, promql::MAX_INPUT_SAMPLES);
+            assert_eq!(ordinary.bytes_left, promql::MAX_SCAN_BYTES);
+        }
+    }
+
+    #[test]
+    fn rolling_spill_obeys_datafusion_quota_and_releases_file_on_cancel() {
+        let manager = Arc::new(
+            DiskManager::builder()
+                .with_max_temp_directory_size(16 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        );
+        let disk = manager.clone();
+        let (mut budget, cancel) = ExecutionBudget::cancellable();
+        let mut input = promql::RollingInput::new(move || QuerySpill::create(&disk));
+        for timestamp_ms in 0..=1_048_576 {
+            input
+                .push(
+                    0,
+                    Sample {
+                        timestamp_ms,
+                        value: timestamp_ms as f64,
+                    },
+                    &mut budget,
+                )
+                .unwrap();
+        }
+        assert_eq!(manager.used_disk_space(), input.spilled_bytes());
+        assert_eq!(manager.spilling_progress().active_files_count, 1);
+        {
+            let mut other = QuerySpill::create(&manager).unwrap();
+            assert!(other.write_all(&[1]).is_err());
+        }
+        drop(cancel);
+        let plan = QueryPlan::parse("rate(requests[1m])").unwrap();
+        let result = plan.rolling().unwrap().evaluate(
+            input,
+            vec![Labels::from([("__name__".into(), "requests".into())])],
+            0,
+            1_048_576,
+            None,
+            &mut budget,
+        );
+        assert!(matches!(result, Err(promql::PromqlError::Cancelled)));
+        assert_eq!(manager.used_disk_space(), 0);
+        assert_eq!(manager.spilling_progress().active_files_count, 0);
+        for dir in manager.temp_dir_paths() {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_groups_recheck_matchers_and_resolve_cross_batch_duplicates() {
+        let first = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.);
+        let last = metric_batch("up", "gauge", None, "2026-01-01T00:00:10Z", 2.);
+        let ignored = metric_batch("other", "gauge", None, "2026-01-01T00:00:00Z", 5.);
+        let conflict = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 3.);
+        let scan = |batches: Vec<RecordBatch>, limit| {
+            let stream = test_stream(futures::stream::iter(batches.into_iter().map(Ok)));
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            run_scan(
+                permit,
+                stream,
+                ScanLimits::new(limit, promql::MAX_SCAN_BYTES),
+                |batches, budget| {
+                    let plan = QueryPlan::parse(r#"{__name__=~"u[p]",job!="other"}"#).unwrap();
+                    read_series(&plan, batches, budget)
+                },
+            )
+        };
+        let rows = scan(vec![last, first.clone(), ignored, first.clone()], 4)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
         assert_eq!(
-            exact_metric_filter(&QueryPlan::parse("{__name__=\"system.cpu.time\"}").unwrap()),
-            " AND \"metric_name\" IN ('system.cpu.time')"
+            rows[0].samples.iter().map(|s| s.value).collect::<Vec<_>>(),
+            [1., 2.]
+        );
+        let err = scan(vec![first.clone(), conflict], 2).await.unwrap_err();
+        assert!(err.message.contains("conflicting samples"));
+        let err = scan(vec![first.clone(), first], 1).await.unwrap_err();
+        assert!(err.message.contains("input sample/series limit"));
+    }
+
+    #[tokio::test]
+    async fn stream_error_and_cancellation_never_finish_a_partial_scan() {
+        let workers = Arc::new(Semaphore::new(1));
+        let batch = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.);
+        let stream = test_stream(futures::stream::iter([
+            Ok(batch.clone()),
+            Err(datafusion::error::DataFusionError::Execution(
+                "late scan error".into(),
+            )),
+        ]));
+        let drain = |batches: Scan, _: &mut ExecutionBudget| {
+            for batch in batches {
+                batch?;
+            }
+            panic!("unexpected clean end of scan")
+        };
+        let result: Result<(), _> = run_scan(
+            workers.clone().acquire_owned().await.unwrap(),
+            stream,
+            ScanLimits::new(2, promql::MAX_SCAN_BYTES),
+            drain,
+        )
+        .await;
+        assert!(result.unwrap_err().message.contains("late scan error"));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let pending = futures::stream::once(async move {
+            started.send(()).unwrap();
+            Ok(batch)
+        })
+        .chain(futures::stream::pending());
+        let mut task = Box::pin(run_scan(
+            workers.clone().acquire_owned().await.unwrap(),
+            test_stream(pending),
+            ScanLimits::new(2, promql::MAX_SCAN_BYTES),
+            drain,
+        ));
+        tokio::select! {
+            res = &mut task => panic!("scan returned early {res:?}"),
+            res = ready => res.unwrap(),
+        }
+        drop(task);
+        let _permit = tokio::time::timeout(Duration::from_secs(5), workers.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_reserves_capacity_before_polling_another_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let observed = polls.clone();
+        let batch = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.);
+        let source = futures::stream::iter([Ok(batch.clone()), Ok(batch)]).inspect(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut scan = Box::pin(run_scan(
+            permit,
+            test_stream(source),
+            ScanLimits::new(2, promql::MAX_SCAN_BYTES),
+            move |batches, _| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                batches
+                    .map(|batch| batch.map(|b| b.num_rows()))
+                    .sum::<Result<usize, ApiError>>()
+            },
+        ));
+        tokio::select! {
+            res = &mut scan => panic!("scan returned early {res:?}"),
+            res = ready => res.unwrap(),
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        resume.send(()).unwrap();
+        assert_eq!(scan.await.unwrap(), 2);
+    }
+
+    #[test]
+    fn exact_otlp_names_and_text_labels_are_scoped_to_their_selector_window() {
+        let schema = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.).schema();
+        let predicate = |query: &str| {
+            scan_predicate(
+                &QueryPlan::parse(query).unwrap(),
+                &schema,
+                600_000,
+                660_000,
+                BatchPurpose::Query(Some(60_000)),
+            )
+            .unwrap()
+        };
+        for query in ["up", r#"{__name__="up"}"#, r#"{"up"}"#] {
+            assert_eq!(
+                predicate(query).unwrap().2,
+                format!(
+                    r#"({} AND "metric_name" = 'up')"#,
+                    sample_predicate(300_001, 660_000)
+                )
+            );
+        }
+        let (from, through, sql) = predicate(r#"{__name__="system.cpu.time",job="it's"} @ start() offset 1m + {job=~"api.*"} offset -1m"#).unwrap();
+        assert_eq!((from, through), (240_001, 720_000));
+        assert_eq!(
+            sql,
+            format!(
+                r#"({} AND "metric_name" = 'system.cpu.time' AND "job" = 'it''s') OR ({})"#,
+                sample_predicate(240_001, 540_000),
+                sample_predicate(360_001, 720_000)
+            )
         );
         for query in [
-            "{__name__=~\"up|down\"}",
-            "up + {job=\"test\"}",
-            "vector(1)",
+            r#"{__name__=~"up|down"}"#,
+            r#"{job=~"api.*",empty="",absent="",__series_hash_u64="123"}"#,
         ] {
-            assert!(exact_metric_filter(&QueryPlan::parse(query).unwrap()).is_empty());
+            assert_eq!(
+                predicate(query).unwrap().2,
+                format!("({})", sample_predicate(300_001, 660_000))
+            );
         }
-        assert_eq!(
-            exact_metric_filter(&QueryPlan::parse("up + {__name__=\"down\"}").unwrap()),
-            " AND \"metric_name\" IN ('up','down')"
-        );
+        assert!(predicate("vector(1)").is_none());
+        assert!(predicate("up @ 0 offset 1s").is_none());
+        assert_eq!(predicate("rate(up[1m] @ end())").unwrap().0, 600_001);
+    }
+
+    fn discover_labels(
+        batches: &[RecordBatch],
+        selectors: &[QueryPlan],
+        name: Option<&str>,
+        budget: &ExecutionBudget,
+    ) -> Result<BTreeSet<String>, ApiError> {
+        discover_label_stream(batches.iter().cloned().map(Ok), selectors, name, budget)
     }
 
     #[test]
@@ -2151,22 +3111,43 @@ mod tests {
                 .to_http_request();
         let (params, selectors) = metadata_parameters(&req).unwrap();
         assert_eq!(params["limit"], "1000");
+        for modifier in ["offset%201m", "%40%20end()"] {
+            let request =
+                TestRequest::with_uri(&format!("/?match%5B%5D=up%20{modifier}")).to_http_request();
+            assert!(metadata_parameters(&request).is_err());
+        }
         assert_eq!(selectors.len(), 2);
         let gauge = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.0);
         let histogram = metric_batch("hidden", "histogram", None, "2026-01-01T00:00:00Z", 1.0);
-        let names =
-            discover_labels(&[gauge.clone(), histogram], &selectors, Some("__name__")).unwrap();
+        let names = discover_labels(
+            &[gauge.clone(), histogram],
+            &selectors,
+            Some("__name__"),
+            &ExecutionBudget::default(),
+        )
+        .unwrap();
         assert_eq!(names, BTreeSet::from(["up".to_owned()]));
-        let labels = discover_labels(std::slice::from_ref(&gauge), &[], None).unwrap();
+        let labels = discover_labels(
+            std::slice::from_ref(&gauge),
+            &[],
+            None,
+            &ExecutionBudget::default(),
+        )
+        .unwrap();
         assert_eq!(
             labels,
             BTreeSet::from(["__name__".to_owned(), "job".to_owned()])
         );
         let excluded = QueryPlan::parse("up{job=\"other\"}").unwrap();
         assert!(
-            discover_labels(&[gauge], &[excluded], Some("job"))
-                .unwrap()
-                .is_empty()
+            discover_labels(
+                &[gauge],
+                &[excluded],
+                Some("job"),
+                &ExecutionBudget::default()
+            )
+            .unwrap()
+            .is_empty()
         );
         for uri in ["/?match%5B%5D=sum(up)", "/?limit=1&limit=2", "/?unknown=1"] {
             assert!(metadata_parameters(&TestRequest::with_uri(uri).to_http_request()).is_err());
@@ -2362,7 +3343,13 @@ mod tests {
             .flat_map(|l| l.keys().cloned())
             .collect();
         assert_eq!(
-            discover_labels(std::slice::from_ref(&batch), &[], None).unwrap(),
+            discover_labels(
+                std::slice::from_ref(&batch),
+                &[],
+                None,
+                &ExecutionBudget::default()
+            )
+            .unwrap(),
             expected_keys
         );
         let expected_u64_vals: BTreeSet<String> = expected_labels
@@ -2370,7 +3357,7 @@ mod tests {
             .filter_map(|l| l.get("lbl_u64").cloned())
             .collect();
         assert_eq!(
-            discover_labels(&[batch], &[], Some("lbl_u64")).unwrap(),
+            discover_labels(&[batch], &[], Some("lbl_u64"), &ExecutionBudget::default()).unwrap(),
             expected_u64_vals
         );
     }
@@ -2403,6 +3390,20 @@ mod tests {
         assert_eq!(sql_ident("a\"b"), "\"a\"\"b\"");
     }
 
+    fn admit_batches(
+        mut batches: Vec<RecordBatch>,
+        rows: usize,
+        bytes: usize,
+        budget: &ExecutionBudget,
+    ) -> Result<Vec<RecordBatch>, ApiError> {
+        let mut limits = ScanLimits::new(rows, bytes);
+        for batch in &mut batches {
+            budget.check()?;
+            limits.admit(batch)?;
+        }
+        Ok(batches)
+    }
+
     #[test]
     fn admit_batches_compacts_sliced_view_arrays_and_rejects_oversized_inputs() {
         const TEST_LIMIT: usize = 64 * 1024; // 64 KiB for fast, deterministic unit tests
@@ -2422,7 +3423,8 @@ mod tests {
             raw_shared > TEST_LIMIT,
             "fixture raw size {raw_shared} must exceed test limit {TEST_LIMIT}"
         );
-        let admitted = admit_batches(shared_slices, 1000, TEST_LIMIT).unwrap();
+        let admitted =
+            admit_batches(shared_slices, 1000, TEST_LIMIT, &ExecutionBudget::default()).unwrap();
         assert_eq!(admitted.len(), 20);
         let compacted_bytes: usize = admitted
             .iter()
@@ -2462,7 +3464,13 @@ mod tests {
             .map(RecordBatch::get_array_memory_size)
             .sum();
         assert!(raw_distinct > TEST_LIMIT);
-        let admitted_distinct = admit_batches(distinct_slices, 1000, TEST_LIMIT).unwrap();
+        let admitted_distinct = admit_batches(
+            distinct_slices,
+            1000,
+            TEST_LIMIT,
+            &ExecutionBudget::default(),
+        )
+        .unwrap();
         assert_eq!(admitted_distinct.len(), 8);
         assert!(
             admitted_distinct
@@ -2488,7 +3496,8 @@ mod tests {
                 .sum::<usize>()
                 > TEST_LIMIT
         );
-        let admitted_inline = admit_batches(inline_slices, 1000, TEST_LIMIT).unwrap();
+        let admitted_inline =
+            admit_batches(inline_slices, 1000, TEST_LIMIT, &ExecutionBudget::default()).unwrap();
         assert!(
             admitted_inline
                 .iter()
@@ -2514,7 +3523,15 @@ mod tests {
         let half_b = medium_batch.slice(80, 120);
         let medium_limit = medium_batch.get_array_memory_size() + 24 * 1024;
         assert!(half_a.get_array_memory_size() + half_b.get_array_memory_size() > medium_limit);
-        assert!(admit_batches(vec![half_a, half_b], 1000, medium_limit).is_ok());
+        assert!(
+            admit_batches(
+                vec![half_a, half_b],
+                1000,
+                medium_limit,
+                &ExecutionBudget::default()
+            )
+            .is_ok()
+        );
 
         // 5. Sliced BinaryViewArray also compacts cleanly.
         let bin_vals: Vec<Vec<u8>> = (0..512).map(|_| vec![0xab; 128]).collect();
@@ -2532,7 +3549,7 @@ mod tests {
                 .sum::<usize>()
                 > TEST_LIMIT
         );
-        assert!(admit_batches(bin_slices, 1000, TEST_LIMIT).is_ok());
+        assert!(admit_batches(bin_slices, 1000, TEST_LIMIT, &ExecutionBudget::default()).is_ok());
 
         // 6. Genuinely oversized StringViewArray is still rejected.
         let oversized_vals: Vec<String> = (0..1024)
@@ -2543,14 +3560,29 @@ mod tests {
             Arc::new(StringViewArray::from(oversized_vals)) as ArrayRef,
         )])
         .unwrap();
-        let err = admit_batches(vec![oversized_batch], 10_000, TEST_LIMIT).unwrap_err();
+        let err = admit_batches(
+            vec![oversized_batch],
+            10_000,
+            TEST_LIMIT,
+            &ExecutionBudget::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
 
         // 7. Duplicate-view amplification (many slices referencing the same buffer
         //    so logical bytes exceed the limit) is still rejected.
         let repeated_slices: Vec<RecordBatch> = (0..8).map(|_| medium_batch.clone()).collect();
-        let err = admit_batches(repeated_slices, 10_000, TEST_LIMIT).unwrap_err();
-        assert_eq!(err.message, "input data exceeds 64 MiB; narrow the query");
+        let err = admit_batches(
+            repeated_slices,
+            10_000,
+            TEST_LIMIT,
+            &ExecutionBudget::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "cumulative scan byte limit exceeded; narrow the query"
+        );
     }
 
     #[test]
@@ -2611,9 +3643,10 @@ mod tests {
 
         // Gauge instant & range evaluation across live -> stale -> live
         let gauge_plan = QueryPlan::parse("cpu_usage").unwrap();
+        let mut budget = ExecutionBudget::default();
         let mut grouped = GroupedSeries::default();
-        group_rows(&gauge_plan, &mut grouped, &batch).unwrap();
-        let series = finish_series(grouped).unwrap();
+        group_rows(&gauge_plan, &mut grouped, &batch, &mut budget).unwrap();
+        let series = finish_series(grouped, &budget).unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].samples.len(), 3);
         assert_eq!(series[0].samples[1].value.to_bits(), promql::STALE_NAN_BITS);
@@ -2671,8 +3704,8 @@ mod tests {
         // Cumulative sum with NO_RECORDED_VALUE flag also produces STALE_NAN_BITS cleanly
         let sum_plan = QueryPlan::parse("http_requests_total").unwrap();
         let mut sum_grouped = GroupedSeries::default();
-        group_rows(&sum_plan, &mut sum_grouped, &batch).unwrap();
-        let sum_series = finish_series(sum_grouped).unwrap();
+        group_rows(&sum_plan, &mut sum_grouped, &batch, &mut budget).unwrap();
+        let sum_series = finish_series(sum_grouped, &budget).unwrap();
         assert_eq!(sum_series.len(), 1);
         assert_eq!(
             sum_series[0].samples[1].value.to_bits(),

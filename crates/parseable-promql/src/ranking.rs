@@ -13,34 +13,34 @@ fn compare(a: f64, b: f64) -> Ordering {
         .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
-struct Candidate {
-    key: f64,
-    position: usize,
-    point: EvalSample,
+pub(super) struct Candidate<T = EvalSample> {
+    pub(super) key: f64,
+    pub(super) position: usize,
+    pub(super) point: T,
 }
 
-impl Ord for Candidate {
+impl<T> Ord for Candidate<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         compare(self.key, other.key).then_with(|| self.position.cmp(&other.position))
     }
 }
 
-impl PartialOrd for Candidate {
+impl<T> PartialOrd for Candidate<T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for Candidate {
+impl<T> PartialEq for Candidate<T> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
-impl Eq for Candidate {}
+impl<T> Eq for Candidate<T> {}
 
 impl Context<'_> {
-    fn charge_ordering(&mut self, len: usize, width: usize) -> Result<(), PromqlError> {
+    pub(super) fn charge_ordering(&mut self, len: usize, width: usize) -> Result<(), PromqlError> {
         self.charge(len.saturating_mul(width.max(1).ilog2() as usize + 1))
     }
 
@@ -50,6 +50,7 @@ impl Context<'_> {
         descending: bool,
     ) -> Result<EvalValue, PromqlError> {
         self.charge_ordering(points.len(), points.len())?;
+        points.retain(|point| point.histogram.is_none());
         points.sort_by(|a, b| {
             if descending {
                 compare(-a.sample.value, -b.sample.value)
@@ -82,7 +83,13 @@ impl Context<'_> {
         for (position, mut point) in points.into_iter().enumerate() {
             let group = grouping_labels(&point.labels, modifier, false);
             // Grow each heap on demand. Reserving k per group can be quadratic.
-            let heap = groups.entry(group).or_default();
+            let entry = groups.entry(group);
+            if let std::collections::btree_map::Entry::Vacant(group) = &entry {
+                self.budget.temporary(
+                    super::label_bytes(group.key()) + size_of::<BinaryHeap<Candidate>>(),
+                )?;
+            }
+            let heap = entry.or_default();
             point.sample.timestamp_ms = self.timestamp_ms;
             let value = point.sample.value;
             let candidate = Candidate {
@@ -91,6 +98,8 @@ impl Context<'_> {
                 point,
             };
             if heap.len() < k {
+                self.budget
+                    .temporary(size_of::<Candidate>() + size_of::<EvalSample>())?;
                 heap.push(candidate);
             } else if let Some(mut worst) = heap.peek_mut()
                 && candidate < *worst

@@ -98,12 +98,14 @@ fn on_dealloc(size: usize) {
     CURRENT.fetch_sub(size as i64, Ordering::Relaxed);
 }
 
+// SAFETY: All operations delegate unchanged to System. Accounting never accesses the allocation.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let armed = armed();
         if armed {
             check_cap(layout.size());
         }
+        // SAFETY: Forward the caller’s GlobalAlloc arguments to the same underlying allocator.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() && armed {
             on_alloc(layout.size());
@@ -116,6 +118,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if armed {
             check_cap(layout.size());
         }
+        // SAFETY: Forward the caller’s GlobalAlloc arguments to the same underlying allocator.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() && armed {
             on_alloc(layout.size());
@@ -124,6 +127,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forward the caller’s GlobalAlloc arguments to the same underlying allocator.
         unsafe { System.dealloc(ptr, layout) };
         if armed() {
             on_dealloc(layout.size());
@@ -135,6 +139,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if armed {
             check_cap(new_size);
         }
+        // SAFETY: Forward the caller’s GlobalAlloc arguments to the same underlying allocator.
         let new = unsafe { System.realloc(ptr, layout, new_size) };
         if !new.is_null() && armed {
             // Counted as a fresh allocation of `new_size` replacing the old block

@@ -9,7 +9,15 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 promql-parser = "0.10.0"
 regex = "1.12.2"
 serde_json = "1.0.150"
 thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[[bench]]
+name = "rolling_scale"
+harness = false

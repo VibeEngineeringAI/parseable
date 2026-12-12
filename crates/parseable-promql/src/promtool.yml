@@ -257,3 +257,321 @@ tests:
         eval_time: 10s
         exp_samples:
           - {labels: 'cpu{id="a"}', value: 1}
+  - name: statistics-interpolation-and-overwritten-label
+    interval: 10s
+    input_series:
+      - series: 'g{job="api",id="a"}'
+        values: '1 3 5'
+      - series: 'g{job="api",id="b"}'
+        values: '3 3 9'
+      - series: 'fraction'
+        values: '0 0.5 0.25'
+    promql_expr_test:
+      - expr: 'quantile by(job) (scalar(fraction), g)'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api"}', value: 6}
+      - expr: 'count_values by(job) ("id", g)'
+        eval_time: 10s
+        exp_samples:
+          - {labels: '{job="api",id="3"}', value: 2}
+      - expr: 'count_values without(id) ("id", g)'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api"}', value: 2}
+      - expr: 'quantile_over_time(scalar(fraction), g{id="a"}[30s])'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api",id="a"}', value: 2}
+      - expr: 'stdvar_over_time(g{id="a"}[20s])'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api",id="a"}', value: 1}
+      - expr: 'stddev_over_time(g{id="b"}[20s])'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{job="api",id="b"}', value: 3}
+  - name: statistics-nan-staleness-and-label-formatting
+    interval: 1s
+    input_series:
+      - series: 'g'
+        values: 'NaN 1 5 stale'
+    promql_expr_test:
+      - expr: 'quantile_over_time(0.5, g[4s])'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'quantile_over_time(0.75, g[4s])'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{}', value: 3}
+      - expr: 'count_values("reading.value", vector(1e-7))'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{"reading.value"="0.0000001"}', value: 1}
+      - expr: 'count_values("v", vector(+Inf))'
+        eval_time: 3s
+        exp_samples:
+          - {labels: '{v="+Inf"}', value: 1}
+  - name: selector-offsets-anchors-and-extrapolation
+    interval: 10s
+    input_series:
+      - series: 'g'
+        values: '1 3 5 10'
+      - series: 'ctr'
+        values: '0 10 20 1'
+    promql_expr_test:
+      - expr: 'g offset -10s'
+        eval_time: 20s
+        exp_samples:
+          - {labels: 'g', value: 10}
+      - expr: 'timestamp(g offset 10s)'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{}', value: 10}
+      - expr: 'g offset 10s @ 10'
+        eval_time: 20s
+        exp_samples:
+          - {labels: 'g', value: 1}
+      - expr: 'sum_over_time(g[20s] @ 20)'
+        eval_time: 30s
+        exp_samples:
+          - {labels: '{}', value: 8}
+      - expr: 'rate(ctr[20s] @ end() offset 10s)'
+        eval_time: 30s
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'g @ start() + g @ end()'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{}', value: 10}
+  - name: classic-histogram-interpolation
+    interval: 1s
+    input_series:
+      - series: 'latency_bucket{le="1.0",job="api"}'
+        values: '20 20'
+      - series: 'latency_bucket{le="2.0",job="api"}'
+        values: '100 19'
+      - series: 'latency_bucket{le="+Inf",job="api"}'
+        values: '100 40'
+    promql_expr_test:
+      - expr: 'histogram_quantile(0.5, latency_bucket)'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1.375}]
+      - expr: 'histogram_quantile(0.99, latency_bucket)'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1.9875}]
+      - expr: 'histogram_quantile(0.75, latency_bucket)'
+        eval_time: 1s
+        exp_samples: [{labels: '{job="api"}', value: 2}]
+      - expr: 'histogram_quantile(0.5, latency_bucket{le!="+Inf"}) != bool histogram_quantile(0.5, latency_bucket{le!="+Inf"})'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1}]
+  - name: absence-math-and-time
+    interval: 5s
+    input_series:
+      - series: 'g{job="api",host="a"}'
+        values: '2 12 22 stale'
+    promql_expr_test:
+      - expr: 'absent(g{job="api",host=~"b.*",zone!="eu"})'
+        eval_time: 10s
+        exp_samples: [{labels: '{job="api"}', value: 1}]
+      - expr: 'absent((g{job="api",host="b"}))'
+        eval_time: 10s
+        exp_samples: [{labels: '{job="api",host="b"}', value: 1}]
+      - expr: 'absent(g{job="api",job=~".*",host="b"})'
+        eval_time: 10s
+        exp_samples: [{labels: '{host="b"}', value: 1}]
+      - expr: 'absent(sum(g{host="b"}))'
+        eval_time: 10s
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'absent(g{job="api"})'
+        eval_time: 15s
+        exp_samples: [{labels: '{job="api"}', value: 1}]
+      - expr: 'absent_over_time(g{job="api"}[5s])'
+        eval_time: 15s
+        exp_samples: [{labels: '{job="api"}', value: 1}]
+      - expr: 'absent_over_time(g[10s])'
+        eval_time: 15s
+        exp_samples: []
+      - expr: 'predict_linear(g[15s] offset 5s, 10)'
+        eval_time: 15s
+        exp_samples: [{labels: '{host="a",job="api"}', value: 52}]
+      - expr: 'deriv(g[15s])'
+        eval_time: 10s
+        exp_samples: [{labels: '{host="a",job="api"}', value: 2}]
+      - expr: 'round(vector(-2.5))'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: -2}]
+      - expr: 'clamp(g,scalar(vector(10)),15)'
+        eval_time: 10s
+        exp_samples: [{labels: '{host="a",job="api"}', value: 15}]
+      - expr: 'day_of_week() + days_in_month(vector(1709164800))'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: 33}]
+      - expr: 'sin(vector(pi()/2))'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: 1}]
+  - name: set-membership-and-group-joins
+    interval: 5s
+    input_series:
+      - series: 'cpu{host="a",core="0"}'
+        values: '8'
+      - series: 'cpu{host="a",core="1"}'
+        values: '4'
+      - series: 'quota{host="a",zone="eu"}'
+        values: '5'
+      - series: 'quota{host="b",zone="us"}'
+        values: '9'
+    promql_expr_test:
+      - expr: 'cpu and on(host) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: 'cpu{host="a",core="0"}', value: 8}
+          - {labels: 'cpu{host="a",core="1"}', value: 4}
+      - expr: 'quota unless ignoring(zone,core) cpu'
+        eval_time: 0s
+        exp_samples: [{labels: 'quota{host="b",zone="us"}', value: 9}]
+      - expr: 'cpu or on(host) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: 'cpu{host="a",core="0"}', value: 8}
+          - {labels: 'cpu{host="a",core="1"}', value: 4}
+          - {labels: 'quota{host="b",zone="us"}', value: 9}
+      - expr: 'cpu - on(host) group_left(zone) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",core="0",zone="eu"}', value: 3}
+          - {labels: '{host="a",core="1",zone="eu"}', value: -1}
+      - expr: 'quota - on(host) group_right(zone) cpu'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",core="0",zone="eu"}', value: -3}
+          - {labels: '{host="a",core="1",zone="eu"}', value: 1}
+      - expr: 'quota < on(host) group_right(zone) cpu'
+        eval_time: 0s
+        exp_samples: [{labels: 'cpu{host="a",core="0",zone="eu"}', value: 5}]
+      - expr: 'cpu > on(host) group_left(zone) quota'
+        eval_time: 0s
+        exp_samples: [{labels: 'cpu{host="a",core="0",zone="eu"}', value: 8}]
+      - expr: 'cpu > bool on(host) group_left(zone) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",core="0",zone="eu"}', value: 1}
+          - {labels: '{host="a",core="1",zone="eu"}', value: 0}
+  - name: label-operations
+    interval: 1s
+    input_series:
+      - series: 'up{host="web:80",zone="west"}'
+        values: '7'
+    promql_expr_test:
+      - expr: 'label_join(up,"route","/","zone","missing","host")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80",zone="west",route="west//web:80"}', value: 7}]
+      - expr: 'label_replace(up,"host","${name}-$2","host","(?P<name>.*):([0-9]+)")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web-80",zone="west"}', value: 7}]
+      - expr: 'label_replace(up,"zone","","host",".*:80")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80"}', value: 7}]
+      - expr: 'label_replace(up,"zone","other","host","web")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80",zone="west"}', value: 7}]
+      - expr: 'label_replace(up,"__name__","down","unknown","^$")'
+        eval_time: 0s
+        exp_samples: [{labels: 'down{host="web:80",zone="west"}', value: 7}]
+      - expr: 'label_join(up,"zone",",")'
+        eval_time: 0s
+        exp_samples: [{labels: 'up{host="web:80"}', value: 7}]
+  - name: subquery-grids
+    interval: 5s
+    input_series:
+      - series: 'g{host="a"}'
+        values: '1 2 3 4 5 6 7'
+      - series: 'g{host="b"}'
+        values: '10 20 30 40 50 60 70'
+    promql_expr_test:
+      - expr: 'sum_over_time(sum(g)[15s:5s])'
+        eval_time: 21s
+        exp_samples: [{labels: '{}', value: 132}]
+      - expr: 'sum_over_time(sum(g)[15s:5s])'
+        eval_time: 20s
+        exp_samples: [{labels: '{}', value: 132}]
+      - expr: 'sum_over_time(sum(g offset 5s)[15s:5s] offset 5s)'
+        eval_time: 25s
+        exp_samples: [{labels: '{}', value: 99}]
+      - expr: 'sum_over_time(sum(g)[15s:5s] @ 20)'
+        eval_time: 30s
+        exp_samples: [{labels: '{}', value: 132}]
+      - expr: 'sum_over_time(sum_over_time(sum(g)[10s:5s])[10s:5s])'
+        eval_time: 20s
+        exp_samples: [{labels: '{}', value: 176}]
+      - expr: 'last_over_time(g[10s:5s])'
+        eval_time: 21s
+        exp_samples:
+          - {labels: 'g{host="a"}', value: 5}
+          - {labels: 'g{host="b"}', value: 50}
+      - expr: 'sum_over_time(vector(time())[15s:5s])'
+        eval_time: 21s
+        exp_samples: [{labels: '{}', value: 45}]
+  - name: native-histograms
+    interval: 5s
+    input_series:
+      - series: 'latency{job="api",host="a"}'
+        values: '{{schema:0 count:4 sum:10 offset:1 buckets:[2 2]}} {{schema:0 count:8 sum:20 offset:1 buckets:[4 4]}} {{schema:0 count:12 sum:30 offset:1 buckets:[6 6]}}'
+      - series: 'latency{job="api",host="b"}'
+        values: '{{schema:1 count:4 sum:10 offset:1 buckets:[1 1 1 1]}}'
+      - series: 'latency{job="other",host="c"}'
+        values: '9'
+      - series: 'mixed{job="api"}'
+        values: '1 {{schema:0 count:2 sum:3 offset:1 buckets:[2]}}'
+      - series: 'signed_h'
+        values: '{{schema:0 count:8 sum:0 z_bucket:4 z_bucket_w:0.5 offset:1 buckets:[2] n_offset:1 n_buckets:[2]}}'
+    promql_expr_test:
+      - expr: 'histogram_count(latency)'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",job="api"}', value: 4}
+          - {labels: '{host="b",job="api"}', value: 4}
+      - expr: 'histogram_sum(sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 20}]
+      - expr: 'histogram_avg(sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 2.5}]
+      - expr: 'histogram_quantile(0.25, sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 1.4142135623730951}]
+      - expr: 'histogram_fraction(1, 2, sum by(job) (latency))'
+        eval_time: 0s
+        exp_samples: [{labels: '{job="api"}', value: 0.5}]
+      - expr: 'histogram_count(rate(latency{host="a"}[15s]))'
+        eval_time: 10s
+        exp_samples: [{labels: '{job="api",host="a"}', value: 0.8}]
+      - expr: 'histogram_count(sum(latency))'
+        eval_time: 0s
+        exp_samples: []
+      - expr: 'histogram_count(rate(mixed[10s]))'
+        eval_time: 5s
+        exp_samples: []
+      - expr: 'histogram_quantile(0.125, signed_h)'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: -1.4142135623730951}]
+      - expr: 'histogram_fraction(-0.25, 0.25, signed_h)'
+        eval_time: 0s
+        exp_samples: [{labels: '{}', value: 0.25}]
+  - name: instant-rate-after-type-transition
+    interval: 5s
+    input_series:
+      - series: 'transition'
+        values: '1 {{schema:0 count:2 sum:3 offset:1 buckets:[2]}} {{schema:0 count:4 sum:6 offset:1 buckets:[4]}} 10 15'
+    promql_expr_test:
+      - expr: 'histogram_count(irate(transition[30s]))'
+        eval_time: 10s
+        exp_samples: [{labels: '{}', value: 0.4}]
+      - expr: 'irate(transition[30s])'
+        eval_time: 15s
+        exp_samples: []
+      - expr: 'irate(transition[30s])'
+        eval_time: 20s
+        exp_samples: [{labels: '{}', value: 1}]

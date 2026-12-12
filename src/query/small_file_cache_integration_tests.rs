@@ -927,6 +927,7 @@ mod measurement {
                             }
                         }
                         let series = Series {
+                            histograms: Vec::new(),
                             labels: [
                                 ("__name__".into(), "requests".into()),
                                 ("job".into(), "api".into()),

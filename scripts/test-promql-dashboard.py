@@ -140,6 +140,17 @@ def main():
                         ]},
                     },
                     {
+                        "name": "dashboard_latency",
+                        "exponentialHistogram": {"aggregationTemporality": 2, "dataPoints": [{
+                            "startTimeUnixNano": str(now_ns - 60_000_000_000),
+                            "timeUnixNano": str(now_ns - 10_000_000_000),
+                            "attributes": [], "exemplars": [], "flags": 0,
+                            "count": "2", "sum": 3.0, "scale": 0,
+                            "zeroCount": "0", "zeroThreshold": 0.0,
+                            "positive": {"offset": 0, "bucketCounts": ["2"]},
+                        }]},
+                    },
+                    {
                         "name": decoy_metric,
                         "gauge": {"dataPoints": [{
                             "timeUnixNano": str(now_ns - 5_000_000_000),
@@ -219,6 +230,51 @@ def main():
                 or float(ranked[0]["value"][1]) != 9.0):
             fail(f"dashboard topk returned the wrong winner: {ranked}")
 
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f'quantile(0.5, {{__name__="{metric}"}} @ start())'},
+        )
+        median = expect_success(status, raw, "dashboard median").get("result", [])
+        if len(median) != 1 or median[0]["metric"] or float(median[0]["value"][1]) != 5.75:
+            fail(f"unexpected dashboard median: {median}")
+
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f"round(clamp_min({metric_query}, 2))"},
+        )
+        rounded = expect_success(status, raw, "dashboard math").get("result", [])
+        if (len(rounded) != 1 or rounded[0]["metric"].get("scenario") != "blue"
+                or float(rounded[0]["value"][1]) != 3.0):
+            fail(f"unexpected dashboard math result: {rounded}")
+
+        all_scenarios = f'{{__name__="{metric}",job="{job}"}}'
+        joined = f"({all_scenarios} - on(job) group_left {metric_query}) unless on(scenario) {metric_query}"
+        status, raw = request(
+            "/prometheus/api/v1/query", params={**instant_params, "query": joined}
+        )
+        delta = expect_success(status, raw, "dashboard join").get("result", [])
+        if (len(delta) != 1 or delta[0]["metric"].get("scenario") != "red"
+                or float(delta[0]["value"][1]) != 6.5):
+            fail(f"unexpected joined dashboard series: {delta}")
+
+        route = f'label_join({metric_query},"route","/","job","scenario")'
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f'label_replace({route},"team","$1","route",".*/(.*)")'},
+        )
+        named = expect_success(status, raw, "dashboard labels").get("result", [])
+        if (len(named) != 1 or named[0]["metric"].get("route") != f"{job}/blue"
+                or named[0]["metric"].get("team") != "blue"):
+            fail(f"unexpected dashboard labels: {named}")
+
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            params={**instant_params, "query": f"max_over_time(sum({all_scenarios})[15s:5s])"},
+        )
+        peak = expect_success(status, raw, "dashboard subquery").get("result", [])
+        if len(peak) != 1 or peak[0]["metric"] or float(peak[0]["value"][1]) != 11.5:
+            fail(f"unexpected dashboard subquery: {peak}")
+
         conflict_status, conflict_raw = request(
             "/prometheus/api/v1/query",
             params={"query": metric_query, "stream": stream + "_other"},
@@ -258,6 +314,16 @@ def main():
         post_data = expect_success(status, raw, "dashboard range POST")
         if post_data != range_data:
             fail("dashboard GET and form POST returned different range data")
+
+        status, raw = request(
+            "/prometheus/api/v1/query_range",
+            params={**range_params, "query": "histogram_avg(dashboard_latency)"},
+        )
+        native = expect_success(status, raw, "dashboard native histogram").get("result", [])
+        if len(native) != 1 or not native[0].get("values") or any(
+            float(value) != 1.5 for _, value in native[0]["values"]
+        ):
+            fail(f"dashboard expected numeric histogram averages: {native}")
 
         # Simulate eight dashboard panels refreshing together. Keep the scan
         # tight around the fixture and use the quoted dotted-name selector that
