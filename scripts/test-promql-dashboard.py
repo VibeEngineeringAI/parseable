@@ -236,6 +236,16 @@ def main():
                 or float(rounded[0]["value"][1]) != 3.0):
             fail(f"unexpected dashboard math result: {rounded}")
 
+        all_scenarios = f'{{__name__="{metric}",job="{job}"}}'
+        joined = f"({all_scenarios} - on(job) group_left {metric_query}) unless on(scenario) {metric_query}"
+        status, raw = request(
+            "/prometheus/api/v1/query", params={**instant_params, "query": joined}
+        )
+        delta = expect_success(status, raw, "dashboard join").get("result", [])
+        if (len(delta) != 1 or delta[0]["metric"].get("scenario") != "red"
+                or float(delta[0]["value"][1]) != 6.5):
+            fail(f"unexpected joined dashboard series: {delta}")
+
         conflict_status, conflict_raw = request(
             "/prometheus/api/v1/query",
             params={"query": metric_query, "stream": stream + "_other"},

@@ -20,12 +20,17 @@ const supportedKeywords = new Set([
   'bool',
   'on',
   'ignoring',
+  'group_left',
+  'group_right',
+  'and',
+  'or',
+  'unless',
   'offset',
   '@',
   'start()',
   'end()',
 ]);
-const unsupportedOperators = new Set(['and', 'or', 'unless', '</', '>/']);
+const unsupportedOperators = new Set(['</', '>/']);
 
 export function filterSupportedCompletions(options: readonly Completion[]): Completion[] {
   return options.filter((option) => {

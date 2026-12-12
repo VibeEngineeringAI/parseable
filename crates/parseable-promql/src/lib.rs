@@ -20,6 +20,7 @@ use thiserror::Error;
 
 mod budget;
 mod histogram;
+mod matching;
 mod math;
 mod ranking;
 mod rolling;
@@ -506,17 +507,28 @@ fn validate_expr(
         Expr::Binary(expr) => {
             if !matches!(
                 expr.op.to_string().as_str(),
-                "+" | "-" | "*" | "/" | "%" | "^" | "atan2" | "==" | "!=" | ">" | "<" | ">=" | "<="
+                "+" | "-"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "^"
+                    | "atan2"
+                    | "and"
+                    | "or"
+                    | "unless"
+                    | "=="
+                    | "!="
+                    | ">"
+                    | "<"
+                    | ">="
+                    | "<="
             ) {
                 return Err(unsupported(format!("binary operator {}", expr.op)));
             }
-            if let Some(modifier) = &expr.modifier {
-                if !matches!(modifier.card, VectorMatchCardinality::OneToOne) {
-                    return Err(unsupported("group_left/group_right vector matching"));
-                }
-                if modifier.fill_values.lhs.is_some() || modifier.fill_values.rhs.is_some() {
-                    return Err(unsupported("vector matching fill values"));
-                }
+            if let Some(modifier) = &expr.modifier
+                && (modifier.fill_values.lhs.is_some() || modifier.fill_values.rhs.is_some())
+            {
+                return Err(unsupported("vector matching fill values"));
             }
             child(&expr.lhs)?;
             child(&expr.rhs)
@@ -1231,55 +1243,12 @@ impl<'a> Context<'a> {
                 Ok(EvalValue::Vector(result))
             }
             (EvalValue::Vector(lhs), EvalValue::Vector(rhs)) => {
-                self.charge(lhs.len() + rhs.len())?;
-                let matching = expr.modifier.as_ref().and_then(|m| m.matching.as_ref());
-                let mut right = BTreeMap::new();
-                for point in rhs {
-                    let key = matching_labels(&point.labels, matching);
-                    self.budget
-                        .temporary(label_bytes(&key) + size_of::<EvalSample>())?;
-                    if right.insert(key, point).is_some() {
-                        return Err(evaluation(
-                            "many-to-many matching: right side has duplicate matching labels",
-                        ));
-                    }
+                if matches!(op.as_str(), "and" | "or" | "unless") {
+                    let matching = expr.modifier.as_ref().and_then(|m| m.matching.as_ref());
+                    self.set_operation(&op, matching, lhs, rhs)
+                } else {
+                    self.join_vectors(expr, &op, comparison, &lhs, &rhs)
                 }
-                let mut seen = BTreeSet::new();
-                let mut result = Vec::new();
-                for mut point in lhs {
-                    let key = matching_labels(&point.labels, matching);
-                    if let Some(right) = right.get(&key)
-                        && let Some(value) =
-                            binary_value(&op, point.sample.value, right.sample.value, return_bool)
-                    {
-                        // Like Prometheus, only left-side duplicates that
-                        // produce a result conflict.
-                        self.budget.temporary(
-                            label_bytes(&key)
-                                + label_bytes(&point.labels)
-                                + size_of::<EvalSample>(),
-                        )?;
-                        if !seen.insert(key) {
-                            return Err(evaluation(
-                                "many-to-many matching: left side has duplicate matching labels",
-                            ));
-                        }
-                        point.sample.value = value;
-                        let mut new_labels = grouping_labels(&point.labels, matching, true);
-                        if !comparison
-                            || return_bool
-                            || matching.is_some_and(LabelModifier::is_include)
-                        {
-                            new_labels.remove("__name__");
-                        }
-                        point.labels = Arc::new(new_labels);
-                        point.series_idx = None;
-                        point.sample.timestamp_ms = self.timestamp_ms;
-                        result.push(point);
-                    }
-                }
-                unique_eval_points(&result)?;
-                Ok(EvalValue::Vector(result))
             }
             _ => Err(evaluation(
                 "binary operator requires scalars or instant vectors",
@@ -1321,14 +1290,6 @@ fn grouping_labels(
         None if preserve_default => labels.clone(),
         None => Labels::new(),
     }
-}
-
-fn matching_labels(labels: &Labels, modifier: Option<&LabelModifier>) -> Labels {
-    let mut labels = grouping_labels(labels, modifier, true);
-    if !modifier.is_some_and(LabelModifier::is_include) {
-        labels.remove("__name__");
-    }
-    labels
 }
 
 fn aggregate(op: &str, values: &[f64]) -> f64 {

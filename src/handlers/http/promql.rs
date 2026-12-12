@@ -2515,6 +2515,9 @@ mod tests {
             "stddev_over_time(up[5m])",
             "stdvar_over_time(up[5m])",
             "absent(up)",
+            "up unless on (job) maintenance",
+            "up / on (host) group_left(zone) quota",
+            "quota > bool on (host) group_right(zone) up",
             r#"absent_over_time(up{job="api"}[5m])"#,
             "clamp(predict_linear(up[5m], 60), 0, 1)",
         ] {

@@ -377,8 +377,7 @@ fn unsupported_features_and_invalid_inputs_fail_explicitly() {
     for query in [
         "rate(cpu[5m:1m])",
         "histogram_avg(cpu)",
-        "cpu or other",
-        "cpu * on (job) group_left other",
+        "sort_by_label(cpu, \"job\")",
     ] {
         assert!(
             matches!(QueryPlan::parse(query), Err(PromqlError::Unsupported(_))),
@@ -1151,4 +1150,131 @@ fn math_calendar_and_trig_preserve_prometheus_semantics() {
     ] {
         assert!(QueryPlan::parse(expr).is_err(), "{expr}");
     }
+}
+
+fn join_fixture() -> Vec<Series> {
+    vec![
+        series("cpu", &[("host", "a"), ("core", "0")], &[(0, 8.)]),
+        series("cpu", &[("host", "a"), ("core", "1")], &[(0, 4.)]),
+        series("quota", &[("host", "a"), ("zone", "eu")], &[(0, 5.)]),
+        series("quota", &[("host", "b"), ("zone", "us")], &[(0, 9.)]),
+    ]
+}
+
+#[test]
+fn signatures_equate_missing_and_empty_without_mutating_inputs() {
+    let data = [
+        series("a", &[("host", "a"), ("zone", "")], &[(0, 3.)]),
+        series("b", &[("host", "a")], &[(0, 2.)]),
+    ];
+    for expr in ["a / b", "a / on(host,zone) b", "a / ignoring(other) b"] {
+        near(point(expr, &data, 0).sample.value, 1.5);
+    }
+    assert_eq!(
+        point("a and on(host,zone) b", &data, 0).labels,
+        data[0].labels
+    );
+    assert_eq!(
+        instant("a and on(__name__) b", &data, 0),
+        QueryValue::Vector(vec![])
+    );
+}
+
+#[test]
+fn set_membership_preserves_both_sides_and_never_multiplies_rows() {
+    let mut data = join_fixture();
+    data.push(series(
+        "quota",
+        &[("host", "b"), ("zone", "ca")],
+        &[(0, 2.)],
+    ));
+    data.push(series(
+        "quota",
+        &[("host", "a"), ("zone", "ca")],
+        &[(0, 1.)],
+    ));
+    for (expr, expected) in [
+        ("cpu and on(host) quota", vec![0, 1]),
+        ("quota unless ignoring(zone,core) cpu", vec![3, 4]),
+        ("cpu or on(host) quota", vec![0, 1, 3, 4]),
+        ("cpu or on() quota", vec![0, 1]),
+        ("cpu and missing", vec![]),
+        ("missing unless cpu", vec![]),
+        ("cpu unless missing", vec![0, 1]),
+        ("missing or cpu", vec![0, 1]),
+        ("cpu or missing", vec![0, 1]),
+    ] {
+        let QueryValue::Vector(points) = instant(expr, &data, 1000) else {
+            panic!()
+        };
+        assert_eq!(points.len(), expected.len(), "{expr}");
+        for (p, i) in points.iter().zip(expected) {
+            assert_eq!(p.labels, data[i].labels, "{expr}");
+            near(p.sample.value, data[i].samples[0].value);
+            assert_eq!(p.sample.timestamp_ms, 1000);
+        }
+    }
+    for expr in [
+        "cpu and on(host) group_left quota",
+        "cpu or 1",
+        "cpu unless bool quota",
+    ] {
+        assert!(QueryPlan::parse(expr).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn grouped_joins_keep_many_side_labels_and_original_operand_order() {
+    let data = join_fixture();
+    for (expr, values) in [
+        ("cpu - on(host) group_left(zone) quota", [3., -1.]),
+        ("quota - on(host) group_right(zone) cpu", [-3., 1.]),
+        ("cpu > bool on(host) group_left(zone) quota", [1., 0.]),
+        ("quota < bool on(host) group_right(zone) cpu", [1., 0.]),
+    ] {
+        let QueryValue::Vector(points) = instant(expr, &data, 1000) else {
+            panic!()
+        };
+        assert_eq!(points.len(), 2);
+        for (i, p) in points.iter().enumerate() {
+            let mut labels = data[i].labels.clone();
+            labels.remove("__name__");
+            labels.insert("zone".into(), "eu".into());
+            assert_eq!(p.labels, labels, "{expr}");
+            near(p.sample.value, values[i]);
+            assert_eq!(p.sample.timestamp_ms, 1000);
+        }
+    }
+    for (expr, value) in [
+        ("quota < on(host) group_right(zone) cpu", 5.),
+        ("cpu > on(host) group_left(zone) quota", 8.),
+    ] {
+        let p = point(expr, &data, 0);
+        let mut labels = data[0].labels.clone();
+        labels.insert("zone".into(), "eu".into());
+        assert_eq!(p.labels, labels);
+        near(p.sample.value, value);
+    }
+    let p = point("cpu > ignoring(core,zone) group_left(core) quota", &data, 0);
+    assert!(!p.labels.contains_key("core"));
+}
+
+#[test]
+fn joins_reject_ambiguous_keys_and_colliding_output_labels() {
+    let data = join_fixture();
+    for expr in [
+        "cpu / on() group_left quota",
+        "quota / on() group_right cpu",
+        "cpu / on(host) group_left(core) quota",
+        "quota / on(host) group_right(core) cpu",
+    ] {
+        assert!(
+            matches!(
+                evaluate(&QueryPlan::parse(expr).unwrap(), &data, 0),
+                Err(PromqlError::Evaluation(_))
+            ),
+            "{expr}"
+        );
+    }
+    assert!(QueryPlan::parse("cpu / on(host) group_left(host) quota").is_err());
 }

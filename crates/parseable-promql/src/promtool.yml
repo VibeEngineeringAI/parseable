@@ -412,3 +412,50 @@ tests:
       - expr: 'sin(vector(pi()/2))'
         eval_time: 0s
         exp_samples: [{labels: '{}', value: 1}]
+  - name: set-membership-and-group-joins
+    interval: 5s
+    input_series:
+      - series: 'cpu{host="a",core="0"}'
+        values: '8'
+      - series: 'cpu{host="a",core="1"}'
+        values: '4'
+      - series: 'quota{host="a",zone="eu"}'
+        values: '5'
+      - series: 'quota{host="b",zone="us"}'
+        values: '9'
+    promql_expr_test:
+      - expr: 'cpu and on(host) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: 'cpu{host="a",core="0"}', value: 8}
+          - {labels: 'cpu{host="a",core="1"}', value: 4}
+      - expr: 'quota unless ignoring(zone,core) cpu'
+        eval_time: 0s
+        exp_samples: [{labels: 'quota{host="b",zone="us"}', value: 9}]
+      - expr: 'cpu or on(host) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: 'cpu{host="a",core="0"}', value: 8}
+          - {labels: 'cpu{host="a",core="1"}', value: 4}
+          - {labels: 'quota{host="b",zone="us"}', value: 9}
+      - expr: 'cpu - on(host) group_left(zone) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",core="0",zone="eu"}', value: 3}
+          - {labels: '{host="a",core="1",zone="eu"}', value: -1}
+      - expr: 'quota - on(host) group_right(zone) cpu'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",core="0",zone="eu"}', value: -3}
+          - {labels: '{host="a",core="1",zone="eu"}', value: 1}
+      - expr: 'quota < on(host) group_right(zone) cpu'
+        eval_time: 0s
+        exp_samples: [{labels: 'cpu{host="a",core="0",zone="eu"}', value: 5}]
+      - expr: 'cpu > on(host) group_left(zone) quota'
+        eval_time: 0s
+        exp_samples: [{labels: 'cpu{host="a",core="0",zone="eu"}', value: 8}]
+      - expr: 'cpu > bool on(host) group_left(zone) quota'
+        eval_time: 0s
+        exp_samples:
+          - {labels: '{host="a",core="0",zone="eu"}', value: 1}
+          - {labels: '{host="a",core="1",zone="eu"}', value: 0}
