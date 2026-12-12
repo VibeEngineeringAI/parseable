@@ -97,6 +97,25 @@ python3 scripts/test-promql-replay.py target/debug/parseable target/debug/parsea
 
 The replay checks every 30-second step over 1, 2, 6 and 24 hours, then stops one worker to verify failure handling. It reports loopback HTTP p50 and p99, process peak RSS (VmHWM in KiB for the server followed by each worker), and maximum allocated bytes per query on the coordinator evaluation thread. RSS includes ingestion. Allocation counts exclude SQL execution on other threads, HTTP serialization and workers.
 
+### Partitioned PromQL range scans
+
+The optional `parseable-promql-scan` client divides the evaluation timestamps of `topk(k, sum by (...) (rate(metric[window])))` across up to eight Parseable servers. Use trusted servers with the **same immutable dataset**, identical labels and the same access policy. Each server authorizes the query and scans all series for its assigned timestamps. The client cannot detect divergent replicas or provide a snapshot across concurrent writes.
+
+Build the client and run it with `P_USERNAME` and `P_PASSWORD` set for those servers. Use HTTPS origins or loopback HTTP through private tunnels. The example uses Unix milliseconds and includes both endpoints.
+
+```sh
+cargo build --locked -p parseable-promql --features scan-client --bins
+target/debug/parseable-promql-scan --node https://scan-a.example.org --node https://scan-b.example.org \
+  --stream metrics --start-ms 1767225600000 --end-ms 1767312000000 --step-ms 30000 \
+  --partitions 64 --query 'topk(5, sum by (bucket) (rate(tigris_request_duration_0000_count[15s])))'
+```
+
+The client sends one request at a time per server. Each request uses the original grid and a zero-based `scan_partition=index/count` on `/prometheus/api/v1/query_range`. The server derives its scan bounds and returns an internal reply capped at 8 MiB. Ordinary requests keep their Prometheus response format. Each partition retains the 100-million-row scan limit. Choose up to 128 partitions, with at least one step each. Native histograms and anchored selectors are unsupported on this path.
+
+The client writes the merged Prometheus matrix to stdout only after every partition succeeds. Per-partition counts go to stderr. Use `--expect-scanned N` to fail a replay if the physical row total differs. Steps shorter than the rate window require overlapping reads. Longer steps assign gaps to the preceding scan to preserve duplicate checks.
+
+For a local replay with two isolated servers and four workers, build the server as above and run `python3 scripts/test-promql-partitions.py target/debug/parseable target/debug/parseable-promql-worker target/debug/parseable-promql-scan`. Run `cargo test --locked -p parseable-promql --all-features` for seeded simulations and cancellation tests. The Linux command `cargo bench --locked -p parseable-promql --bench rolling_scale -- 150000000` checks three synthetic partitions in one process.
+
 For production deployments, refer to the [installation guide ↗︎](https://www.parseable.com/docs/self-hosted/installation) for best practices and hardening tips.
 
 > [!TIP]

@@ -37,7 +37,10 @@ use crate::handlers::http::middleware::RouteExt;
 use crate::handlers::http::query::{Query, stream_for_authorized_query};
 use crate::otel::metrics::OTEL_METRICS_KNOWN_FIELD_LIST;
 use crate::parseable::PARSEABLE;
-use crate::promql::{self, ExecutionBudget, Labels, QueryPlan, Sample, Series};
+use crate::promql::{
+    self, ExecutionBudget, Labels, QueryPlan, Sample, Series,
+    partition::{Partition, ScanPlan, ScanReply},
+};
 use crate::rbac::{Users, role::Action};
 use crate::utils::{
     actix::extract_session_key_from_req, get_tenant_id_from_request,
@@ -527,7 +530,16 @@ async fn handle(
     let params = parameters(&req, body.as_deref())?;
     for key in params.keys() {
         let allowed = if range {
-            ["query", "start", "end", "step", "timeout", "stream"].as_slice()
+            [
+                "query",
+                "start",
+                "end",
+                "step",
+                "timeout",
+                "stream",
+                "scan_partition",
+            ]
+            .as_slice()
         } else {
             ["query", "time", "timeout", "stream"].as_slice()
         };
@@ -561,6 +573,21 @@ async fn handle(
     if plan.required_history_ms() > MAX_RANGE_MS {
         return Err(ApiError::bad("selector history exceeds 31d"));
     }
+    // The node derives its own grid from the original request, including
+    // selector history. Only the normal authorization path can open the scan.
+    let partition = params
+        .get("scan_partition")
+        .map(|value| {
+            let invalid = || ApiError::bad("expected scan_partition=index/count, zero based");
+            let (index, count) = value.split_once('/').ok_or_else(invalid)?;
+            let index: usize = index.parse().map_err(|_| invalid())?;
+            let count = count.parse().map_err(|_| invalid())?;
+            let scan = ScanPlan::new(&plan, start, end, step.ok_or_else(invalid)?, count)
+                .map_err(|e| ApiError::bad(e.to_string()))?;
+            scan.partitions().get(index).copied().ok_or_else(invalid)
+        })
+        .transpose()?;
+    let (start, end) = partition.map_or((start, end), |part| (part.start_ms, part.end_ms));
     let timeout_ms = params
         .get("timeout")
         .map(|v| duration_ms(v))
@@ -582,10 +609,15 @@ async fn handle(
             plan,
             &dataset,
             &tenant,
-            start,
-            end,
-            step,
-            |data| {
+            (start, end, step),
+            partition,
+            move |data, counts| {
+                if let Some(part) = partition {
+                    let (scanned, matched) = counts.ok_or_else(|| {
+                        ApiError::execution("scan partitions require numeric rolling input")
+                    })?;
+                    return Ok(ScanReply::new(part, scanned, matched, data)?.encode()?);
+                }
                 serde_json::to_vec(&json!({"status":"success", "data":data.into_json()}))
                     .map_err(|e| ApiError::execution(e.to_string()))
             },
@@ -650,10 +682,9 @@ pub(crate) async fn dashboard_query(
             plan,
             &dataset,
             &tenant,
-            start,
-            end,
-            step,
-            move |data| {
+            (start, end, step),
+            None,
+            move |data, _| {
                 // The finish closure moves into the blocking evaluator. Keep
                 // this permit there too, so a caller timeout cannot release
                 // preview capacity while its CPU work still occupies a slot.
@@ -726,10 +757,11 @@ async fn execute_query<T: Send + 'static>(
     plan: QueryPlan,
     dataset: &str,
     tenant: &Option<String>,
-    start: i64,
-    end: i64,
-    step: Option<i64>,
-    finish: impl FnOnce(promql::QueryValue) -> Result<T, ApiError> + Send + 'static,
+    (start, end, step): (i64, i64, Option<i64>),
+    partition: Option<Partition>,
+    finish: impl FnOnce(promql::QueryValue, Option<(usize, usize)>) -> Result<T, ApiError>
+    + Send
+    + 'static,
 ) -> Result<T, ApiError> {
     let permit =
         slots.clone().acquire_owned().await.map_err(|_| {
@@ -741,7 +773,7 @@ async fn execute_query<T: Send + 'static>(
         tenant,
         start,
         end,
-        BatchPurpose::Query(step),
+        partition.map_or(BatchPurpose::Query(step), BatchPurpose::Partition),
     )
     .await?;
     run_scan(
@@ -749,6 +781,7 @@ async fn execute_query<T: Send + 'static>(
         stream,
         ScanLimits::query(&plan),
         move |batches, budget| {
+            let mut counts = None;
             let data = if let Some(rolling) = plan.rolling() {
                 #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
                 let allocations = tracing::enabled!(tracing::Level::DEBUG)
@@ -780,8 +813,9 @@ async fn execute_query<T: Send + 'static>(
                         None => promql::evaluate_with_budget(&plan, &series, end, budget)?,
                     };
                     budget.check()?;
-                    return finish(result);
+                    return finish(result, None);
                 }
+                counts = Some((scanned, grouped.expanded));
                 let labels = grouped.entries.into_iter().map(|s| s.labels).collect();
                 #[cfg(unix)]
                 let mut workers = if rolling.supports_workers() {
@@ -836,7 +870,7 @@ async fn execute_query<T: Send + 'static>(
                 }?
             };
             budget.check()?;
-            finish(data)
+            finish(data, counts)
         },
     )
     .await
@@ -990,10 +1024,9 @@ pub(crate) async fn execute_alert_instant(
             plan,
             dataset,
             tenant,
-            now,
-            now,
+            (now, now, None),
             None,
-            alert_vector,
+            |data, _| alert_vector(data),
         )
         .await
     };
@@ -1028,16 +1061,20 @@ fn scan_predicate(
     end: i64,
     purpose: BatchPurpose,
 ) -> Result<Option<(i64, i64, String)>, ApiError> {
-    let BatchPurpose::Query(step) = purpose else {
+    if matches!(purpose, BatchPurpose::Metadata) {
         return Ok(Some((start, end, sample_predicate(start, end))));
-    };
+    }
     let mut from = i64::MAX;
     let mut through = i64::MIN;
     let mut clauses = Vec::new();
     for selector in plan.selectors() {
-        let (left, right) = selector
-            .sample_bounds(start, end, step)
-            .map_err(|e| ApiError::bad(e.to_string()))?;
+        let (left, right) = match purpose {
+            BatchPurpose::Partition(part) => (part.sample_from_ms, part.sample_through_ms),
+            BatchPurpose::Query(step) => selector
+                .sample_bounds(start, end, step)
+                .map_err(|e| ApiError::bad(e.to_string()))?,
+            BatchPurpose::Metadata => unreachable!(),
+        };
         if right < 0 || left > right {
             continue;
         }
@@ -1093,6 +1130,7 @@ fn rfc3339(ms: i64) -> Result<String, ApiError> {
 
 #[derive(Clone, Copy)]
 enum BatchPurpose {
+    Partition(Partition),
     Query(Option<i64>),
     Metadata,
 }

@@ -22,6 +22,9 @@ pub(super) struct SelectorTime {
 }
 
 impl SelectorTime {
+    pub(super) fn anchored(self) -> bool {
+        !matches!(self.anchor, Anchor::Step)
+    }
     pub(super) fn new(vs: &VectorSelector, window_ms: i64) -> Result<Self, PromqlError> {
         Self::from_modifiers(&vs.at, &vs.offset, window_ms)
     }

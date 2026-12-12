@@ -24,6 +24,7 @@ mod labels;
 mod matching;
 mod math;
 mod native;
+pub mod partition;
 pub use native::{HistogramSample, NativeHistogram};
 mod ranking;
 mod rolling;

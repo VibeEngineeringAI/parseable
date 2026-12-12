@@ -5005,11 +5005,18 @@ name = "parseable-promql"
 version = "3.2.5"
 dependencies = [
  "chrono",
+ "clap",
+ "futures",
  "promql-parser",
+ "proptest",
  "regex",
+ "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.17",
+ "tokio",
+ "url",
 ]
 
 [[package]]

@@ -19,7 +19,7 @@ pub const MAX_ROLLING_SAMPLES: usize = 100_000_000;
 pub struct RollingPlan<'a> {
     selector: &'a Selector,
     sum: Option<&'a AggregateExpr>,
-    top: Option<usize>,
+    pub(super) top: Option<usize>,
 }
 
 fn unparen(mut expr: &Expr) -> &Expr {

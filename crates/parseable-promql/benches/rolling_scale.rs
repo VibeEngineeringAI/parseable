@@ -2,12 +2,14 @@
 
 //! Run with cargo bench -p parseable-promql --bench rolling_scale -- 1000000
 //! Repeat with 100000000 in a fresh process for independent Linux VmHWM.
+//! 150000000 runs three bounded scans through the partition protocol.
 
 #[path = "../../../tools/flatten-bench/src/alloc_counter.rs"]
 pub mod alloc_counter;
 
 use parseable_promql::{
     ExecutionBudget, Labels, QueryPlan, QueryValue, RollingInput, Sample, Spill,
+    partition::{ScanPlan, ScanReply},
 };
 use std::io::{self, Read, Seek, Write};
 use std::time::Instant;
@@ -43,68 +45,54 @@ fn main() {
         .skip(1)
         .find_map(|s| s.parse().ok())
         .unwrap_or(1_000_000);
-    assert!(matches!(rows, 1_000_000 | 100_000_000));
+    assert!(matches!(rows, 1_000_000 | 100_000_000 | 150_000_000));
     let plan = QueryPlan::parse(
         "topk(5, sum by (bucket) (rate(tigris_request_duration_0000_count[15s])))",
     )
     .unwrap();
     let mut times = Vec::with_capacity(rows / BATCH);
     let start = Instant::now();
-    let ((peak, steps), stats) = alloc_counter::measure_bounded(64 * 1024 * 1024, || {
-        let (mut budget, _cancel) = ExecutionBudget::cancellable();
-        let mut input = RollingInput::new(|| {
-            Ok(Box::new(Scratch(tempfile::tempfile_in(
-                std::env::current_dir()?,
-            )?)))
-        });
-        let labels: Vec<Labels> = (0..SERIES)
-            .map(|i| {
-                let labels: Labels = [
-                    ("__name__".into(), NAME.into()),
-                    ("bucket".into(), (i % BUCKETS).to_string()),
-                    ("instance".into(), i.to_string()),
-                ]
-                .into();
-                budget
-                    .charge_state(
-                        size_of::<Labels>()
-                            + labels
-                                .iter()
-                                .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
-                                .sum::<usize>(),
-                    )
-                    .unwrap();
-                labels
-            })
-            .collect();
-        // Newest first, interleaving all series. Each bucket contains ten
-        // counters with known slopes, so every returned point has an oracle.
-        for base in (0..rows).step_by(BATCH) {
-            let t = Instant::now();
-            for i in base..base + BATCH {
-                let id = i % SERIES;
-                let tick = rows / SERIES - 1 - i / SERIES;
-                input
-                    .push(
-                        id,
-                        Sample {
-                            timestamp_ms: tick as i64 * 100,
-                            value: 1e6 + (tick * (id % BUCKETS + 1)) as f64,
-                        },
-                        &mut budget,
-                    )
-                    .unwrap();
-            }
-            times.push(t.elapsed().as_nanos());
-        }
+    // This allocator guard counts cumulative allocations, including freed
+    // buffers. Allow one allocation budget per independent scan while keeping
+    // the same 64 MiB peak-live assertion across the entire run.
+    let scans = if rows == 150_000_000 { 3 } else { 1 };
+    let ((peak, steps), stats) = alloc_counter::measure_bounded(scans * 64 * 1024 * 1024, || {
         let end = (rows / SERIES - 1) as i64 * 100;
-        let steps = (end - 15000) / 1000 + 1;
-        let QueryValue::Matrix(result) = plan
-            .rolling()
-            .unwrap()
-            .evaluate(input, labels, 15000, end, Some(1000), &mut budget)
-            .unwrap()
-        else {
+        let (first, stride, peak, output) = if scans > 1 {
+            // 150 ticks per window, each evaluated once. No repeated warmup
+            // rows, so this exceeds the per-scan ceiling in distinct samples.
+            let first = 14_900;
+            let stride = 15_000;
+            let scan = ScanPlan::new(&plan, first, end, stride, scans as usize).unwrap();
+            let mut collector = scan.collector();
+            let mut peak = 0;
+            for &part in scan.partitions().iter().rev() {
+                let tick = part.sample_from_ms.div_euclid(100)
+                    + i64::from(part.sample_from_ms.rem_euclid(100) != 0);
+                let count = (part.sample_through_ms / 100 + 1 - tick) as usize * SERIES;
+                let (result, state) = evaluate(
+                    &plan,
+                    tick as usize,
+                    count,
+                    (part.start_ms, part.end_ms, stride),
+                    &mut times,
+                );
+                peak = peak.max(state);
+                let bytes = ScanReply::new(part, count, count, result)
+                    .unwrap()
+                    .encode()
+                    .unwrap();
+                collector = collector.accept(part.index, &bytes).unwrap();
+            }
+            let (result, receipts) = collector.finish().unwrap();
+            assert_eq!(receipts.iter().map(|r| r.scanned).sum::<usize>(), rows);
+            (first, stride, peak, result)
+        } else {
+            let (result, peak) = evaluate(&plan, 0, rows, (15000, end, 1000), &mut times);
+            (15000, 1000, peak, result)
+        };
+        let steps = (end - first) / stride + 1;
+        let QueryValue::Matrix(result) = output else {
             panic!()
         };
         assert_eq!(result.len(), 5);
@@ -116,13 +104,13 @@ fn main() {
             );
             assert_eq!(series.samples.len(), steps as usize);
             for (step, sample) in series.samples.iter().enumerate() {
-                assert_eq!(sample.timestamp_ms, 15000 + step as i64 * 1000);
+                assert_eq!(sample.timestamp_ms, first + step as i64 * stride);
                 assert!(
                     (sample.value - ((bucket + 1) * 10 * (SERIES / BUCKETS)) as f64).abs() < 1e-8
                 );
             }
         }
-        (budget.peak_state_bytes(), steps)
+        (peak, steps)
     });
     let elapsed = start.elapsed();
     times.sort_unstable();
@@ -140,4 +128,66 @@ fn main() {
     );
     assert!(peak <= 64 * 1024 * 1024 && stats.peak_bytes <= 64 * 1024 * 1024);
     assert_eq!(stats.net_bytes, 0);
+}
+
+fn evaluate(
+    plan: &QueryPlan,
+    first_tick: usize,
+    rows: usize,
+    (start, end, step): (i64, i64, i64),
+    times: &mut Vec<u128>,
+) -> (QueryValue, usize) {
+    assert_eq!(rows % BATCH, 0);
+    let (mut budget, _cancel) = ExecutionBudget::cancellable();
+    let mut input = RollingInput::new(|| {
+        Ok(Box::new(Scratch(tempfile::tempfile_in(
+            std::env::current_dir()?,
+        )?)))
+    });
+    let labels: Vec<Labels> = (0..SERIES)
+        .map(|i| {
+            let labels: Labels = [
+                ("__name__".into(), NAME.into()),
+                ("bucket".into(), (i % BUCKETS).to_string()),
+                ("instance".into(), i.to_string()),
+            ]
+            .into();
+            budget
+                .charge_state(
+                    size_of::<Labels>()
+                        + labels
+                            .iter()
+                            .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
+                            .sum::<usize>(),
+                )
+                .unwrap();
+            labels
+        })
+        .collect();
+    // Newest first, interleaving all series. Each bucket contains ten
+    // counters with known slopes, so every returned point has an oracle.
+    for base in (0..rows).step_by(BATCH) {
+        let t = Instant::now();
+        for i in base..base + BATCH {
+            let id = i % SERIES;
+            let tick = first_tick + rows / SERIES - 1 - i / SERIES;
+            input
+                .push(
+                    id,
+                    Sample {
+                        timestamp_ms: tick as i64 * 100,
+                        value: 1e6 + (tick * (id % BUCKETS + 1)) as f64,
+                    },
+                    &mut budget,
+                )
+                .unwrap();
+        }
+        times.push(t.elapsed().as_nanos());
+    }
+    let result = plan
+        .rolling()
+        .unwrap()
+        .evaluate(input, labels, start, end, Some(step), &mut budget)
+        .unwrap();
+    (result, budget.peak_state_bytes())
 }
