@@ -406,7 +406,7 @@ def main():
         owner_alert = {
             **alert,
             "title": f"PromQL owner smoke {suffix}",
-            "query": f"quantile by (host) (0.5, {selector})",
+            "query": f"quantile by (host) (0.5, {selector} @ end())",
         }
         status, raw = request(
             f"{API_PREFIX}/alerts", method="POST", body=owner_alert,

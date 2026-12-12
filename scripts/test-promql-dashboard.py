@@ -221,7 +221,7 @@ def main():
 
         status, raw = request(
             "/prometheus/api/v1/query",
-            params={**instant_params, "query": f'quantile(0.5, {{__name__="{metric}"}})'},
+            params={**instant_params, "query": f'quantile(0.5, {{__name__="{metric}"}} @ start())'},
         )
         median = expect_success(status, raw, "dashboard median").get("result", [])
         if len(median) != 1 or median[0]["metric"] or float(median[0]["value"][1]) != 5.75:

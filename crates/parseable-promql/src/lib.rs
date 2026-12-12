@@ -5,7 +5,7 @@
 //! Parsing uses the independent `promql-parser` crate. Unsupported language
 //! features are rejected during planning, before any storage query is issued.
 //! All timestamps at this boundary are Unix milliseconds. Callers must load
-//! `required_history_ms()` before the first evaluation instant.
+//! each selector’s inclusive `sample_bounds()` for the requested evaluation grid.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +21,7 @@ use thiserror::Error;
 mod budget;
 mod ranking;
 mod statistics;
+mod time;
 
 use budget::label_bytes;
 pub use budget::{CancelOnDrop, ExecutionBudget, MAX_SCAN_BYTES};
@@ -111,6 +112,7 @@ pub struct InstantSample {
 pub struct Selector {
     pub metric: Option<String>,
     pub matchers: Vec<Matcher>,
+    time: time::SelectorTime,
 }
 
 impl Selector {
@@ -241,6 +243,7 @@ impl QueryPlan {
         &self.selectors
     }
 
+    /// Maximum unshifted window, for enforcing duration limits only.
     pub fn required_history_ms(&self) -> i64 {
         self.history_ms
     }
@@ -258,15 +261,10 @@ fn evaluation(message: &str) -> PromqlError {
 
 fn validate_selector(
     vs: &VectorSelector,
+    window_ms: i64,
     selectors: &mut Vec<Selector>,
     selector_ptrs: &mut Vec<usize>,
 ) -> Result<(), PromqlError> {
-    if vs.offset.is_some() {
-        return Err(unsupported("offset modifiers"));
-    }
-    if vs.at.is_some() {
-        return Err(unsupported("@ modifiers"));
-    }
     if !vs.matchers.or_matchers.is_empty() {
         return Err(unsupported("OR label matchers"));
     }
@@ -297,6 +295,7 @@ fn validate_selector(
     selector_ptrs.push(std::ptr::from_ref(vs).addr());
     selectors.push(Selector {
         metric: vs.name.clone(),
+        time: time::SelectorTime::new(vs, window_ms)?,
         matchers,
     });
     Ok(())
@@ -430,7 +429,9 @@ fn validate_expr(
         |expr: &Expr| validate_expr(expr, selectors, selector_ptrs, history, depth + 1, count);
     match expr {
         Expr::NumberLiteral(_) => Ok(()),
-        Expr::VectorSelector(vs) => validate_selector(vs, selectors, selector_ptrs),
+        Expr::VectorSelector(vs) => {
+            validate_selector(vs, DEFAULT_LOOKBACK_MS, selectors, selector_ptrs)
+        }
         Expr::MatrixSelector(ms) => {
             let range = i64::try_from(ms.range.as_millis())
                 .map_err(|_| limit("range duration overflows milliseconds"))?;
@@ -440,7 +441,7 @@ fn validate_expr(
                 ));
             }
             *history = (*history).max(range);
-            validate_selector(&ms.vs, selectors, selector_ptrs)
+            validate_selector(&ms.vs, range, selectors, selector_ptrs)
         }
         Expr::Paren(expr) => child(&expr.expr),
         Expr::Unary(expr) => child(&expr.expr),
@@ -576,7 +577,7 @@ pub fn evaluate_with_budget(
 ) -> Result<QueryValue, PromqlError> {
     budget.check()?;
     validate_series(series)?;
-    let mut context = Context::new(plan, series, timestamp_ms, budget)?;
+    let mut context = Context::new(plan, series, timestamp_ms, timestamp_ms, budget)?;
     let value = context.eval(&plan.expr)?;
     context.finish(value)
 }
@@ -630,7 +631,7 @@ pub fn evaluate_range_with_budget(
     }
     budget.check()?;
     validate_series(series)?;
-    let mut context = Context::new(plan, series, start_ms, budget)?;
+    let mut context = Context::new(plan, series, start_ms, end_ms, budget)?;
     let empty_labels = Arc::new(Labels::new());
     let mut matrix: BTreeMap<Arc<Labels>, Vec<Sample>> = BTreeMap::new();
     let mut output_samples = 0;
@@ -718,6 +719,9 @@ struct Context<'a> {
     timestamp_ms: i64,
     work: usize,
     selector_ptrs: &'a [usize],
+    selectors: &'a [Selector],
+    start_ms: i64,
+    end_ms: i64,
     /// Pre-indexed matching series indices for each selector in `plan.selectors`.
     matched_series: Vec<Vec<usize>>,
     /// Lazily populated `Arc<Labels>` per input series (cloned at most once per query).
@@ -740,7 +744,8 @@ impl<'a> Context<'a> {
     fn new(
         plan: &'a QueryPlan,
         series: &'a [Series],
-        timestamp_ms: i64,
+        start_ms: i64,
+        end_ms: i64,
         budget: &'a mut ExecutionBudget,
     ) -> Result<Self, PromqlError> {
         budget.begin_evaluation(series)?;
@@ -750,7 +755,10 @@ impl<'a> Context<'a> {
         let mut ctx = Self {
             budget,
             series,
-            timestamp_ms,
+            timestamp_ms: start_ms,
+            start_ms,
+            end_ms,
+            selectors: &plan.selectors,
             work: 0,
             selector_ptrs: &plan.selector_ptrs,
             matched_series: Vec::with_capacity(plan.selectors.len()),
@@ -887,16 +895,17 @@ impl<'a> Context<'a> {
     fn select(
         &mut self,
         vs: &VectorSelector,
-        range: Option<i64>,
+        matrix_selector: bool,
     ) -> Result<EvalValue, PromqlError> {
         let selector_idx = self.selector_index(vs);
         let matched_len = self.matched_series[selector_idx].len();
         self.charge(matched_len.max(1))?;
-        let start = self
-            .timestamp_ms
-            .checked_sub(range.unwrap_or(DEFAULT_LOOKBACK_MS))
-            .ok_or_else(|| limit("lookback timestamp overflows"))?;
-        if range.is_some() {
+        let (start, end) = self.selectors[selector_idx].time.window(
+            self.start_ms,
+            self.end_ms,
+            self.timestamp_ms,
+        )?;
+        if matrix_selector {
             self.budget
                 .temporary(matched_len * size_of::<EvalSeries>())?;
             let mut matrix = Vec::with_capacity(matched_len);
@@ -905,7 +914,7 @@ impl<'a> Context<'a> {
                 let series = &self.series[series_idx];
                 let end_index = series
                     .samples
-                    .partition_point(|sample| sample.timestamp_ms <= self.timestamp_ms);
+                    .partition_point(|sample| sample.timestamp_ms <= end);
                 let start_index = series.samples[..end_index]
                     .partition_point(|sample| sample.timestamp_ms <= start);
                 self.charge(end_index - start_index)?;
@@ -933,7 +942,7 @@ impl<'a> Context<'a> {
                 let series = &self.series[series_idx];
                 let end_index = series
                     .samples
-                    .partition_point(|sample| sample.timestamp_ms <= self.timestamp_ms);
+                    .partition_point(|sample| sample.timestamp_ms <= end);
                 if let Some(sample) = end_index
                     .checked_sub(1)
                     .and_then(|index| series.samples.get(index))
@@ -956,8 +965,8 @@ impl<'a> Context<'a> {
         self.charge(1)?;
         match expr {
             Expr::NumberLiteral(number) => Ok(EvalValue::Scalar(number.val)),
-            Expr::VectorSelector(vs) => self.select(vs, None),
-            Expr::MatrixSelector(ms) => self.select(&ms.vs, Some(ms.range.as_millis() as i64)),
+            Expr::VectorSelector(vs) => self.select(vs, false),
+            Expr::MatrixSelector(ms) => self.select(&ms.vs, true),
             Expr::Paren(expr) => self.eval(&expr.expr),
             Expr::Unary(expr) => match self.eval(&expr.expr)? {
                 EvalValue::Scalar(value) => Ok(EvalValue::Scalar(-value)),
@@ -1107,8 +1116,12 @@ impl<'a> Context<'a> {
                 Ok(EvalValue::Vector(points))
             }
             EvalValue::Matrix(matrix) => {
-                let range_ms = matrix_range(arg)
+                let selector = matrix_selector(arg)
                     .ok_or_else(|| evaluation("function requires a range selector"))?;
+                let range_ms = selector.range.as_millis() as i64;
+                let (_, window_end) = self.selectors[self.selector_index(&selector.vs)]
+                    .time
+                    .window(self.start_ms, self.end_ms, self.timestamp_ms)?;
                 self.budget
                     .temporary(matrix.len() * size_of::<EvalSample>())?;
                 let mut points = Vec::with_capacity(matrix.len());
@@ -1118,7 +1131,7 @@ impl<'a> Context<'a> {
                         self.charge_ordering(series.samples.len(), series.samples.len())?;
                         Some(statistics::quantile(q, &mut series.samples, |s| s.value))
                     } else {
-                        range_function(name, &series.samples, self.timestamp_ms, range_ms)
+                        range_function(name, &series.samples, window_end, range_ms)
                     };
                     if let Some(value) = value {
                         let (labels, series_idx) = if name == "last_over_time" {
@@ -1426,10 +1439,10 @@ fn binary_value(op: &str, lhs: f64, rhs: f64, return_bool: bool) -> Option<f64> 
     }
 }
 
-fn matrix_range(expr: &Expr) -> Option<i64> {
+fn matrix_selector(expr: &Expr) -> Option<&parser::MatrixSelector> {
     match expr {
-        Expr::MatrixSelector(ms) => Some(ms.range.as_millis() as i64),
-        Expr::Paren(expr) => matrix_range(&expr.expr),
+        Expr::MatrixSelector(ms) => Some(ms),
+        Expr::Paren(expr) => matrix_selector(&expr.expr),
         _ => None,
     }
 }

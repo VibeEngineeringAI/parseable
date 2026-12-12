@@ -375,8 +375,6 @@ fn stale_markers_remove_instant_series_and_are_ignored_in_ranges() {
 #[test]
 fn unsupported_features_and_invalid_inputs_fail_explicitly() {
     for query in [
-        "cpu offset 5m",
-        "cpu @ 100",
         "rate(cpu[5m:1m])",
         "histogram_quantile(0.9, cpu)",
         "cpu or other",
@@ -581,10 +579,11 @@ fn ranking_plans_and_evaluates_the_scalar_parameter_at_each_step() {
             series("cpu", &[("id", "c")], &[(10_000, 4.0)]),
         ])
     );
-    assert!(matches!(
-        QueryPlan::parse("topk(scalar(cpu offset 1m), cpu)"),
-        Err(PromqlError::Unsupported(_))
-    ));
+    let shifted = QueryPlan::parse("topk(scalar(cpu offset 1m), cpu)").unwrap();
+    assert_eq!(
+        shifted.selectors()[0].sample_bounds(0, 0, None).unwrap().1,
+        -60_000
+    );
     for invalid in [
         "topk(cpu, cpu)",
         "bottomk(1, 2)",
@@ -696,7 +695,7 @@ fn ranking_matches_full_sort_and_charges_each_step() {
             QueryValue::Vector(sorted)
         );
         let mut budget = ExecutionBudget::default();
-        let mut ctx = Context::new(&plan, &data, 0, &mut budget).unwrap();
+        let mut ctx = Context::new(&plan, &data, 0, 0, &mut budget).unwrap();
         // Leave enough for the selector and scalar on a second step, but
         // not enough to pay for ordering all of the candidates again.
         ctx.eval(&plan.expr).unwrap();
@@ -856,4 +855,109 @@ fn statistics_handle_special_values_empty_windows_and_label_collisions() {
         evaluate(&plan, &duplicates, 0),
         Err(PromqlError::Evaluation(_))
     ));
+}
+
+#[test]
+fn selector_windows_keep_step_time_separate_from_sample_time() {
+    let data = [series(
+        "g",
+        &[],
+        &[
+            (0, 1.),
+            (10_000, 3.),
+            (20_000, 5.),
+            (25_000, 8.),
+            (30_000, 10.),
+        ],
+    )];
+    for (expr, expected) in [
+        ("g offset 10s", 3.),
+        ("g offset -10s", 10.),
+        ("g @ 10", 3.),
+        ("g @ 10 offset -10s", 5.),
+        ("g offset 10s @ 10", 1.),
+        ("timestamp(g @ 10)", 10.),
+        ("timestamp(g offset 10s)", 10.),
+        ("sum_over_time(g[20s] @ 20)", 8.),
+        ("sum_over_time(g[20s] offset 10s)", 4.),
+        ("g @ start() + g @ end()", 10.),
+    ] {
+        let result = point(expr, &data, 20_000);
+        assert_eq!(
+            result.sample,
+            Sample {
+                timestamp_ms: 20_000,
+                value: expected
+            },
+            "{expr}"
+        );
+    }
+    assert_eq!(instant("g @ 330", &data, 0), QueryValue::Vector(vec![]));
+    assert_eq!(point("g @ 329.999", &data, 0).sample.value, 10.);
+    let plan = QueryPlan::parse("g @ end() - g @ start() + time()").unwrap();
+    let QueryValue::Matrix(rows) = evaluate_range(&plan, &data, 10_000, 25_000, 10_000).unwrap()
+    else {
+        panic!("matrix")
+    };
+    assert_eq!(
+        rows[0].samples,
+        [
+            Sample {
+                timestamp_ms: 10_000,
+                value: 15.
+            },
+            Sample {
+                timestamp_ms: 20_000,
+                value: 25.
+            }
+        ]
+    );
+}
+
+#[test]
+fn scan_bounds_are_per_selector_and_checked() {
+    let plan =
+        QueryPlan::parse("sum_over_time(g[20s] @ end() offset 5s) + g offset -10s + g @ start()")
+            .unwrap();
+    let bounds: Vec<_> = plan
+        .selectors()
+        .iter()
+        .map(|s| s.sample_bounds(10_000, 25_000, Some(10_000)).unwrap())
+        .collect();
+    assert_eq!(
+        bounds,
+        [(1, 20_000), (-279_999, 30_000), (-289_999, 10_000)]
+    );
+    let future = QueryPlan::parse("g offset -1ms").unwrap();
+    assert!(
+        future.selectors()[0]
+            .sample_bounds(i64::MAX, i64::MAX, None)
+            .is_err()
+    );
+    assert!(evaluate(&future, &[], i64::MAX).is_err());
+    let past = QueryPlan::parse("g offset 1ms").unwrap();
+    assert!(evaluate(&past, &[], i64::MIN).is_err());
+    let pre_epoch = QueryPlan::parse("g @ -0.125").unwrap();
+    assert_eq!(
+        pre_epoch.selectors()[0].sample_bounds(0, 0, None).unwrap(),
+        (-300_124, -125)
+    );
+}
+
+#[test]
+fn rate_extrapolation_uses_the_shifted_window_even_when_evaluation_is_later() {
+    let data = [series(
+        "ctr",
+        &[],
+        &[(0, 0.), (10_000, 10.), (20_000, 20.), (30_000, 1.)],
+    )];
+    for expr in [
+        "rate(ctr[20s] offset 10s)",
+        "rate(ctr[20s] @ 20)",
+        "rate(ctr[20s] @ end() offset 10s)",
+    ] {
+        let p = point(expr, &data, 30_000);
+        near(p.sample.value, 1.);
+        assert_eq!(p.sample.timestamp_ms, 30_000);
+    }
 }

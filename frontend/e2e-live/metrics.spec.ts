@@ -190,6 +190,13 @@ test('window quantiles preserve host labels in the chart and table', async ({ pa
   await expect(table).toContainText('7.5');
 });
 
+test('anchored offsets keep each host visible at every range step', async ({ page, request }) => {
+  await signIn(page);
+  const table = await runAndCompare(page, request, `${gaugeQuery} @ end() offset 1m`);
+  await expect(table).toContainText('3.25');
+  await expect(table).toContainText('7.5');
+});
+
 test('an unsupported real query displays the verbatim 422 execution message', async ({ page }) => {
   await signIn(page);
   const query = `histogram_quantile(0.5, ${gaugeQuery})`;

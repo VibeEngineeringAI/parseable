@@ -313,3 +313,35 @@ tests:
         eval_time: 3s
         exp_samples:
           - {labels: '{v="+Inf"}', value: 1}
+  - name: selector-offsets-anchors-and-extrapolation
+    interval: 10s
+    input_series:
+      - series: 'g'
+        values: '1 3 5 10'
+      - series: 'ctr'
+        values: '0 10 20 1'
+    promql_expr_test:
+      - expr: 'g offset -10s'
+        eval_time: 20s
+        exp_samples:
+          - {labels: 'g', value: 10}
+      - expr: 'timestamp(g offset 10s)'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{}', value: 10}
+      - expr: 'g offset 10s @ 10'
+        eval_time: 20s
+        exp_samples:
+          - {labels: 'g', value: 1}
+      - expr: 'sum_over_time(g[20s] @ 20)'
+        eval_time: 30s
+        exp_samples:
+          - {labels: '{}', value: 8}
+      - expr: 'rate(ctr[20s] @ end() offset 10s)'
+        eval_time: 30s
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'g @ start() + g @ end()'
+        eval_time: 20s
+        exp_samples:
+          - {labels: '{}', value: 10}

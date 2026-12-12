@@ -30,6 +30,7 @@ use ulid::Ulid;
 use crate::alerts::{alerts_utils::execute_alert_query, get_number_of_agg_exprs};
 use crate::handlers::http::query::{
     Query, get_records_and_fields, get_records_and_fields_for_authorized_query, query_internal,
+    stream_for_authorized_query,
 };
 use crate::parseable::{DEFAULT_TENANT, cold_load_attempted};
 use crate::query::{QUERY_SESSION, resolve_stream_names, resolve_stream_names_for_tenant};
@@ -125,6 +126,12 @@ async fn assert_refused_at_every_entry_point(sql: &str) {
             .await
             .is_err(),
         "authorized query accepted: {sql}"
+    );
+    assert!(
+        stream_for_authorized_query(&request(sql), &[], &None)
+            .await
+            .is_err(),
+        "authorized stream accepted: {sql}"
     );
     // SQL alert creation and saved filters
     assert!(
@@ -254,6 +261,12 @@ async fn denied_scoped_reader_is_refused_before_any_load() {
             )
             .await
             .is_err(),
+            "{sql}"
+        );
+        assert!(
+            stream_for_authorized_query(&request(&sql), std::slice::from_ref(&granted), &None)
+                .await
+                .is_err(),
             "{sql}"
         );
     }

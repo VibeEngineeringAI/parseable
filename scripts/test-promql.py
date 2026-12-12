@@ -252,6 +252,39 @@ def main():
 
     check_bucket_ranking(stream, now_ns)
 
+    # The samples were ingested 30 minutes after their source timestamps.
+    # Exercise both directions of time travel outside the ordinary lookback.
+    base = now_ns / 1_000_000_000
+    for expression, at, expected in [
+        (f"{query} offset 615s", base + 600, 1.25),
+        (f"{query} offset -595s", base - 600, 2.5),
+        (f"{query} @ {base - 15:.3f}", base + 600, 1.25),
+        (f"{query} @ end() offset 615s", base + 600, 1.25),
+    ]:
+        status, raw = request(
+            "/prometheus/api/v1/query",
+            {"query": expression, "time": f"{at:.3f}"},
+            stream=stream,
+        )
+        data = assert_success(status, decode_json(status, raw, expression), expression)
+        rows = data.get("result", [])
+        if (len(rows) != 1 or rows[0]["metric"] != labels
+                or abs(rows[0]["value"][0] - at) > 0.001 or float(rows[0]["value"][1]) != expected):
+            fail(f"unexpected selector time for {expression}: {data}")
+
+    anchored = {
+        "query": f"{query} @ end() - {query} @ start()",
+        "start": f"{base - 15:.3f}",
+        "end": f"{base - 5:.3f}",
+        "step": "5s",
+    }
+    status, raw = request(
+        "/prometheus/api/v1/query_range", method="POST", body=anchored, stream=stream
+    )
+    rows = assert_success(status, decode_json(status, raw, "anchors"), "anchors")["result"]
+    if len(rows) != 1 or [float(sample[1]) for sample in rows[0]["values"]] != [1.25] * 3:
+        fail(f"start/end anchors moved between steps: {rows}")
+
     # The latest gauge values are 2.5 and 9. The blue window contains 1.25 and 2.5.
     for expression, expected, expected_labels in [
         (f"quantile(0.5, {metric})", 5.75, {}),

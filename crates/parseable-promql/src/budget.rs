@@ -177,7 +177,7 @@ mod tests {
     fn cancellation_stops_both_entry_points_and_in_progress_evaluation() {
         let (mut budget, guard) = ExecutionBudget::cancellable();
         let plan = QueryPlan::parse("vector(1)").unwrap();
-        let mut ctx = crate::Context::new(&plan, &[], 0, &mut budget).unwrap();
+        let mut ctx = crate::Context::new(&plan, &[], 0, 0, &mut budget).unwrap();
         ctx.eval(&plan.expr).unwrap();
         drop(guard);
         assert!(matches!(ctx.eval(&plan.expr), Err(PromqlError::Cancelled)));

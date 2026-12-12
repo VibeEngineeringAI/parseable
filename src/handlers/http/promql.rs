@@ -19,13 +19,15 @@ use arrow_array::{
 use arrow_json::writer::{EncoderOptions, NullableEncoder, make_encoder};
 use arrow_schema::{DataType, FieldRef, TimeUnit};
 use chrono::{DateTime, NaiveDateTime, Utc};
+use datafusion::execution::SendableRecordBatchStream;
+use futures::StreamExt;
 use once_cell::sync::Lazy;
 use serde_json::{Number, Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::event::format::LogSource;
 use crate::handlers::http::middleware::RouteExt;
-use crate::handlers::http::query::{Query, get_records_and_fields_for_authorized_query};
+use crate::handlers::http::query::{Query, stream_for_authorized_query};
 use crate::otel::metrics::OTEL_METRICS_KNOWN_FIELD_LIST;
 use crate::parseable::PARSEABLE;
 use crate::promql::{self, ExecutionBudget, Labels, QueryPlan, Sample, Series};
@@ -304,7 +306,7 @@ fn metadata_parameters(
             let plan = QueryPlan::parse(&value).map_err(|e| ApiError::bad(e.to_string()))?;
             if !matches!(
                 promql_parser::parser::parse(&value),
-                Ok(promql_parser::parser::Expr::VectorSelector(_))
+                Ok(promql_parser::parser::Expr::VectorSelector(vs)) if vs.at.is_none() && vs.offset.is_none()
             ) {
                 return Err(ApiError::bad("match[] must be an instant-vector selector"));
             }
@@ -373,27 +375,31 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
             ApiError::unavailable("unavailable", "PromQL query service unavailable")
         })?;
         let plan = QueryPlan::parse("{__name__=~\".+\"}").expect("constant selector");
-        let batches =
+        let stream =
             load_batches(&plan, &dataset, &tenant, start, end, BatchPurpose::Metadata).await?;
-        let body = run_worker(permit, move |budget| {
-            let batches =
-                admit_batches(batches, promql::MAX_SERIES, promql::MAX_SCAN_BYTES, budget)?;
-            let values = discover_labels(&batches, &selectors, name.as_deref(), budget)?;
-            let truncated = limit > 0 && values.len() > limit;
-            let values: Vec<_> = values
-                .into_iter()
-                .take(if limit == 0 {
-                    promql::MAX_SERIES
-                } else {
-                    limit
-                })
-                .collect();
-            let mut response = json!({"status":"success", "data":values});
-            if truncated {
-                response["warnings"] = json!(["metadata results truncated to the requested limit"]);
-            }
-            serde_json::to_vec(&response).map_err(|e| ApiError::execution(e.to_string()))
-        })
+        let body = run_scan(
+            permit,
+            stream,
+            promql::MAX_SERIES,
+            move |batches, budget| {
+                let values = discover_label_stream(batches, &selectors, name.as_deref(), budget)?;
+                let truncated = limit > 0 && values.len() > limit;
+                let values: Vec<_> = values
+                    .into_iter()
+                    .take(if limit == 0 {
+                        promql::MAX_SERIES
+                    } else {
+                        limit
+                    })
+                    .collect();
+                let mut response = json!({"status":"success", "data":values});
+                if truncated {
+                    response["warnings"] =
+                        json!(["metadata results truncated to the requested limit"]);
+                }
+                serde_json::to_vec(&response).map_err(|e| ApiError::execution(e.to_string()))
+            },
+        )
         .await?;
         Ok(HttpResponse::Ok()
             .content_type("application/json")
@@ -404,8 +410,8 @@ async fn metadata(req: HttpRequest, name: Option<String>) -> Result<HttpResponse
         .map_err(|_| ApiError::unavailable("timeout", "PromQL metadata query timed out"))?
 }
 
-fn discover_labels(
-    batches: &[RecordBatch],
+fn discover_label_stream(
+    batches: impl Iterator<Item = Result<RecordBatch, ApiError>>,
     selectors: &[QueryPlan],
     name: Option<&str>,
     budget: &ExecutionBudget,
@@ -421,6 +427,8 @@ fn discover_labels(
     let options = EncoderOptions::default();
     let mut scratch = Vec::new();
     for batch in batches {
+        let batch = batch?;
+        let batch = &batch;
         if batch.num_rows() == 0 {
             continue;
         }
@@ -651,31 +659,86 @@ async fn execute_query<T: Send + 'static>(
         slots.clone().acquire_owned().await.map_err(|_| {
             ApiError::unavailable("unavailable", "PromQL query service unavailable")
         })?;
-    let batches = load_batches(&plan, dataset, tenant, start, end, BatchPurpose::Query).await?;
-    run_worker(permit, move |budget| {
-        let batches = admit_batches(
-            batches,
-            promql::MAX_INPUT_SAMPLES,
-            promql::MAX_SCAN_BYTES,
-            budget,
-        )?;
-        // Read typed columns directly from each Arrow batch without
-        // intermediate JSON serialization or per-row serde_json maps.
-        let mut grouped = GroupedSeries::default();
-        for batch in batches {
-            group_rows(&plan, &mut grouped, &batch, budget)?;
-        }
-        let series = finish_series(grouped, budget)?;
-        let data = match step {
-            Some(step) => {
-                promql::evaluate_range_with_budget(&plan, &series, start, end, step, budget)
-            }
-            None => promql::evaluate_with_budget(&plan, &series, end, budget),
-        }?;
-        budget.check()?;
-        finish(data)
-    })
+    let stream = load_batches(
+        &plan,
+        dataset,
+        tenant,
+        start,
+        end,
+        BatchPurpose::Query(step),
+    )
+    .await?;
+    run_scan(
+        permit,
+        stream,
+        promql::MAX_INPUT_SAMPLES,
+        move |batches, budget| {
+            let series = read_series(&plan, batches, budget)?;
+            let data = match step {
+                Some(step) => {
+                    promql::evaluate_range_with_budget(&plan, &series, start, end, step, budget)
+                }
+                None => promql::evaluate_with_budget(&plan, &series, end, budget),
+            }?;
+            budget.check()?;
+            finish(data)
+        },
+    )
     .await
+}
+
+// Only the blocking consumer owns grouped state. Reserve space before polling
+// DataFusion so a slow converter can queue at most one additional batch here.
+// An explicit end marker distinguishes success from a cancelled producer.
+async fn run_scan<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    stream: Option<SendableRecordBatchStream>,
+    row_limit: usize,
+    work: impl FnOnce(Scan, &mut ExecutionBudget) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (tx, rx) = mpsc::channel(1);
+    let producer = async move {
+        if let Some(mut stream) = stream {
+            while let Ok(slot) = tx.reserve().await {
+                match stream.next().await {
+                    Some(Ok(batch)) => slot.send(Some(batch)),
+                    Some(Err(e)) => return Err(ApiError::execution(e.to_string())),
+                    None => break,
+                }
+            }
+        }
+        let _ = tx.send(None).await;
+        Ok(())
+    };
+    let consumer = run_worker(permit, move |budget| {
+        let scan = Scan {
+            rx,
+            limits: ScanLimits::new(row_limit, promql::MAX_SCAN_BYTES),
+        };
+        work(scan, budget)
+    });
+    let (_, result) = tokio::try_join!(producer, consumer)?;
+    Ok(result)
+}
+
+struct Scan {
+    rx: mpsc::Receiver<Option<RecordBatch>>,
+    limits: ScanLimits,
+}
+
+impl Iterator for Scan {
+    type Item = Result<RecordBatch, ApiError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.rx.blocking_recv() {
+            Some(Some(mut batch)) => Some(self.limits.admit(&mut batch).map(|()| batch)),
+            Some(None) => None,
+            None => Some(Err(ApiError::unavailable(
+                "canceled",
+                "PromQL scan canceled",
+            ))),
+        }
+    }
 }
 
 /// Keep the permit on the worker until it actually stops. The guard stays on
@@ -792,33 +855,75 @@ fn sql_string(value: &str) -> String {
 fn sql_ident(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
-/// Quoted OTLP names become equality matchers rather than selector names.
-/// Push down only a necessary exact-name condition; Rust retains all matchers.
-fn exact_metric_filter(plan: &QueryPlan) -> String {
-    let names: Option<Vec<_>> = plan
-        .selectors()
-        .iter()
-        .map(|selector| {
-            selector.metric.as_deref().or_else(|| {
-                selector.matchers.iter().find_map(|matcher| {
-                    (matcher.name == "__name__"
-                        && matches!(matcher.op, promql_parser::label::MatchOp::Equal))
-                    .then_some(matcher.value.as_str())
+fn sample_predicate(from: i64, through: i64) -> String {
+    let stop = through + 1;
+    format!(
+        r#"CAST("time_unix_nano" AS TIMESTAMP) >= to_timestamp_millis({from}) AND CAST("time_unix_nano" AS TIMESTAMP) < to_timestamp_millis({stop})"#
+    )
+}
+
+/// Keep each selector's time and label predicates together. The outer scan
+/// window is only a partition hint and may include delayed ingestion.
+fn scan_predicate(
+    plan: &QueryPlan,
+    schema: &arrow_schema::Schema,
+    start: i64,
+    end: i64,
+    purpose: BatchPurpose,
+) -> Result<Option<(i64, i64, String)>, ApiError> {
+    let BatchPurpose::Query(step) = purpose else {
+        return Ok(Some((start, end, sample_predicate(start, end))));
+    };
+    let mut from = i64::MAX;
+    let mut through = i64::MIN;
+    let mut clauses = Vec::new();
+    for selector in plan.selectors() {
+        let (left, right) = selector
+            .sample_bounds(start, end, step)
+            .map_err(|e| ApiError::bad(e.to_string()))?;
+        if right < 0 {
+            continue;
+        }
+        if right > 253_402_300_799_000 {
+            return Err(ApiError::bad("selector timestamp exceeds year 9999"));
+        }
+        let left = left.max(0);
+        from = from.min(left);
+        through = through.max(right);
+        let mut terms = vec![sample_predicate(left, right)];
+        if let Some(metric) = &selector.metric {
+            terms.push(format!(r#""metric_name" = {}"#, sql_string(metric)));
+        }
+        for matcher in &selector.matchers {
+            if !matches!(matcher.op, promql_parser::label::MatchOp::Equal) {
+                continue;
+            }
+            // Numeric/JSON labels use the evaluator's stringification. Missing
+            // and null labels can match empty strings, so leave those to Rust.
+            let column = if matcher.name == "__name__" {
+                "metric_name"
+            } else if !matcher.value.is_empty()
+                && is_label_field(&matcher.name)
+                && schema.field_with_name(&matcher.name).is_ok_and(|field| {
+                    matches!(
+                        field.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )
                 })
-            })
-        })
-        .collect();
-    match names {
-        Some(names) if !names.is_empty() => format!(
-            " AND \"metric_name\" IN ({})",
-            names
-                .into_iter()
-                .map(sql_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        _ => String::new(),
+            {
+                &matcher.name
+            } else {
+                continue;
+            };
+            terms.push(format!(
+                "{} = {}",
+                sql_ident(column),
+                sql_string(&matcher.value)
+            ));
+        }
+        clauses.push(format!("({})", terms.join(" AND ")));
     }
+    Ok((!clauses.is_empty()).then(|| (from, through, clauses.join(" OR "))))
 }
 
 fn rfc3339(ms: i64) -> Result<String, ApiError> {
@@ -829,7 +934,7 @@ fn rfc3339(ms: i64) -> Result<String, ApiError> {
 
 #[derive(Clone, Copy)]
 enum BatchPurpose {
-    Query,
+    Query(Option<i64>),
     Metadata,
 }
 
@@ -840,7 +945,7 @@ async fn load_batches(
     start: i64,
     end: i64,
     purpose: BatchPurpose,
-) -> Result<Vec<arrow_array::RecordBatch>, ApiError> {
+) -> Result<Option<SendableRecordBatchStream>, ApiError> {
     let stream = PARSEABLE
         .get_stream(dataset, tenant)
         .map_err(|e| ApiError::bad(e.to_string()))?;
@@ -854,11 +959,11 @@ async fn load_batches(
         ));
     }
     if plan.selectors().is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let schema = stream.get_schema();
     if schema.fields().is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     for name in ["metric_name", "time_unix_nano"] {
         if schema.field_with_name(name).is_err() {
@@ -866,20 +971,15 @@ async fn load_batches(
         }
     }
     let metadata_only = matches!(purpose, BatchPurpose::Metadata);
-    let from = start
-        .saturating_sub(if metadata_only {
-            0
-        } else {
-            plan.required_history_ms()
-        })
-        .max(0);
-    let metric_filter = exact_metric_filter(plan);
-    let exclusive_end = end + 1;
+    let Some((from, through, predicate)) = scan_predicate(plan, &schema, start, end, purpose)?
+    else {
+        return Ok(None);
+    };
     // Discovery groups physical labels in SQL, so a busy stream with millions
     // of repeated samples does not exhaust the sample evaluator's input bound.
     let (projection, type_filter, row_limit) = if metadata_only {
         if schema.field_with_name("data_point_value").is_err() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         if schema.field_with_name("metric_type").is_err() {
             return Err(ApiError::execution("dataset is missing metric_type"));
@@ -923,7 +1023,7 @@ async fn load_batches(
         )
     };
     let query = format!(
-        "SELECT {projection} FROM {} WHERE CAST(\"time_unix_nano\" AS TIMESTAMP) >= to_timestamp_millis({from}) AND CAST(\"time_unix_nano\" AS TIMESTAMP) < to_timestamp_millis({exclusive_end}){metric_filter}{type_filter} LIMIT {}",
+        "SELECT {projection} FROM {} WHERE ({predicate}){type_filter} LIMIT {}",
         sql_ident(dataset),
         row_limit + 1
     );
@@ -952,7 +1052,7 @@ async fn load_batches(
         .unwrap_or(0);
     let (start_time, end_time) = sample_scan_bounds(
         from,
-        end,
+        through,
         created_ms,
         Utc::now().timestamp_millis(),
         PARSEABLE.options.promql_max_ingest_delay,
@@ -964,71 +1064,60 @@ async fn load_batches(
         end_time,
         send_null: false,
         fields: false,
-        streaming: false,
+        streaming: true,
         filter_tags: None,
     };
-    let (batches, _) =
-        get_records_and_fields_for_authorized_query(&request, &[dataset.to_owned()], tenant)
-            .await
-            .map_err(|e| ApiError::execution(e.to_string()))?;
-    // Admission may compact Arrow buffers. Run it on the cancellable worker.
-    Ok(batches.unwrap_or_default())
+    stream_for_authorized_query(&request, &[dataset.to_owned()], tenant)
+        .await
+        .map(Some)
+        .map_err(|e| ApiError::execution(e.to_string()))
 }
 
-/// Enforce PromQL's row and memory admission bounds.
-///
-/// Sliced or filtered `StringViewArray` / `BinaryViewArray` columns retain full
-/// backing data and view buffers from the decoded Parquet row group, so a naive
-/// `get_array_memory_size()` sum can count unselected rows and shared buffers
-/// many times over and falsely trip the 64 MiB limit on selective queries.
-/// When the fast-path raw sum exceeds `max_bytes`, this checks logical bytes
-/// first (rejecting genuinely oversized inputs without copying), compacts
-/// bloated view columns to release dead backing buffers, and verifies the
-/// deduplicated physical memory size remains within `max_bytes`.
-fn admit_batches(
-    mut batches: Vec<RecordBatch>,
-    row_limit: usize,
+struct ScanLimits {
+    rows_left: usize,
+    bytes_left: usize,
     max_bytes: usize,
-    budget: &ExecutionBudget,
-) -> Result<Vec<RecordBatch>, ApiError> {
-    let mut rows = 0usize;
-    let mut raw_bytes = 0usize;
-    for batch in &batches {
-        budget.check()?;
-        rows = rows.saturating_add(batch.num_rows());
-        raw_bytes = raw_bytes.saturating_add(batch.get_array_memory_size());
-    }
-    if rows > row_limit {
-        return Err(ApiError::execution(
-            "input sample/series limit exceeded; narrow the query or time range",
-        ));
-    }
-    if raw_bytes <= max_bytes {
-        return Ok(batches);
-    }
+}
 
-    let mut logical_bytes = 0usize;
-    for batch in &batches {
-        budget.check()?;
-        logical_bytes = logical_bytes.saturating_add(batch_logical_memory_size(batch));
-        if logical_bytes > max_bytes {
-            return Err(ApiError::execution(
-                "input data exceeds 64 MiB; narrow the query",
-            ));
+impl ScanLimits {
+    fn new(rows: usize, bytes: usize) -> Self {
+        Self {
+            rows_left: rows,
+            bytes_left: bytes,
+            max_bytes: bytes,
         }
     }
 
-    for batch in &mut batches {
-        budget.check()?;
-        compact_bloated_view_columns(batch)?;
+    // Charge the entire scan, including rows later discarded by Rust matchers.
+    // Released batches cannot be deduplicated by buffer address: the allocator
+    // may already have reused their storage. Count live view bytes across batches
+    // and check physical backing within each batch before conversion.
+    fn admit(&mut self, batch: &mut RecordBatch) -> Result<(), ApiError> {
+        self.rows_left = self
+            .rows_left
+            .checked_sub(batch.num_rows())
+            .ok_or_else(|| {
+                ApiError::execution(
+                    "input sample/series limit exceeded; narrow the query or time range",
+                )
+            })?;
+        let oversized = || ApiError::execution("input data exceeds 64 MiB; narrow the query");
+        let logical_bytes = batch_logical_memory_size(batch);
+        self.bytes_left = self
+            .bytes_left
+            .checked_sub(logical_bytes)
+            .ok_or_else(oversized)?;
+        let raw = batch.get_array_memory_size();
+        if raw > self.max_bytes || (raw > 4096 && raw > logical_bytes.saturating_mul(2)) {
+            compact_bloated_view_columns(batch)?;
+            if batch.get_array_memory_size() > self.max_bytes
+                && batches_dedup_memory_size(std::slice::from_ref(batch)) > self.max_bytes
+            {
+                return Err(oversized());
+            }
+        }
+        Ok(())
     }
-
-    if batches_dedup_memory_size(&batches) > max_bytes {
-        return Err(ApiError::execution(
-            "input data exceeds 64 MiB; narrow the query",
-        ));
-    }
-    Ok(batches)
 }
 
 fn byte_view_logical_memory_size<T: ByteViewType>(arr: &GenericByteViewArray<T>) -> usize {
@@ -1791,6 +1880,19 @@ fn labels_eq_borrowed(
     iter.next().is_none()
 }
 
+fn read_series(
+    plan: &QueryPlan,
+    batches: impl Iterator<Item = Result<RecordBatch, ApiError>>,
+    budget: &mut ExecutionBudget,
+) -> Result<Vec<Series>, ApiError> {
+    let mut grouped = GroupedSeries::default();
+    for batch in batches {
+        let batch = batch?;
+        group_rows(plan, &mut grouped, &batch, budget)?;
+    }
+    finish_series(grouped, budget)
+}
+
 fn group_rows(
     plan: &QueryPlan,
     grouped: &mut GroupedSeries,
@@ -2118,6 +2220,8 @@ mod tests {
             "up",
             "sum by (host) (up)",
             "rate(requests_total[5m])",
+            "rate(requests_total[5m] offset 1h)",
+            "up @ end()",
             "vector(1)",
             "quantile(0.95, up)",
             r#"count_values("v", up)"#,
@@ -2215,29 +2319,176 @@ mod tests {
         RecordBatch::try_from_iter(cols).unwrap()
     }
 
+    fn test_stream(
+        batches: impl futures::Stream<Item = datafusion::error::Result<RecordBatch>> + Send + 'static,
+    ) -> Option<SendableRecordBatchStream> {
+        let schema = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.).schema();
+        Some(Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, batches),
+        ))
+    }
+
+    #[tokio::test]
+    async fn streamed_groups_recheck_matchers_and_resolve_cross_batch_duplicates() {
+        let first = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.);
+        let last = metric_batch("up", "gauge", None, "2026-01-01T00:00:10Z", 2.);
+        let ignored = metric_batch("other", "gauge", None, "2026-01-01T00:00:00Z", 5.);
+        let conflict = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 3.);
+        let scan = |batches: Vec<RecordBatch>, limit| {
+            let stream = test_stream(futures::stream::iter(batches.into_iter().map(Ok)));
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            run_scan(permit, stream, limit, |batches, budget| {
+                let plan = QueryPlan::parse(r#"{__name__=~"u[p]",job!="other"}"#).unwrap();
+                read_series(&plan, batches, budget)
+            })
+        };
+        let rows = scan(vec![last, first.clone(), ignored, first.clone()], 4)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].samples.iter().map(|s| s.value).collect::<Vec<_>>(),
+            [1., 2.]
+        );
+        let err = scan(vec![first.clone(), conflict], 2).await.unwrap_err();
+        assert!(err.message.contains("conflicting samples"));
+        let err = scan(vec![first.clone(), first], 1).await.unwrap_err();
+        assert!(err.message.contains("input sample/series limit"));
+    }
+
+    #[tokio::test]
+    async fn stream_error_and_cancellation_never_finish_a_partial_scan() {
+        let workers = Arc::new(Semaphore::new(1));
+        let batch = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.);
+        let stream = test_stream(futures::stream::iter([
+            Ok(batch.clone()),
+            Err(datafusion::error::DataFusionError::Execution(
+                "late scan error".into(),
+            )),
+        ]));
+        let drain = |batches: Scan, _: &mut ExecutionBudget| {
+            for batch in batches {
+                batch?;
+            }
+            panic!("unexpected clean end of scan")
+        };
+        let result: Result<(), _> = run_scan(
+            workers.clone().acquire_owned().await.unwrap(),
+            stream,
+            2,
+            drain,
+        )
+        .await;
+        assert!(result.unwrap_err().message.contains("late scan error"));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let pending = futures::stream::once(async move {
+            started.send(()).unwrap();
+            Ok(batch)
+        })
+        .chain(futures::stream::pending());
+        let mut task = Box::pin(run_scan(
+            workers.clone().acquire_owned().await.unwrap(),
+            test_stream(pending),
+            2,
+            drain,
+        ));
+        tokio::select! {
+            res = &mut task => panic!("scan returned early {res:?}"),
+            res = ready => res.unwrap(),
+        }
+        drop(task);
+        let _permit = tokio::time::timeout(Duration::from_secs(5), workers.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_reserves_capacity_before_polling_another_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let observed = polls.clone();
+        let batch = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.);
+        let source = futures::stream::iter([Ok(batch.clone()), Ok(batch)]).inspect(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut scan = Box::pin(run_scan(
+            permit,
+            test_stream(source),
+            2,
+            move |batches, _| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                batches
+                    .map(|batch| batch.map(|b| b.num_rows()))
+                    .sum::<Result<usize, ApiError>>()
+            },
+        ));
+        tokio::select! {
+            res = &mut scan => panic!("scan returned early {res:?}"),
+            res = ready => res.unwrap(),
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        resume.send(()).unwrap();
+        assert_eq!(scan.await.unwrap(), 2);
+    }
+
     #[test]
-    fn exact_otlp_names_are_pushed_down_without_changing_selector_semantics() {
-        for query in ["up", "{__name__=\"up\"}", "{\"up\"}"] {
+    fn exact_otlp_names_and_text_labels_are_scoped_to_their_selector_window() {
+        let schema = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.).schema();
+        let predicate = |query: &str| {
+            scan_predicate(
+                &QueryPlan::parse(query).unwrap(),
+                &schema,
+                600_000,
+                660_000,
+                BatchPurpose::Query(Some(60_000)),
+            )
+            .unwrap()
+        };
+        for query in ["up", r#"{__name__="up"}"#, r#"{"up"}"#] {
             assert_eq!(
-                exact_metric_filter(&QueryPlan::parse(query).unwrap()),
-                " AND \"metric_name\" IN ('up')"
+                predicate(query).unwrap().2,
+                format!(
+                    r#"({} AND "metric_name" = 'up')"#,
+                    sample_predicate(300_001, 660_000)
+                )
             );
         }
+        let (from, through, sql) = predicate(r#"{__name__="system.cpu.time",job="it's"} @ start() offset 1m + {job=~"api.*"} offset -1m"#).unwrap();
+        assert_eq!((from, through), (240_001, 720_000));
         assert_eq!(
-            exact_metric_filter(&QueryPlan::parse("{__name__=\"system.cpu.time\"}").unwrap()),
-            " AND \"metric_name\" IN ('system.cpu.time')"
+            sql,
+            format!(
+                r#"({} AND "metric_name" = 'system.cpu.time' AND "job" = 'it''s') OR ({})"#,
+                sample_predicate(240_001, 540_000),
+                sample_predicate(360_001, 720_000)
+            )
         );
         for query in [
-            "{__name__=~\"up|down\"}",
-            "up + {job=\"test\"}",
-            "vector(1)",
+            r#"{__name__=~"up|down"}"#,
+            r#"{job=~"api.*",empty="",absent="",__series_hash_u64="123"}"#,
         ] {
-            assert!(exact_metric_filter(&QueryPlan::parse(query).unwrap()).is_empty());
+            assert_eq!(
+                predicate(query).unwrap().2,
+                format!("({})", sample_predicate(300_001, 660_000))
+            );
         }
-        assert_eq!(
-            exact_metric_filter(&QueryPlan::parse("up + {__name__=\"down\"}").unwrap()),
-            " AND \"metric_name\" IN ('up','down')"
-        );
+        assert!(predicate("vector(1)").is_none());
+        assert!(predicate("up @ 0 offset 1s").is_none());
+        assert_eq!(predicate("rate(up[1m] @ end())").unwrap().0, 600_001);
+    }
+
+    fn discover_labels(
+        batches: &[RecordBatch],
+        selectors: &[QueryPlan],
+        name: Option<&str>,
+        budget: &ExecutionBudget,
+    ) -> Result<BTreeSet<String>, ApiError> {
+        discover_label_stream(batches.iter().cloned().map(Ok), selectors, name, budget)
     }
 
     #[test]
@@ -2259,6 +2510,11 @@ mod tests {
                 .to_http_request();
         let (params, selectors) = metadata_parameters(&req).unwrap();
         assert_eq!(params["limit"], "1000");
+        for modifier in ["offset%201m", "%40%20end()"] {
+            let request =
+                TestRequest::with_uri(&format!("/?match%5B%5D=up%20{modifier}")).to_http_request();
+            assert!(metadata_parameters(&request).is_err());
+        }
         assert_eq!(selectors.len(), 2);
         let gauge = metric_batch("up", "gauge", None, "2026-01-01T00:00:00Z", 1.0);
         let histogram = metric_batch("hidden", "histogram", None, "2026-01-01T00:00:00Z", 1.0);
@@ -2531,6 +2787,20 @@ mod tests {
     fn sql_literals_and_identifiers_are_escaped() {
         assert_eq!(sql_string("it's"), "'it''s'");
         assert_eq!(sql_ident("a\"b"), "\"a\"\"b\"");
+    }
+
+    fn admit_batches(
+        mut batches: Vec<RecordBatch>,
+        rows: usize,
+        bytes: usize,
+        budget: &ExecutionBudget,
+    ) -> Result<Vec<RecordBatch>, ApiError> {
+        let mut limits = ScanLimits::new(rows, bytes);
+        for batch in &mut batches {
+            budget.check()?;
+            limits.admit(batch)?;
+        }
+        Ok(batches)
     }
 
     #[test]
