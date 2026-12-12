@@ -196,7 +196,7 @@ test('cumulative-counter rate has two host series and values matching the API', 
   await runAndCompare(page, request, rateQuery);
 });
 
-test('native histograms show numeric averages and explain raw buckets', async ({
+test('native histograms show bucket populations, counts, sums and numeric averages', async ({
   page,
   request,
 }) => {
@@ -204,9 +204,22 @@ test('native histograms show numeric averages and explain raw buckets', async ({
   const raw = `{"${latency}"}`;
   await page.getByRole('textbox', { name: 'PromQL query A', exact: true }).fill(raw);
   await page.getByRole('button', { name: 'Run', exact: true }).click();
-  await expect(page.getByRole('alert').filter({ hasText: 'Range' })).toContainText(
-    'histogram_avg()',
-  );
+  for (const host of hosts) {
+    const heatmap = page.getByRole('figure', { name: new RegExp('Histogram heatmap.*' + host) });
+    await expect(heatmap.getByRole('columnheader', { name: 'Bucket / UTC' })).toBeVisible();
+    await expect(
+      heatmap.getByRole('cell', { name: host === 'node-a' ? '2' : '1', exact: true }).first(),
+    ).toBeVisible();
+  }
+  await page.getByRole('tab', { name: 'Table', exact: true }).click();
+  const native = page.getByRole('table', { name: 'Instant histograms' });
+  for (const host of hosts) {
+    const row = native.getByRole('row').filter({ hasText: host });
+    await expect(row.getByRole('cell').nth(2)).toHaveText('4');
+    await expect(row.getByRole('cell').nth(3)).toHaveText('10');
+  }
+  await expect(page.getByRole('table', { name: 'Range histograms' })).toContainText('node-a');
+  await page.getByRole('tab', { name: 'Chart', exact: true }).click();
   const table = await runAndCompare(page, request, `histogram_avg(${raw})`);
   await expect(table).toContainText('2.5');
 });

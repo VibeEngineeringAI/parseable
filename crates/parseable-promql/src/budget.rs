@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -16,11 +16,22 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Keep this guard with the async caller. Dropping its future also signals
 /// already-running blocking work, which cannot be stopped by aborting its task.
 #[must_use]
-pub struct CancelOnDrop(Arc<AtomicBool>);
+pub struct CancelOnDrop(Arc<Cancellation>);
+
+#[derive(Default)]
+struct Cancellation {
+    flag: AtomicBool,
+    listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.flag.store(true, Ordering::Release);
+        let listeners =
+            std::mem::take(&mut *self.0.listeners.lock().unwrap_or_else(|e| e.into_inner()));
+        for wake in listeners {
+            wake();
+        }
     }
 }
 
@@ -28,7 +39,7 @@ impl Drop for CancelOnDrop {
 /// caches. Temporary allocations accumulate only within the current step.
 #[derive(Default)]
 pub struct ExecutionBudget {
-    cancelled: Option<Arc<AtomicBool>>,
+    cancelled: Option<Arc<Cancellation>>,
     state: usize,
     peak: usize,
     scratch: usize,
@@ -46,7 +57,7 @@ pub(super) fn label_bytes(labels: &Labels) -> usize {
 
 impl ExecutionBudget {
     pub fn cancellable() -> (Self, CancelOnDrop) {
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(Cancellation::default());
         (
             Self {
                 cancelled: Some(flag.clone()),
@@ -56,11 +67,25 @@ impl ExecutionBudget {
         )
     }
 
+    /// Register a nonblocking wakeup for an external I/O wait. The listener
+    /// runs immediately when cancellation wins the registration race.
+    pub fn on_cancel(&self, wake: impl FnOnce() + Send + 'static) {
+        if let Some(state) = &self.cancelled {
+            let mut listeners = state.listeners.lock().unwrap_or_else(|e| e.into_inner());
+            if state.flag.load(Ordering::Acquire) {
+                drop(listeners);
+                wake();
+            } else {
+                listeners.push(Box::new(wake));
+            }
+        }
+    }
+
     pub fn check(&self) -> Result<(), PromqlError> {
         if self
             .cancelled
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            .is_some_and(|flag| flag.flag.load(Ordering::Acquire))
         {
             return Err(PromqlError::Cancelled);
         }

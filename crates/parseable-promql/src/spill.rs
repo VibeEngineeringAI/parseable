@@ -90,6 +90,16 @@ impl RollingInput {
         self.spilled
     }
 
+    /// Once a file exists, prepare() must write the last buffered run too.
+    /// This total is exact for a successfully completed rolling evaluation.
+    pub fn evaluation_spill_bytes(&self) -> u64 {
+        if self.file.is_some() {
+            (self.rows * RECORD) as u64
+        } else {
+            0
+        }
+    }
+
     /// Series IDs are dense in order of first appearance. The producer owns
     /// the unique label dictionary and charges it to this same budget.
     pub fn push(
@@ -315,6 +325,7 @@ mod tests {
         data: Vec<u8>,
         cancel_on_read: Option<CancelOnDrop>,
         truncated: bool,
+        _lifetime: Option<std::rc::Rc<()>>,
     }
 
     impl Write for Memory {
@@ -362,6 +373,9 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(input.spilled_bytes() > 0, spill);
+        let total = input.evaluation_spill_bytes();
+        input.prepare(labels.len(), &mut budget).unwrap();
+        assert_eq!(input.spilled_bytes(), total);
         let (start, end, step) = grid;
         plan.rolling()
             .unwrap()
@@ -488,7 +502,9 @@ mod tests {
         for failure in ["cancel", "truncated", "conflict", "unavailable"] {
             let (mut budget, guard) = ExecutionBudget::cancellable();
             let mut guard = Some(guard);
+            let lifetime = std::rc::Rc::new(());
             let memory = Memory {
+                _lifetime: Some(lifetime.clone()),
                 cancel_on_read: if failure == "cancel" {
                     guard.take()
                 } else {
@@ -527,6 +543,11 @@ mod tests {
                         &mut budget,
                     )
             })();
+            assert_eq!(
+                std::rc::Rc::strong_count(&lifetime),
+                1,
+                "spill retained on {failure}"
+            );
             match failure {
                 "cancel" => assert!(matches!(result, Err(PromqlError::Cancelled))),
                 "conflict" => assert!(

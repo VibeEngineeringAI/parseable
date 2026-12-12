@@ -84,3 +84,29 @@ describe('promqlTableRows', () => {
     ]);
   });
 });
+
+it('inserts gaps in a float series when its sample type changes', () => {
+  const metric = { host: 'web' };
+  const chart = chartResults(
+    [
+      result('A', {
+        range: {
+          resultType: 'matrix',
+          result: [
+            {
+              metric,
+              values: [
+                [1, '3'],
+                [3, '7'],
+              ],
+            },
+          ],
+          histogramSeries: [{ metric, samples: [[2, { count: '0', sum: '0', buckets: [] }]] }],
+        },
+      }),
+    ],
+    1,
+  );
+  expect(chart.timestamps).toEqual([1, 2, 3]);
+  expect(chart.series[0].values).toEqual([3, null, 7]);
+});

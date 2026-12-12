@@ -112,7 +112,7 @@ jobs:
       # `not(feature = "kafka")`, so it runs every default-feature test too.
       - name: Test with Kafka feature
         if: ${{ !inputs.coverage }}
-        run: cargo nextest run --workspace --locked --features parseable/kafka
+        run: cargo nextest run --workspace --locked --features parseable/kafka,parseable-promql/scan-client
       - name: Clear stale workspace coverage
         if: inputs.coverage
         run: cargo llvm-cov clean --workspace
@@ -121,7 +121,7 @@ jobs:
         env:
           # Exercise full 10 MiB OTLP payload tests on nightly/manual full runs.
           P_FULL_OTEL_TESTS: '1'
-        run: cargo llvm-cov nextest --workspace --locked --features parseable/kafka --no-report
+        run: cargo llvm-cov nextest --workspace --locked --features parseable/kafka,parseable-promql/scan-client --no-report
       - name: Generate coverage report
         if: inputs.coverage
         run: cargo llvm-cov report --lcov --output-path coverage.lcov

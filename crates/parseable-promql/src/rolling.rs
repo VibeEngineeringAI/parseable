@@ -10,6 +10,10 @@ use super::{
 };
 
 pub(super) mod distributed;
+use crate::{
+    partition::Partition,
+    shard::{SeriesShard, ShardReply},
+};
 use distributed::RankWorker;
 
 pub const MAX_ROLLING_SAMPLES: usize = 100_000_000;
@@ -19,7 +23,7 @@ pub const MAX_ROLLING_SAMPLES: usize = 100_000_000;
 pub struct RollingPlan<'a> {
     selector: &'a Selector,
     sum: Option<&'a AggregateExpr>,
-    top: Option<usize>,
+    pub(super) top: Option<usize>,
 }
 
 fn unparen(mut expr: &Expr) -> &Expr {
@@ -106,11 +110,94 @@ impl RollingPlan<'_> {
     /// numeric samples, the evaluation grid and opaque group ordinals.
     pub fn evaluate_with_workers(
         &self,
+        input: RollingInput,
+        labels: Vec<Labels>,
+        grid: (i64, i64, Option<i64>),
+        budget: &mut ExecutionBudget,
+        workers: &mut [RankWorker],
+    ) -> Result<QueryValue, PromqlError> {
+        self.run(input, labels, grid, budget, workers, None)
+    }
+
+    pub(crate) fn validate_shard_grid(&self, part: Partition) -> Result<(), PromqlError> {
+        if !self.supports_workers() || self.selector.time.anchored() {
+            return Err(evaluation(
+                "series shards require unanchored topk over summed rates",
+            ));
+        }
+        SeriesShard::new(part.index, part.count)?;
+        step_count(part.start_ms, part.end_ms, part.step_ms)?;
+        let (from, through) =
+            self.selector
+                .sample_bounds(part.start_ms, part.end_ms, Some(part.step_ms))?;
+        let latest = if part.index + 1 == part.count {
+            through
+        } else {
+            let next = part
+                .end_ms
+                .checked_add(part.step_ms)
+                .ok_or_else(|| limit("series shard timestamp overflow"))?;
+            let (next_from, _) = self
+                .selector
+                .sample_bounds(next, next, Some(part.step_ms))?;
+            through.max(next_from - 1)
+        };
+        if part.start_ms < 0
+            || part.end_ms > 253_402_300_799_000
+            || (part.end_ms - part.start_ms) % part.step_ms != 0
+            || from != part.sample_from_ms
+            || latest != part.sample_through_ms
+        {
+            return Err(evaluation("invalid series shard sample bounds"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn valid_shard_group(&self, labels: &Labels) -> bool {
+        self.sum.is_some_and(|sum| {
+            !labels.contains_key("__name__")
+                && grouping_labels(labels, sum.modifier.as_ref(), false) == *labels
+        })
+    }
+
+    /// Compute unranked compensated group totals across the entire shard window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_partial(
+        &self,
+        input: RollingInput,
+        labels: Vec<Labels>,
+        partition: Partition,
+        shard: SeriesShard,
+        scanned: usize,
+        matched: usize,
+        budget: &mut ExecutionBudget,
+    ) -> Result<ShardReply, PromqlError> {
+        self.validate_shard_grid(partition)?;
+        let mut reply = ShardReply::new(partition, shard, scanned, matched)?;
+        reply.identify(&labels, budget)?;
+        self.run(
+            input,
+            labels,
+            (
+                partition.start_ms,
+                partition.end_ms,
+                Some(partition.step_ms),
+            ),
+            budget,
+            &mut [],
+            Some(&mut reply),
+        )?;
+        Ok(reply)
+    }
+
+    fn run(
+        &self,
         mut input: RollingInput,
         labels: Vec<Labels>,
         (start, end, step): (i64, i64, Option<i64>),
         budget: &mut ExecutionBudget,
         workers: &mut [RankWorker],
+        mut partial: Option<&mut ShardReply>,
     ) -> Result<QueryValue, PromqlError> {
         if !workers.is_empty() && !self.supports_workers() {
             return Err(evaluation(
@@ -122,6 +209,14 @@ impl RollingPlan<'_> {
         let stride = step.unwrap_or(1);
         let count = step_count(start, end, stride)? as usize;
         input.prepare(labels.len(), budget)?;
+        if let Some(reply) = &partial
+            && (0..labels.len())
+                .map(|id| input.series_len(id))
+                .sum::<usize>()
+                != reply.matched
+        {
+            return Err(evaluation("series shard matched count differs from input"));
+        }
         let label_work =
             input_label_work(labels.iter()).saturating_mul(self.selector.matchers.len().max(1));
         let work = label_work.saturating_add(count * labels.len());
@@ -163,7 +258,9 @@ impl RollingPlan<'_> {
             budget.charge_state(size_of::<usize>())?;
             entry.or_default().push(id);
         }
-        if let Some(k) = self.top {
+        if let Some(k) = self.top
+            && partial.is_none()
+        {
             let width = k.min(groups.len()).max(1);
             let ordering = count * groups.len() * (width.ilog2() as usize + 1);
             remaining = remaining
@@ -185,7 +282,15 @@ impl RollingPlan<'_> {
             if workers.is_empty() {
                 for id in ids {
                     let mut window = Window::new(&mut steps, &mut remaining, self.sum.is_some());
-                    input.drain_series(id, budget, |sample, b| window.push(sample, b))?;
+                    input.drain_series(id, budget, |sample, b| {
+                        if let Some(reply) = &partial
+                            && !(reply.partition.sample_from_ms..=reply.partition.sample_through_ms)
+                                .contains(&sample.timestamp_ms)
+                        {
+                            return Err(evaluation("series shard sample outside scan bounds"));
+                        }
+                        window.push(sample, b)
+                    })?;
                     window.finish(budget)?;
                 }
             } else {
@@ -198,6 +303,23 @@ impl RollingPlan<'_> {
                     &mut remaining,
                     budget,
                 )?;
+            }
+            if let Some(reply) = partial.as_deref_mut() {
+                let mut points = Vec::new();
+                for (i, step) in steps.iter_mut().enumerate() {
+                    if let StepValue::Sum(sum) = std::mem::take(&mut step.value) {
+                        output += 1;
+                        if output > MAX_OUTPUT_SAMPLES {
+                            return Err(limit("series shard partial sample limit exceeded"));
+                        }
+                        budget.charge_state(size_of::<(usize, u64, u64)>())?;
+                        points.push((i, sum.sum.to_bits(), sum.correction.to_bits()));
+                    }
+                }
+                if !points.is_empty() {
+                    reply.rows.push((key, points));
+                }
+                continue;
             }
             let mut row = Series {
                 histograms: Vec::new(),

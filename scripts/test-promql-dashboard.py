@@ -456,6 +456,23 @@ def main():
         if "blue" not in allowed_values or "red" in allowed_values:
             fail(f"restricted label-value discovery returned unexpected values: {allowed_values}")
 
+        # A warm entry and each planning/partition path must still authorize
+        # the concrete dataset on every request.
+        endpoint = "/prometheus/api/v1/query_range"
+        grid = {"query": "topk(1, sum(rate(cache_scope_counter[1m])))", "stream": denied_stream,
+                "start": now_ns // 10**9 - 5, "end": now_ns // 10**9, "step": 5}
+        cached = dict(grid, cache_ttl="30s", stats="all")
+        for expected in (0, 2):
+            status, raw = request(endpoint, params=cached)
+            stats = expect_success(status, raw, "administrator cache warmup")["stats"]
+            if stats["reusedSteps"] != expected:
+                fail(f"unexpected cache reuse: {stats}")
+        for params in (cached, dict(grid, explain="true"), dict(grid, series_shard="0/2"),
+                       dict(grid, scan_partition="0/2")):
+            status, raw = request(endpoint, params=params, username=user_name, password=restricted_password)
+            if status != 401:
+                fail(f"restricted reader reached authorized query path: HTTP {status}")
+
         denied_args = {**metadata_args, "stream": denied_stream}
         for endpoint in (
             "/prometheus/api/v1/labels",

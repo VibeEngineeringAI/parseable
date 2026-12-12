@@ -2,7 +2,7 @@
 """Run an isolated Linux OTLP histogram replay with two ranking workers.
 
 Build both parseable and parseable-promql-worker. Supply their paths as
-arguments. Only the loopback local-store instance launched here is queried.
+arguments. All fixtures use isolated loopback local-store instances.
 """
 
 import argparse
@@ -37,8 +37,8 @@ def port():
         return sock.getsockname()[1]
 
 
-def wait_ready(proc, ready):
-    for _ in range(150):
+def wait_ready(proc, ready, attempts=150):
+    for _ in range(attempts):
         if proc.poll() is not None:
             raise RuntimeError(f"process exited with {proc.returncode}")
         try:
@@ -96,12 +96,12 @@ def ingest(send, end):
     return total
 
 
-def check_matrix(payload, start, end):
+def check_matrix(payload, start, end, step=STEP):
     data = payload["data"]
     assert data["resultType"] == "matrix" and len(data["result"]) == 5
     expected = dict.fromkeys("abcd", 10.)
     expected["z"] = 12.
-    stamps = range(start, end + 1, STEP)
+    stamps = range(start, end + 1, step)
     for series in data["result"]:
         bucket = series["metric"]["bucket"]
         assert series["metric"] == {"bucket": bucket}
@@ -126,7 +126,7 @@ def stages(log, hours):
     return coordinator, workers
 
 
-def replay(args, root, stack):
+def start_node(args, root, stack, password, *, startup_attempts=150):
     paths = [root / "w0", root / "w1"]
     for directory in ["data", "staging"]:
         (root / directory).mkdir()
@@ -138,7 +138,7 @@ def replay(args, root, stack):
         wait_ready(proc, path.exists)
         workers.append(proc)
 
-    env.update(P_ADDR=f"127.0.0.1:{port()}", P_USERNAME="replay", P_PASSWORD=secrets.token_hex(16),
+    env.update(P_ADDR=f"127.0.0.1:{port()}", P_USERNAME="replay", P_PASSWORD=password,
                P_FS_DIR=str(root / "data"), P_STAGING_DIR=str(root / "staging"),
                P_ACTIX_NUM_WORKERS="4", P_SEND_ANONYMOUS_USAGE_DATA="false", P_CHECK_UPDATE="false",
                P_PROMQL_MAX_INGEST_DELAY="0", P_PROMQL_WORKER_SOCKETS=",".join(map(str, paths)),
@@ -160,7 +160,12 @@ def replay(args, root, stack):
         with urllib.request.urlopen(req, timeout=35) as response:
             return response.read()
 
-    wait_ready(server, lambda: send("/api/v1/liveness") is not None)
+    wait_ready(server, lambda: send("/api/v1/liveness") is not None, startup_attempts)
+    return base, send, server, workers, log
+
+
+def replay(args, root, stack):
+    _, send, server, workers, log = start_node(args, root, stack, secrets.token_hex(16))
     end = int(time.time()) - 60
     total = ingest(send, end)
     cpu = next((s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name")), platform.machine())

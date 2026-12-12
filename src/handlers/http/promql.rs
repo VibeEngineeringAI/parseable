@@ -2,13 +2,20 @@
 //! Community PromQL HTTP API over existing OTLP metric datasets.
 
 mod histogram;
+mod profile;
+use profile::Profile;
+#[cfg(unix)]
+mod worker_io;
+#[cfg(unix)]
+use worker_io::rank_workers;
+mod cache;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
 use std::io::{self, Read, Seek, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use actix_web::{HttpRequest, HttpResponse, ResponseError, Scope, http::StatusCode, web};
 use arrow::buffer::{Buffer, NullBuffer, ScalarBuffer};
@@ -35,9 +42,13 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::event::format::LogSource;
 use crate::handlers::http::middleware::RouteExt;
 use crate::handlers::http::query::{Query, stream_for_authorized_query};
-use crate::otel::metrics::OTEL_METRICS_KNOWN_FIELD_LIST;
+use crate::otel::metrics::{OTEL_METRICS_KNOWN_FIELD_LIST, SERIES_HASH_COLUMN};
 use crate::parseable::PARSEABLE;
-use crate::promql::{self, ExecutionBudget, Labels, QueryPlan, Sample, Series};
+use crate::promql::{
+    self, ExecutionBudget, Labels, QueryPlan, Sample, Series,
+    partition::{Partition, ScanPlan, ScanReply},
+    shard::SeriesShard,
+};
 use crate::rbac::{Users, role::Action};
 use crate::utils::{
     actix::extract_session_key_from_req, get_tenant_id_from_request,
@@ -527,9 +538,22 @@ async fn handle(
     let params = parameters(&req, body.as_deref())?;
     for key in params.keys() {
         let allowed = if range {
-            ["query", "start", "end", "step", "timeout", "stream"].as_slice()
+            [
+                "query",
+                "start",
+                "end",
+                "step",
+                "timeout",
+                "stream",
+                "scan_partition",
+                "series_shard",
+                "stats",
+                "explain",
+                "cache_ttl",
+            ]
+            .as_slice()
         } else {
-            ["query", "time", "timeout", "stream"].as_slice()
+            ["query", "time", "timeout", "stream", "stats", "explain"].as_slice()
         };
         if !allowed.contains(&key.as_str()) {
             return Err(ApiError::bad(format!("unsupported parameter: {key}")));
@@ -561,6 +585,64 @@ async fn handle(
     if plan.required_history_ms() > MAX_RANGE_MS {
         return Err(ApiError::bad("selector history exceeds 31d"));
     }
+    // The node derives its own grid from the original request, including
+    // selector history. Only the normal authorization path can open the scan.
+    let indices = |key: &str| -> Result<Option<(usize, usize)>, ApiError> {
+        let Some(value) = params.get(key) else {
+            return Ok(None);
+        };
+        let invalid = || ApiError::bad(format!("expected {key}=index/count, zero based"));
+        let (index, count) = value.split_once('/').ok_or_else(invalid)?;
+        Ok(Some((
+            index.parse().map_err(|_| invalid())?,
+            count.parse().map_err(|_| invalid())?,
+        )))
+    };
+    let grid = |count| {
+        ScanPlan::new(&plan, start, end, step.unwrap_or_default(), count)
+            .map_err(|e| ApiError::bad(e.to_string()))
+    };
+    let partition = indices("scan_partition")?
+        .map(|(index, count)| {
+            grid(count)?
+                .partitions()
+                .get(index)
+                .copied()
+                .ok_or_else(|| ApiError::bad("invalid scan partition index"))
+        })
+        .transpose()?;
+    let shard = indices("series_shard")?
+        .map(|(index, count)| {
+            if partition.is_some() {
+                return Err(ApiError::bad("choose one partition strategy"));
+            }
+            let shard = SeriesShard::new(index, count).map_err(|e| ApiError::bad(e.to_string()))?;
+            Ok((grid(1)?.partitions()[0], shard))
+        })
+        .transpose()?;
+    let stats = match params.get("stats").map(String::as_str) {
+        Some("all") => true,
+        None => false,
+        _ => return Err(ApiError::bad("expected stats=all")),
+    };
+    let explain = match params.get("explain").map(String::as_str) {
+        Some("true") => true,
+        None | Some("false") => false,
+        _ => return Err(ApiError::bad("expected boolean explain")),
+    };
+    let ttl = params
+        .get("cache_ttl")
+        .map(|v| duration_ms(v))
+        .transpose()?;
+    if ttl.is_some_and(|v| v > 30_000) {
+        return Err(ApiError::bad("maximum cache_ttl is 30s"));
+    }
+    if (partition.is_some() || shard.is_some()) && (stats || explain || ttl.is_some()) {
+        return Err(ApiError::bad(
+            "partition replies cannot include stats, explain or caching",
+        ));
+    }
+    let (start, end) = partition.map_or((start, end), |part| (part.start_ms, part.end_ms));
     let timeout_ms = params
         .get("timeout")
         .map(|v| duration_ms(v))
@@ -577,20 +659,93 @@ async fn handle(
     let work = async {
         let tenant = get_tenant_id_from_request(&req).map_err(ApiError::invalid_header)?;
         authorize_dataset(&req, &dataset, &tenant).await?;
-        let body = execute_query(
-            &QUERY_SLOTS,
-            plan,
-            &dataset,
-            &tenant,
-            start,
-            end,
-            step,
-            |data| {
-                serde_json::to_vec(&json!({"status":"success", "data":data.into_json()}))
-                    .map_err(|e| ApiError::execution(e.to_string()))
-            },
-        )
-        .await?;
+        let mut reuse = None;
+        if explain || ttl.is_some() {
+            let stream = metrics_stream(&dataset, &tenant)?;
+            if explain {
+                return Ok(HttpResponse::Ok().json(
+                    json!({"status":"success","data":profile::explain(&plan,start,end,step)?}),
+                ));
+            }
+            if let (Some(ttl), Some(step)) = (ttl, step) {
+                reuse = Some(
+                    cache::RangeCache::prepare(
+                        tenant.as_deref(),
+                        &dataset,
+                        &stream,
+                        required(&params, "query")?,
+                        &plan,
+                        start,
+                        end,
+                        step,
+                        Duration::from_millis(ttl as u64),
+                    )
+                    .ok_or_else(|| {
+                        ApiError::bad("cache_ttl requires an unanchored partitionable range query")
+                    })?,
+                );
+            }
+        }
+        if let Some((part, shard)) = shard {
+            let body = series_shard_query(plan, &dataset, &tenant, part, shard).await?;
+            return Ok(HttpResponse::Ok()
+                .content_type("application/json")
+                .body(body));
+        }
+        let missing = reuse
+            .as_ref()
+            .map_or(Some((start, end)), cache::RangeReuse::missing);
+        let finish = move |data: Option<promql::QueryValue>, profile: Profile| {
+            let reused = reuse.as_ref().map_or(0, cache::RangeReuse::reused_steps);
+            let data = match reuse {
+                Some(cache) => cache.finish(data)?,
+                None => data.ok_or_else(|| ApiError::execution("missing query result"))?,
+            };
+            if let Some(part) = partition {
+                if profile.strategy == "general" {
+                    return Err(ApiError::execution(
+                        "scan partitions require numeric rolling input",
+                    ));
+                }
+                return Ok(ScanReply::new(part, profile.scanned, profile.matched, data)?.encode()?);
+            }
+            let mut data = data.into_json();
+            if stats {
+                data["stats"] = profile.json(reused);
+            }
+            serde_json::to_vec(&json!({"status":"success","data":data}))
+                .map_err(|e| ApiError::execution(e.to_string()))
+        };
+        let body = if let Some((start, end)) = missing {
+            execute_query(
+                &QUERY_SLOTS,
+                plan,
+                &dataset,
+                &tenant,
+                (start, end, step),
+                partition,
+                move |data, profile| finish(Some(data), profile),
+            )
+            .await?
+        } else {
+            let queued = Instant::now();
+            let permit = QUERY_SLOTS.clone().acquire_owned().await.map_err(|_| {
+                ApiError::unavailable("unavailable", "PromQL query service unavailable")
+            })?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                finish(
+                    None,
+                    Profile {
+                        strategy: "cache",
+                        queue: queued.elapsed().as_secs_f64(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .map_err(|e| ApiError::execution(e.to_string()))??
+        };
         Ok(HttpResponse::Ok()
             .content_type("application/json")
             .body(body))
@@ -650,10 +805,9 @@ pub(crate) async fn dashboard_query(
             plan,
             &dataset,
             &tenant,
-            start,
-            end,
-            step,
-            move |data| {
+            (start, end, step),
+            None,
+            move |data, _| {
                 // The finish closure moves into the blocking evaluator. Keep
                 // this permit there too, so a caller timeout cannot release
                 // preview capacity while its CPU work still occupies a slot.
@@ -677,45 +831,74 @@ pub(crate) async fn dashboard_query(
     .map_err(|_| ApiError::unavailable("timeout", "PromQL query timed out"))?
 }
 
-// Connect only after the authorized scan. Socket paths are server settings,
-// never part of a query. The blocking consumer holds its admission permit
-// until the last worker reply or error.
-#[cfg(unix)]
-fn rank_workers(
-    paths: &[std::path::PathBuf],
-    budget: &ExecutionBudget,
-) -> Result<Vec<promql::RankWorker>, promql::PromqlError> {
-    use promql::PromqlError::Worker;
-    if paths.len() > promql::MAX_RANK_WORKERS {
-        return Err(Worker);
+fn rolling_input() -> GroupedSeries {
+    GroupedSeries {
+        rolling: Some(promql::RollingInput::new(|| {
+            let runtime = crate::query::QUERY_SESSION.get_ctx().runtime_env();
+            QuerySpill::create(&runtime.disk_manager)
+        })),
+        ..Default::default()
     }
-    let timeout = Duration::from_secs(2);
-    paths
-        .iter()
-        .map(|path| {
-            budget.check()?;
-            if !path.is_absolute() {
-                return Err(Worker);
+}
+
+async fn series_shard_query(
+    plan: QueryPlan,
+    dataset: &str,
+    tenant: &Option<String>,
+    part: Partition,
+    shard: SeriesShard,
+) -> Result<Vec<u8>, ApiError> {
+    let permit =
+        QUERY_SLOTS.clone().acquire_owned().await.map_err(|_| {
+            ApiError::unavailable("unavailable", "PromQL query service unavailable")
+        })?;
+    let stream = load_batches(
+        &plan,
+        dataset,
+        tenant,
+        part.start_ms,
+        part.end_ms,
+        BatchPurpose::Series(part, shard),
+    )
+    .await?;
+    run_scan(
+        permit,
+        stream,
+        ScanLimits::query(&plan),
+        move |batches, budget| {
+            let mut grouped = rolling_input();
+            let mut scanned = 0;
+            for batch in batches {
+                let batch = batch?;
+                let valid = batch
+                    .column_by_name(SERIES_HASH_COLUMN)
+                    .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
+                    .is_some_and(|hashes| {
+                        hashes.null_count() == 0 && hashes.values().iter().all(|h| shard.owns(*h))
+                    });
+                if !valid {
+                    return Err(ApiError::execution("missing or misrouted series hash"));
+                }
+                scanned += batch.num_rows();
+                group_rows(&plan, &mut grouped, &batch, budget)?;
             }
-            let stream = tokio::runtime::Handle::current()
-                .block_on(async {
-                    tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path)).await
-                })
-                .map_err(|_| Worker)?
-                .map_err(|_| Worker)?
-                .into_std()
-                .map_err(|_| Worker)?;
-            stream.set_nonblocking(false).map_err(|_| Worker)?;
-            stream.set_read_timeout(Some(timeout)).map_err(|_| Worker)?;
-            stream
-                .set_write_timeout(Some(timeout))
-                .map_err(|_| Worker)?;
-            Ok(promql::RankWorker::new(
-                stream.try_clone().map_err(|_| Worker)?,
-                stream,
-            ))
-        })
-        .collect()
+            let invalid = || ApiError::execution("series shards require numeric rolling input");
+            let input = grouped.rolling.ok_or_else(invalid)?;
+            let labels = grouped.entries.into_iter().map(|s| s.labels).collect();
+            let reply = plan.rolling().ok_or_else(invalid)?.evaluate_partial(
+                input,
+                labels,
+                part,
+                shard,
+                scanned,
+                grouped.expanded,
+                budget,
+            )?;
+            budget.check()?;
+            Ok(reply.encode()?)
+        },
+    )
+    .await
 }
 
 /// Shared storage/evaluation worker. Callers authorize the concrete dataset,
@@ -726,22 +909,28 @@ async fn execute_query<T: Send + 'static>(
     plan: QueryPlan,
     dataset: &str,
     tenant: &Option<String>,
-    start: i64,
-    end: i64,
-    step: Option<i64>,
-    finish: impl FnOnce(promql::QueryValue) -> Result<T, ApiError> + Send + 'static,
+    (start, end, step): (i64, i64, Option<i64>),
+    partition: Option<Partition>,
+    finish: impl FnOnce(promql::QueryValue, Profile) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
+    let queued = Instant::now();
     let permit =
         slots.clone().acquire_owned().await.map_err(|_| {
             ApiError::unavailable("unavailable", "PromQL query service unavailable")
         })?;
+    let mut profile = Profile {
+        queue: queued.elapsed().as_secs_f64(),
+        strategy: "general",
+        ..Default::default()
+    };
+    let scan_start = Instant::now();
     let stream = load_batches(
         &plan,
         dataset,
         tenant,
         start,
         end,
-        BatchPurpose::Query(step),
+        partition.map_or(BatchPurpose::Query(step), BatchPurpose::Partition),
     )
     .await?;
     run_scan(
@@ -749,39 +938,31 @@ async fn execute_query<T: Send + 'static>(
         stream,
         ScanLimits::query(&plan),
         move |batches, budget| {
-            let data = if let Some(rolling) = plan.rolling() {
-                #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
-                let allocations = tracing::enabled!(tracing::Level::DEBUG)
-                    .then(|| tikv_jemalloc_ctl::thread::allocatedp::read().ok())
-                    .flatten()
-                    .map(|counter| {
-                        let start = counter.get();
-                        (counter, start)
-                    });
-                let mut scanned = 0;
-                let mut grouped = GroupedSeries {
-                    rolling: Some(promql::RollingInput::new(|| {
-                        let runtime = crate::query::QUERY_SESSION.get_ctx().runtime_env();
-                        QuerySpill::create(&runtime.disk_manager)
-                    })),
-                    ..Default::default()
-                };
-                for batch in batches {
-                    let batch = batch?;
-                    scanned += batch.num_rows();
-                    group_rows(&plan, &mut grouped, &batch, budget)?;
-                }
-                if grouped.rolling.is_none() {
-                    let series = finish_series(grouped, budget)?;
-                    let result = match step {
-                        Some(step) => promql::evaluate_range_with_budget(
-                            &plan, &series, start, end, step, budget,
-                        )?,
-                        None => promql::evaluate_with_budget(&plan, &series, end, budget)?,
-                    };
-                    budget.check()?;
-                    return finish(result);
-                }
+            let rolling = plan.rolling();
+            #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
+            let allocations = tracing::enabled!(tracing::Level::DEBUG)
+                .then(|| tikv_jemalloc_ctl::thread::allocatedp::read().ok())
+                .flatten()
+                .map(|counter| {
+                    let start = counter.get();
+                    (counter, start)
+                });
+            let mut grouped = if rolling.is_some() {
+                rolling_input()
+            } else {
+                GroupedSeries::default()
+            };
+            for batch in batches {
+                let batch = batch?;
+                profile.scanned += batch.num_rows();
+                group_rows(&plan, &mut grouped, &batch, budget)?;
+            }
+            profile.matched = grouped.expanded;
+            profile.series = grouped.entries.len();
+            profile.scan = scan_start.elapsed().as_secs_f64();
+            let eval_start = Instant::now();
+            let data = if let (Some(rolling), Some(input)) = (rolling, grouped.rolling.take()) {
+                profile.spill = input.evaluation_spill_bytes();
                 let labels = grouped.entries.into_iter().map(|s| s.labels).collect();
                 #[cfg(unix)]
                 let mut workers = if rolling.supports_workers() {
@@ -792,12 +973,18 @@ async fn execute_query<T: Send + 'static>(
                 #[cfg(not(unix))]
                 let mut workers = Vec::new();
                 let result = rolling.evaluate_with_workers(
-                    grouped.rolling.unwrap(),
+                    input,
                     labels,
                     (start, end, step),
                     budget,
                     &mut workers,
                 )?;
+                profile.strategy = if workers.is_empty() {
+                    "rolling"
+                } else {
+                    "rolling_workers"
+                };
+                profile.workers = workers.iter().map(|w| w.stats()).collect();
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     #[cfg(all(not(target_env = "msvc"), not(feature = "hotpath")))]
                     let alloc_bytes =
@@ -805,7 +992,7 @@ async fn execute_query<T: Send + 'static>(
                     #[cfg(any(target_env = "msvc", feature = "hotpath"))]
                     let alloc_bytes: Option<u64> = None;
                     tracing::debug!(
-                        scanned,
+                        scanned=profile.scanned,
                         matched = grouped.expanded,
                         state_bytes = budget.peak_state_bytes(),
                         coordinator_alloc_bytes = ?alloc_bytes,
@@ -827,7 +1014,7 @@ async fn execute_query<T: Send + 'static>(
                 }
                 result
             } else {
-                let series = read_series(&plan, batches, budget)?;
+                let series = finish_series(grouped, budget)?;
                 match step {
                     Some(step) => {
                         promql::evaluate_range_with_budget(&plan, &series, start, end, step, budget)
@@ -836,7 +1023,9 @@ async fn execute_query<T: Send + 'static>(
                 }?
             };
             budget.check()?;
-            finish(data)
+            profile.eval = eval_start.elapsed().as_secs_f64();
+            profile.peak = budget.peak_state_bytes();
+            finish(data, profile)
         },
     )
     .await
@@ -924,7 +1113,7 @@ pub(crate) fn validate_alert_expression(query: &str) -> Result<(), String> {
     alert_query_plan(query).map(|_| ())
 }
 
-fn alert_vector(data: promql::QueryValue) -> Result<Vec<(Labels, f64)>, ApiError> {
+fn alert_vector(data: promql::QueryValue, presence: bool) -> Result<Vec<(Labels, f64)>, ApiError> {
     let promql::QueryValue::Vector(samples) = data else {
         return Err(ApiError::execution(
             "PromQL alerts require an instant vector",
@@ -933,6 +1122,11 @@ fn alert_vector(data: promql::QueryValue) -> Result<Vec<(Labels, f64)>, ApiError
     samples
         .into_iter()
         .map(|point| {
+            // An imported alert tests vector membership. Preserve finite values
+            // for messages, using 1 for presence when no JSON number exists.
+            if presence && (point.histogram.is_some() || !point.sample.value.is_finite()) {
+                return Ok((point.labels, 1.0));
+            }
             if point.histogram.is_some() {
                 return Err(ApiError::execution(
                     "reduce native histograms to numeric values for alerts",
@@ -965,6 +1159,7 @@ pub(crate) async fn execute_alert_instant(
     dataset: &str,
     query: &str,
     tenant: &Option<String>,
+    presence: bool,
 ) -> Result<Vec<(Labels, f64)>, AlertQueryError> {
     if !matches!(
         PARSEABLE.options.mode,
@@ -990,10 +1185,9 @@ pub(crate) async fn execute_alert_instant(
             plan,
             dataset,
             tenant,
-            now,
-            now,
+            (now, now, None),
             None,
-            alert_vector,
+            move |data, _| alert_vector(data, presence),
         )
         .await
     };
@@ -1028,16 +1222,22 @@ fn scan_predicate(
     end: i64,
     purpose: BatchPurpose,
 ) -> Result<Option<(i64, i64, String)>, ApiError> {
-    let BatchPurpose::Query(step) = purpose else {
+    if matches!(purpose, BatchPurpose::Metadata) {
         return Ok(Some((start, end, sample_predicate(start, end))));
-    };
+    }
     let mut from = i64::MAX;
     let mut through = i64::MIN;
     let mut clauses = Vec::new();
     for selector in plan.selectors() {
-        let (left, right) = selector
-            .sample_bounds(start, end, step)
-            .map_err(|e| ApiError::bad(e.to_string()))?;
+        let (left, right) = match purpose {
+            BatchPurpose::Partition(part) | BatchPurpose::Series(part, _) => {
+                (part.sample_from_ms, part.sample_through_ms)
+            }
+            BatchPurpose::Query(step) => selector
+                .sample_bounds(start, end, step)
+                .map_err(|e| ApiError::bad(e.to_string()))?,
+            BatchPurpose::Metadata => unreachable!(),
+        };
         if right < 0 || left > right {
             continue;
         }
@@ -1048,6 +1248,22 @@ fn scan_predicate(
         from = from.min(left);
         through = through.max(right);
         let mut terms = vec![sample_predicate(left, right)];
+        if let BatchPurpose::Series(_, shard) = purpose {
+            if !schema
+                .field_with_name(SERIES_HASH_COLUMN)
+                .is_ok_and(|f| f.data_type() == &DataType::UInt64)
+            {
+                return Err(ApiError::execution(
+                    "series shards require stored UInt64 series hashes",
+                ));
+            }
+            // Keep nulls visible so mixed legacy data fails closed in the consumer.
+            let hash = sql_ident(SERIES_HASH_COLUMN);
+            terms.push(format!(
+                "({hash} IS NULL OR {hash} % arrow_cast({}, 'UInt64') = arrow_cast({}, 'UInt64'))",
+                shard.count, shard.index
+            ));
+        }
         if let Some(metric) = &selector.metric {
             terms.push(histogram::predicate(metric, schema));
         }
@@ -1093,18 +1309,16 @@ fn rfc3339(ms: i64) -> Result<String, ApiError> {
 
 #[derive(Clone, Copy)]
 enum BatchPurpose {
+    Partition(Partition),
+    Series(Partition, SeriesShard),
     Query(Option<i64>),
     Metadata,
 }
 
-async fn load_batches(
-    plan: &QueryPlan,
+fn metrics_stream(
     dataset: &str,
     tenant: &Option<String>,
-    start: i64,
-    end: i64,
-    purpose: BatchPurpose,
-) -> Result<Option<SendableRecordBatchStream>, ApiError> {
+) -> Result<crate::parseable::StreamRef, ApiError> {
     let stream = PARSEABLE
         .get_stream(dataset, tenant)
         .map_err(|e| ApiError::bad(e.to_string()))?;
@@ -1117,6 +1331,18 @@ async fn load_batches(
             "X-P-Stream must select an otel-metrics dataset",
         ));
     }
+    Ok(stream)
+}
+
+async fn load_batches(
+    plan: &QueryPlan,
+    dataset: &str,
+    tenant: &Option<String>,
+    start: i64,
+    end: i64,
+    purpose: BatchPurpose,
+) -> Result<Option<SendableRecordBatchStream>, ApiError> {
+    let stream = metrics_stream(dataset, tenant)?;
     if plan.selectors().is_empty() {
         return Ok(None);
     }
@@ -1180,8 +1406,12 @@ async fn load_batches(
         )
     } else {
         // A _count replay does not need the potentially wide bucket arrays.
+        let mut fields = histogram::projection(plan);
+        if matches!(purpose, BatchPurpose::Series(..)) {
+            fields.push(SERIES_HASH_COLUMN);
+        }
         (
-            label_projection(&schema, &histogram::projection(plan)),
+            label_projection(&schema, &fields),
             String::new(),
             ScanLimits::query(plan).rows_left,
         )
@@ -2108,6 +2338,7 @@ fn labels_eq_borrowed(
     iter.next().is_none()
 }
 
+#[cfg(test)]
 fn read_series(
     plan: &QueryPlan,
     batches: impl Iterator<Item = Result<RecordBatch, ApiError>>,
@@ -2624,9 +2855,19 @@ mod tests {
         };
         let query = |expr| {
             let plan = QueryPlan::parse(expr).unwrap();
-            alert_vector(promql::evaluate(&plan, std::slice::from_ref(&series), 1000).unwrap())
+            alert_vector(
+                promql::evaluate(&plan, std::slice::from_ref(&series), 1000).unwrap(),
+                false,
+            )
         };
         assert!(query("latency").is_err());
+        let vector = promql::evaluate(
+            &QueryPlan::parse("latency").unwrap(),
+            std::slice::from_ref(&series),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(alert_vector(vector, true).unwrap()[0].1, 1.0);
         assert_eq!(
             query("histogram_avg(latency)").unwrap(),
             vec![(Labels::new(), 1.5)]
@@ -2637,7 +2878,7 @@ mod tests {
     fn alert_values_preserve_labels_and_empty_is_not_zero() {
         let plan = QueryPlan::parse("up").unwrap();
         let empty = promql::evaluate(&plan, &[], 1000).unwrap();
-        assert!(alert_vector(empty).unwrap().is_empty());
+        assert!(alert_vector(empty, false).unwrap().is_empty());
         let labels = BTreeMap::from([("host".to_owned(), "one".to_owned())]);
         for value in [0.0, 12.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let vector = promql::QueryValue::Vector(vec![promql::InstantSample {
@@ -2648,7 +2889,11 @@ mod tests {
                     value,
                 },
             }]);
-            let result = alert_vector(vector);
+            assert_eq!(
+                alert_vector(vector.clone(), true).unwrap()[0].1,
+                if value.is_finite() { value } else { 1.0 }
+            );
+            let result = alert_vector(vector, false);
             if value.is_finite() {
                 assert_eq!(result.unwrap(), vec![(labels.clone(), value)]);
             } else {

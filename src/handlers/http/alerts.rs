@@ -267,12 +267,21 @@ pub async fn post(
     ))
 }
 
-/// Shared alert-creation implementation for HTTP handlers and in-process callers.
-pub async fn post_internal(
+pub async fn validate(
+    req: HttpRequest,
+    Json(alert): Json<AlertRequest>,
+) -> Result<impl Responder, AlertError> {
+    let session = extract_session_key_from_req(&req)?;
+    let tenant = get_tenant_id_from_request(&req)?;
+    prepare_alert(alert, &session, &tenant).await?;
+    Ok(web::Json(serde_json::json!({"valid": true})))
+}
+
+async fn prepare_alert(
     alert: AlertRequest,
     session_key: &SessionKey,
     tenant_id: &Option<String>,
-) -> Result<AlertConfigResponse, AlertError> {
+) -> Result<ThresholdAlert, AlertError> {
     let mut alert: AlertConfig = alert.into(tenant_id.clone()).await?;
     crate::alerts::promql_alerts::capture_identity(&mut alert, session_key)?;
 
@@ -304,12 +313,8 @@ pub async fn post_internal(
 
     alert.notification_config.times = Retry::Finite(times);
 
-    let threshold_alert;
-    let alert: &dyn AlertTrait = match &alert.alert_type {
-        AlertType::Threshold => {
-            threshold_alert = ThresholdAlert::from(alert);
-            &threshold_alert
-        }
+    let alert = match &alert.alert_type {
+        AlertType::Threshold => ThresholdAlert::from(alert),
         AlertType::Anomaly(_) => {
             return Err(AlertError::NotPresentInOSS("anomaly"));
         }
@@ -323,6 +328,18 @@ pub async fn post_internal(
     // This can load a dataset from storage, so it runs before the alerts
     // lock is taken: readers and evaluators are not kept waiting on it.
     alert.validate(session_key).await?;
+
+    Ok(alert)
+}
+
+/// Shared alert-creation implementation for HTTP handlers and in-process callers.
+pub async fn post_internal(
+    alert: AlertRequest,
+    session_key: &SessionKey,
+    tenant_id: &Option<String>,
+) -> Result<AlertConfigResponse, AlertError> {
+    let prepared = prepare_alert(alert, session_key, tenant_id).await?;
+    let alert: &dyn AlertTrait = &prepared;
 
     let guard = ALERTS.write().await;
     let alerts = if let Some(alerts) = guard.as_ref() {

@@ -181,9 +181,12 @@ export function toChartSeries(
   timestamps: number[];
   series: Array<{ id: string; label: string; metric: PromqlLabels; values: (number | null)[] }>;
 } {
-  const timestamps = [
-    ...new Set(result.result.flatMap((series) => series.values.map(([time]) => time))),
-  ].sort((a, b) => a - b);
+  const times = new Set(result.result.flatMap((series) => series.values.map(([time]) => time)));
+  // A native sample interrupts a float line when the series changes type.
+  for (const series of result.histogramSeries ?? []) {
+    for (const [time] of series.samples) times.add(time);
+  }
+  const timestamps = [...times].sort((a, b) => a - b);
   const varyingKeys =
     result.result.length > 1
       ? varyingLabelKeys(result.result.map((series) => series.metric))

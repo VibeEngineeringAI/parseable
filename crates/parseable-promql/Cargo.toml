@@ -10,14 +10,29 @@ workspace = true
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "error-context"], optional = true }
+futures = { version = "0.3", optional = true }
 promql-parser = "0.10.0"
 regex = "1.12.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.150"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"], optional = true }
+url = { version = "2", optional = true }
 
 [dev-dependencies]
+proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 tempfile = "3.20.0"
 
 [[bench]]
 name = "rolling_scale"
 harness = false
+
+[features]
+scan-client = ["dep:url", "dep:clap", "dep:futures", "dep:reqwest", "dep:tokio"]
+
+[[bin]]
+name = "parseable-promql-scan"
+path = "src/bin/parseable-promql-scan.rs"
+required-features = ["scan-client"]

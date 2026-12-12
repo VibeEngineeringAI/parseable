@@ -19,11 +19,15 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 mod budget;
+#[cfg(test)]
+mod delivery_test;
 mod histogram;
 mod labels;
 mod matching;
 mod math;
 mod native;
+pub mod partition;
+pub mod shard;
 pub use native::{HistogramSample, NativeHistogram};
 mod ranking;
 mod rolling;

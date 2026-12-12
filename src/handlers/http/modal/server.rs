@@ -372,6 +372,10 @@ impl Server {
                     .route(web::post().to(alerts::post).authorize(Action::PutAlert)),
             )
             .service(
+                web::resource("/validate")
+                    .route(web::post().to(alerts::validate).authorize(Action::PutAlert)),
+            )
+            .service(
                 web::resource("/list_tags").route(
                     web::get()
                         .to(alerts::list_tags)

@@ -94,6 +94,51 @@ pub struct Instance {
     pub value: f64,
 }
 
+/// Opt-in semantics for imported Prometheus alerting rules. Ordinary threshold
+/// alerts keep their configured comparator and missing-series grace period.
+fn prometheus_rule(config: &AlertConfig) -> Option<&serde_json::Value> {
+    config
+        .other_fields
+        .as_ref()?
+        .get("promqlConfig")?
+        .get("prometheusRule")
+}
+
+pub(super) fn uses_vector_presence(config: &AlertConfig) -> bool {
+    prometheus_rule(config).is_some()
+}
+
+fn validate_rule(rule: &serde_json::Value) -> Result<(), AlertError> {
+    let invalid = || {
+        AlertError::ValidationFailure(
+            "prometheusRule accepts labels and annotations containing static strings".into(),
+        )
+    };
+    for (field, map) in rule.as_object().ok_or_else(invalid)? {
+        if !matches!(field.as_str(), "labels" | "annotations") {
+            return Err(invalid());
+        }
+        for (key, value) in map.as_object().ok_or_else(invalid)? {
+            let valid_name = key.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                && key.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
+                && !key.starts_with("__");
+            if !valid_name
+                || (field == "labels"
+                    && matches!(
+                        key.as_str(),
+                        "alertname" | "deployment_instance" | "deployment_mode" | "deployment_id"
+                    ))
+                || !value
+                    .as_str()
+                    .is_some_and(|text| !text.contains("{{") && !text.contains("}}"))
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn hold_duration(config: &AlertConfig) -> Result<std::time::Duration, AlertError> {
     if let Some(value) = config
         .other_fields
@@ -107,6 +152,9 @@ pub fn hold_duration(config: &AlertConfig) -> Result<std::time::Duration, AlertE
         return Err(AlertError::ValidationFailure(
             "promqlConfig must contain a string holdDuration".into(),
         ));
+    }
+    if let Some(rule) = prometheus_rule(config) {
+        validate_rule(rule)?;
     }
     let duration = config
         .other_fields
@@ -319,7 +367,20 @@ impl Runtime {
         });
         let mut seen = BTreeSet::new();
         let mut transitions = vec![];
-        for (labels, value) in samples {
+        let rule = prometheus_rule(config);
+        for (mut labels, value) in samples {
+            if let Some(rule) = rule {
+                labels.remove("__name__");
+                if let Some(overrides) = rule.get("labels").and_then(|v| v.as_object()) {
+                    for (key, value) in overrides {
+                        if let Some(text) = value.as_str() {
+                            labels.insert(key.clone(), text.to_owned());
+                        }
+                    }
+                }
+                labels.retain(|_, value| !value.is_empty());
+                labels.insert("alertname".into(), config.title.clone());
+            }
             let key = serde_json::to_string(&labels).map_err(|e| e.to_string())?;
             if !seen.insert(key.clone()) {
                 return Err("Duplicate PromQL label set".into());
@@ -333,11 +394,13 @@ impl Runtime {
             });
             entry.value = value;
             entry.last_seen = now;
-            if evaluate_condition(
-                &config.threshold_config.operator,
-                value,
-                config.threshold_config.value,
-            ) {
+            if rule.is_some()
+                || evaluate_condition(
+                    &config.threshold_config.operator,
+                    value,
+                    config.threshold_config.value,
+                )
+            {
                 if entry.state != "firing" {
                     if gap || entry.pending_since.is_none() {
                         entry.pending_since = Some(now);
@@ -365,7 +428,9 @@ impl Runtime {
             if seen.contains(key) {
                 return true;
             }
-            if instance.state == "firing" && now - instance.last_seen > stale_after {
+            if instance.state == "firing"
+                && (rule.is_some() || now - instance.last_seen > stale_after)
+            {
                 transitions.push((instance.labels.clone(), instance.value, false));
                 return false;
             }
@@ -376,7 +441,7 @@ impl Runtime {
         if self.instances.len() > MAX_INSTANCES {
             return Err("PromQL alert instance limit reached".into());
         }
-        self.health = if seen.is_empty() || missing {
+        self.health = if rule.is_none() && (seen.is_empty() || missing) {
             "noData"
         } else {
             "ok"
@@ -404,6 +469,16 @@ fn instance_message(config: &AlertConfig, labels: &Labels, value: f64, firing: b
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(", ");
+    if uses_vector_presence(config) {
+        return format!(
+            "{} [{}]: {}\nValue: {}\nQuery: {}",
+            config.title,
+            identity,
+            if firing { "firing" } else { "resolved" },
+            value,
+            config.query
+        );
+    }
     format!(
         "{} [{}]: {}\nValue: {}\nThreshold: {} {}\nQuery: {}",
         config.title,
@@ -422,7 +497,7 @@ fn instance_message(config: &AlertConfig, labels: &Labels, value: f64, firing: b
 /// dropped. A firing and a resolved alert for one instance carry the same
 /// labels, so the resolution matches the alert it ends.
 fn alertmanager_alert(
-    title: &str,
+    config: &AlertConfig,
     deployment: &DeploymentInfo,
     labels: &Labels,
     message: String,
@@ -445,10 +520,16 @@ fn alertmanager_alert(
         "deployment_mode".into(),
         deployment.deployment_mode.clone().into(),
     );
-    alert_labels.insert("alertname".into(), title.into());
+    alert_labels.insert("alertname".into(), config.title.clone().into());
+    let mut annotations = prometheus_rule(config)
+        .and_then(|rule| rule.get("annotations"))
+        .and_then(|annotations| annotations.as_object())
+        .cloned()
+        .unwrap_or_default();
+    annotations.entry("message").or_insert(message.into());
     serde_json::json!({
         "labels": alert_labels,
-        "annotations": {"message": message},
+        "annotations": annotations,
         "endsAt": ends_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     })
 }
@@ -516,6 +597,7 @@ pub async fn evaluate(id: Ulid, tenant_id: &Option<String>) -> Result<(), AlertE
                 &config.datasets[0],
                 &config.query,
                 &config.tenant_id,
+                uses_vector_presence(&config),
             )
             .await
         }
@@ -607,7 +689,7 @@ pub async fn evaluate(id: Ulid, tenant_id: &Option<String>) -> Result<(), AlertE
             let message =
                 instance_message(&updated, &delivery.labels, delivery.value, delivery.firing);
             let alert = alertmanager_alert(
-                &updated.title,
+                &updated,
                 &deployment,
                 &delivery.labels,
                 message.clone(),
@@ -648,7 +730,7 @@ pub async fn evaluate(id: Ulid, tenant_id: &Option<String>) -> Result<(), AlertE
             .filter(|instance| instance.state == "firing")
             .map(|instance| {
                 alertmanager_alert(
-                    &updated.title,
+                    &updated,
                     &deployment,
                     &instance.labels,
                     instance_message(&updated, &instance.labels, instance.value, true),
@@ -735,6 +817,46 @@ mod tests {
     }
     fn sample(host: &str, value: f64) -> (Labels, f64) {
         (BTreeMap::from([("host".into(), host.into())]), value)
+    }
+    #[test]
+    fn imported_rules_hold_by_label_identity_and_resolve_on_absence() {
+        let mut config = config();
+        config.other_fields.as_mut().unwrap().insert("promqlConfig".into(), serde_json::json!({
+            "holdDuration":"1m","prometheusRule":{"labels":{"team":"ops"},"annotations":{"summary":"load"}}
+        }));
+        let mut runtime = Runtime::default();
+        let now = Utc::now();
+        let labels = Labels::from([
+            ("__name__".into(), "cpu".into()),
+            ("host".into(), "a".into()),
+        ]);
+        assert!(
+            runtime
+                .observe(vec![(labels.clone(), -1.)], &config, now)
+                .unwrap()
+                .is_empty()
+        );
+        let next = now + chrono::Duration::minutes(1);
+        let fired = runtime.observe(vec![(labels, 0.)], &config, next).unwrap();
+        assert_eq!(
+            fired,
+            vec![(
+                Labels::from([
+                    ("host".into(), "a".into()),
+                    ("team".into(), "ops".into()),
+                    ("alertname".into(), config.title.clone())
+                ]),
+                0.,
+                true
+            )]
+        );
+        assert_eq!(
+            runtime
+                .observe(vec![], &config, next + chrono::Duration::minutes(1))
+                .unwrap(),
+            vec![(fired[0].0.clone(), 0., false)]
+        );
+        assert_eq!(runtime.health, "ok");
     }
     #[test]
     fn independent_hosts_hold_and_recover() {
@@ -1278,7 +1400,7 @@ mod tests {
         ]);
         let valid_until = firing_valid_until(&config, now);
         let firing = alertmanager_alert(
-            &config.title,
+            &config,
             &deployment,
             &labels,
             instance_message(&config, &labels, 9.0, true),
@@ -1303,7 +1425,7 @@ mod tests {
         );
         assert_eq!(valid_until, now + chrono::Duration::minutes(4));
         let resolved = alertmanager_alert(
-            &config.title,
+            &config,
             &deployment,
             &labels,
             instance_message(&config, &labels, 2.0, false),
