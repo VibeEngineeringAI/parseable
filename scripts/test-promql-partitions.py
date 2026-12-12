@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 
 fixture = runpy.run_path(str(Path(__file__).with_name("test-promql-replay.py")))
@@ -28,16 +29,16 @@ def replica(args, stack, password, end):
 
 
 def exercise(args, left, right, password, end):
-    first, send, _, workers = left
+    first, send, server, workers = left
     nodes = ["--node", first, "--node", right]
     env = dict(os.environ, P_USERNAME="replay", P_PASSWORD=password)
     expr = fixture["EXPR"]
 
-    def run(start, step, parts, expected, success=True):
+    def run(start, step, parts, expected, success=True, strategy="time", retries=0):
         cmd = [args.client, *nodes, "--query", expr, "--stream", "histogram_replay",
                "--start-ms", str(start * 1000), "--end-ms", str(end * 1000),
                "--step-ms", str(step * 1000), "--partitions", str(parts),
-               "--expect-scanned", str(expected)]
+               "--expect-scanned", str(expected), "--strategy", strategy, "--retries", str(retries)]
         result = subprocess.run(cmd, env=env, capture_output=True, timeout=90)
         if not success:
             assert result.returncode != 0 and not result.stdout, result.stdout[:256]
@@ -48,9 +49,16 @@ def exercise(args, left, right, password, end):
         cursor = start
         per_node = [0, 0]
         for index, item in enumerate(receipts):
-            assert item["node"] == index % 2
+            assert item["node"] == (1 if retries else index % 2)
+            assert item["attempts"] == (2 if retries and index % 2 == 0 else 1)
             stats = item["receipt"]
             part = stats["partition"]
+            if strategy == "series":
+                assert stats["shard"] == dict(index=index, count=parts)
+                assert part["start_ms"] == start * 1000 and part["end_ms"] == end * 1000
+                assert stats["matched"] == stats["scanned"]
+                per_node[item["node"]] += stats["scanned"]
+                continue
             assert part["index"] == index and part["count"] == parts
             assert part["start_ms"] == cursor * 1000
             assert part["sample_from_ms"] == (cursor - 15) * 1000 + 1
@@ -59,16 +67,17 @@ def exercise(args, left, right, password, end):
             assert part["sample_through_ms"] == through * 1000
             rows = ((through - cursor) // 5 + 3) * len(fixture["BUCKETS"])
             assert stats["matched"] == stats["scanned"] == rows
-            per_node[index % 2] += rows
+            per_node[item["node"]] += rows
             cursor = last + step
-        assert cursor == end + step and sum(per_node) == expected
+        assert (strategy == "series" or cursor == end + step) and sum(per_node) == expected
         payload = json.loads(result.stdout)
         fixture["check_matrix"](payload, start, end, step)
         path = "/prometheus/api/v1/query_range?" + urllib.parse.urlencode(
             dict(query=expr, start=start, end=end, step=step))
-        assert payload == json.loads(send(path))
+        if not retries:
+            assert payload == json.loads(send(path))
         print(json.dumps(dict(hours=(end-start)/3600, step=step, partitions=parts,
-                              scanned=per_node, verified=True)), flush=True)
+                              strategy=strategy, scanned=per_node, verified=True)), flush=True)
 
     for hours, step, parts in [(1, 5, 7), (1, 30, 3), (2, 30, 5), (6, 30, 11), (24, 30, 64)]:
         # The full predicate must be covered. Shorter steps additionally
@@ -77,10 +86,48 @@ def exercise(args, left, right, password, end):
         expected = (hours * 720 + 3 + overlap) * len(fixture["BUCKETS"])
         run(end - hours * 3600, step, parts, expected)
 
+    run(end-3600, 5, 7, 723*len(fixture["BUCKETS"]), strategy="series")
+    run(end-3600, 30, 4, 723*len(fixture["BUCKETS"]), strategy="series")
+    profile_and_cache(send, expr, end)
     assert "expected 1 scanned rows" in run(end-3600, 30, 3, 1, False)
     fixture["stop"](workers[0])
     assert "503" in run(end-3600, 30, 3, 1, False)
+    run(end-3600, 30, 3, 723*len(fixture["BUCKETS"]), retries=1)
+    fixture["stop"](server)
+    run(end-3600, 5, 4, 723*len(fixture["BUCKETS"]), strategy="series", retries=1)
     print("PASS: scan count mismatch and failed worker both suppressed the complete result")
+
+
+def profile_and_cache(send, expr, end):
+    def request(start, stop, **options):
+        params = dict(query=expr, start=start, end=stop, step=5, **options)
+        return json.loads(send("/prometheus/api/v1/query_range?" + urllib.parse.urlencode(params)))["data"]
+
+    for options in (dict(series_shard="0/2", scan_partition="1/2"), dict(cache_ttl="31s"),
+                    dict(series_shard="2/2"), dict(series_shard="0/129"),
+                    dict(scan_partition="1/2", cache_ttl="1s"), dict(stats="unknown")):
+        try:
+            request(end-120, end, **options)
+        except urllib.error.HTTPError as error:
+            assert error.code == 400, (options, error.code)
+        else:
+            raise AssertionError(f"invalid request accepted: {options}")
+
+    plan = request(end-120, end, explain="true")
+    assert plan["strategy"] == "rolling" and plan["partitionable"] and plan["steps"] == 25
+    assert plan["selectors"][0]["sampleFromMs"] == (end-135)*1000+1
+    for start, stop, reused, rows in [(end-120, end-30, 0, 21),
+                                      (end-120, end-30, 19, 0),
+                                      (end-90, end, 13, 8)]:
+        data = request(start, stop, cache_ttl="30s", stats="all")
+        stats = data.pop("stats")
+        assert stats["reusedSteps"] == reused and stats["samples"]["scannedRows"] == rows*len(fixture["BUCKETS"]), stats
+        if rows:
+            assert stats["strategy"] == "rolling_workers" and len(stats["workers"]) == 2
+        else:
+            assert stats["strategy"] == "cache"
+        assert data == request(start, stop)
+    print("PASS: explain, worker profiles, exact cache hits and overlapping range extension")
 
 
 if __name__ == "__main__":

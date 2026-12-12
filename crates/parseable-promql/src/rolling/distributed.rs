@@ -48,7 +48,15 @@ impl RankWorker {
     }
 }
 
-fn io_error(_: io::Error) -> PromqlError {
+fn io_error(error: io::Error) -> PromqlError {
+    if matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<PromqlError>()),
+        Some(PromqlError::Cancelled)
+    ) {
+        return PromqlError::Cancelled;
+    }
     PromqlError::Worker
 }
 

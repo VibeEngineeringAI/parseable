@@ -6,16 +6,24 @@
 use std::{env, error::Error, io, time::Duration};
 
 use chrono::{DateTime, SecondsFormat};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use futures::{StreamExt, stream};
 use parseable_promql::{
-    QueryPlan, QueryValue,
+    ExecutionBudget, QueryPlan, QueryValue,
     partition::{MAX_REPLY_BYTES, Partition, Receipt, ScanPlan},
+    shard::{self, SeriesShard, ShardReply},
 };
 use reqwest::{Client, Url};
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Strategy {
+    Time,
+    Series,
+}
 
 #[derive(Parser)]
 #[command(
@@ -37,7 +45,13 @@ struct Args {
     end_ms: i64,
     #[arg(long)]
     step_ms: i64,
-    /// Disjoint ranges of evaluation timestamps, scheduled round-robin.
+    /// Split the evaluation grid by time, or assign series hashes to shards.
+    #[arg(long, value_enum, default_value = "time")]
+    strategy: Strategy,
+    /// Additional attempts on other replicas for transient failures only.
+    #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u8).range(0..=7))]
+    retries: u8,
+    /// Number of partitions, scheduled round-robin.
     #[arg(long)]
     partitions: usize,
     /// Reject a replay unless the physical scan count matches the fixture.
@@ -77,10 +91,29 @@ struct Session<'a> {
     client: Client,
     user: String,
     password: String,
+    slots: Vec<Semaphore>,
+    attempts: Vec<std::cell::Cell<usize>>,
 }
 
 impl Session<'_> {
-    async fn read(&self, node: usize, part: Partition) -> Result<Vec<u8>> {
+    async fn read(&self, index: usize) -> Result<Vec<u8>> {
+        for attempt in 0..=usize::from(self.args.retries) {
+            let node = (index + attempt) % self.slots.len();
+            self.attempts[index].set(attempt + 1);
+            let permit = self.slots[node].acquire().await?;
+            let result = self.request(node, index).await;
+            drop(permit);
+            if attempt == usize::from(self.args.retries)
+                || !matches!(&result, Err(e) if retryable(e.as_ref()))
+            {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+        }
+        unreachable!()
+    }
+
+    async fn request(&self, node: usize, index: usize) -> Result<Vec<u8>> {
         let a = self.args;
         let response = self
             .client
@@ -92,14 +125,21 @@ impl Session<'_> {
                 ("start", &timestamp(a.start_ms)),
                 ("end", &timestamp(a.end_ms)),
                 ("step", &format!("{}ms", a.step_ms)),
-                ("scan_partition", &format!("{}/{}", part.index, part.count)),
+                (
+                    match a.strategy {
+                        Strategy::Time => "scan_partition",
+                        Strategy::Series => "series_shard",
+                    },
+                    &format!("{}/{}", index, a.partitions),
+                ),
             ])
             .send()
             .await?;
+        response.error_for_status_ref()?;
         if !response.status().is_success() {
             return Err(format!(
                 "partition {} on node {} returned HTTP {}",
-                part.index,
+                index,
                 node,
                 response.status()
             )
@@ -115,6 +155,52 @@ impl Session<'_> {
         }
         Ok(body)
     }
+}
+
+fn retryable(error: &(dyn Error + 'static)) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        e.is_timeout()
+            || e.is_connect()
+            || e.is_body()
+            || e.status()
+                .is_some_and(|s| matches!(s.as_u16(), 408 | 429 | 502 | 503 | 504))
+    })
+}
+
+async fn dispatch_series(
+    plan: &QueryPlan,
+    part: Partition,
+    session: &Session<'_>,
+) -> Result<(QueryValue, Vec<serde_json::Value>, u64)> {
+    let count = session.args.partitions;
+    let mut pending = stream::iter(0..count)
+        .map(|index| async move { (index, session.read(index).await) })
+        .buffer_unordered(session.slots.len());
+    let mut replies = Vec::with_capacity(count);
+    let mut receipts = vec![serde_json::Value::Null; count];
+    let mut remaining = 64usize * 1024 * 1024;
+    let mut resident = 64usize * 1024 * 1024;
+    let mut scanned = 0u64;
+    while let Some((index, result)) = pending.next().await {
+        let bytes = result?;
+        remaining = remaining
+            .checked_sub(bytes.len())
+            .ok_or("aggregate shard replies exceed 64 MiB")?;
+        let reply = ShardReply::decode(&bytes)?;
+        resident = resident
+            .checked_sub(reply.resident_bytes())
+            .ok_or("decoded shard replies exceed 64 MiB")?;
+        if reply.shard != SeriesShard::new(index, count)? || reply.partition != part {
+            return Err("misrouted series shard".into());
+        }
+        scanned = scanned
+            .checked_add(reply.scanned as u64)
+            .ok_or("scan count overflow")?;
+        receipts[index] = json!({"shard":reply.shard,"partition":part,"scanned":reply.scanned,"matched":reply.matched});
+        replies.push(reply);
+    }
+    let matrix = shard::merge(plan, part, count, replies, &mut ExecutionBudget::default())?;
+    Ok((matrix, receipts, scanned))
 }
 
 // One in-flight request per node. Dropping this stream on any error
@@ -148,7 +234,13 @@ async fn execute(args: &Args) -> Result<()> {
         args.start_ms,
         args.end_ms,
         args.step_ms,
-        args.partitions,
+        match args.strategy {
+            Strategy::Time => args.partitions,
+            Strategy::Series => {
+                SeriesShard::new(0, args.partitions)?;
+                1
+            }
+        },
     )?;
     let width = args.node.len();
     if width > 8 || width > args.partitions {
@@ -162,7 +254,14 @@ async fn execute(args: &Args) -> Result<()> {
     {
         return Err("scan node origins must be distinct".into());
     }
+    if usize::from(args.retries) >= width {
+        return Err("retries must be less than the number of distinct nodes".into());
+    }
     let session = Session {
+        slots: (0..width).map(|_| Semaphore::new(1)).collect(),
+        attempts: (0..args.partitions)
+            .map(|_| std::cell::Cell::new(0))
+            .collect(),
         args,
         client: Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -171,15 +270,30 @@ async fn execute(args: &Args) -> Result<()> {
         user: env::var("P_USERNAME")?,
         password: env::var("P_PASSWORD")?,
     };
-    let (matrix, receipts) = dispatch(&scan, width, |node, part| session.read(node, part)).await?;
-    let scanned: u64 = receipts.iter().map(|r| r.scanned as u64).sum();
+    let (matrix, receipts, scanned) = match args.strategy {
+        Strategy::Time => {
+            let (matrix, receipts) =
+                dispatch(&scan, width, |_, part| session.read(part.index)).await?;
+            let scanned = receipts.iter().map(|r| r.scanned as u64).sum();
+            (
+                matrix,
+                receipts.into_iter().map(|r| json!(r)).collect(),
+                scanned,
+            )
+        }
+        Strategy::Series => dispatch_series(&plan, scan.partitions()[0], &session).await?,
+    };
     if let Some(expected) = args.expect_scanned
         && expected != scanned
     {
         return Err(format!("expected {expected} scanned rows, got {scanned}").into());
     }
-    for r in receipts {
-        eprintln!("{}", json!({"node":r.partition.index % width,"receipt":r}));
+    for (index, r) in receipts.into_iter().enumerate() {
+        let attempts = session.attempts[index].get();
+        eprintln!(
+            "{}",
+            json!({"node":(index+attempts-1) % width,"attempts":attempts,"receipt":r})
+        );
     }
     serde_json::to_writer(
         io::stdout().lock(),

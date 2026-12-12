@@ -85,17 +85,16 @@ proptest! {
     #[test]
     fn deterministic_scan_simulation(
         events in prop::collection::vec(any::<u8>(), 1..128),
-        delays in prop::collection::vec(0u16..500, 1..12),
+        schedule in crate::delivery_test::schedule(11),
         phase in 0i64..2500,
         stride in prop_oneof![Just(5000i64), Just(15000), Just(30000), 2500..20000i64],
         offset in prop_oneof![Just(""), Just(" offset 5s"), Just(" offset -5s")],
-        fault in 0usize..4, target in any::<usize>(),
     ) {
         let query = QueryPlan::parse(&QUERY.replace("[15s]", &format!("[15s]{offset}"))).unwrap();
         let rows = data(&events);
         let start = 20000 + phase;
         let end = 175001;
-        let count = delays.len().min(step_count(start, end, stride).unwrap() as usize);
+        let count = schedule.nodes().min(step_count(start, end, stride).unwrap() as usize);
         let plan = ScanPlan::new(&query,start,end,stride,count).unwrap();
         let grid: Vec<_> = plan.partitions().iter().flat_map(|p|
             (p.start_ms..=p.end_ms).step_by(stride as usize)).collect();
@@ -109,39 +108,20 @@ proptest! {
             prop_assert_eq!(overlap, (15000-stride).max(0));
         }
 
-        // Logical delivery time is generated independently of scan order.
-        // Equal times have a stable index tie-break. No real clocks or sleeps.
-        let mut queue = Vec::new();
-        for &part in plan.partitions() {
-            let bytes = node(&query, part, &rows).unwrap();
-            queue.push((delays[part.index],part.index,bytes));
-        }
-        queue.sort_unstable_by_key(|&(at,i,_)| (at,i));
-        let mut collector = plan.collector();
-        for (_,i,bytes) in &queue {
-            collector = collector.accept(*i,bytes).unwrap();
-        }
-        let (actual, receipts) = collector.finish().unwrap();
+        let replies: Vec<_> = plan.partitions().iter().map(|&part| node(&query,part,&rows).unwrap()).collect();
+        let deliver = |inject| -> Result<_,PromqlError> {
+            let mut collector = plan.collector();
+            for (i,bytes) in schedule.deliveries(&replies,inject) {
+                collector = collector.accept(i,bytes)?;
+            }
+            collector.finish()
+        };
+        let (actual, receipts) = deliver(false).unwrap();
         let oracle = evaluate_range(&query,&rows,start,end,stride).unwrap();
         prop_assert_eq!(actual, oracle);
         prop_assert_eq!(receipts.len(), count);
 
-        let deliver = || -> Result<_,PromqlError> {
-            let mut collector = plan.collector();
-            for (_,i,bytes) in &queue {
-                if *i == target % count {
-                    match fault {
-                        0 => continue, // node lost before acknowledgement
-                        1 => collector = collector.accept(*i, bytes)?, // duplicate delivery
-                        2 => return collector.accept(*i, &bytes[..bytes.len()/2])?.finish(),
-                        _ => return collector.accept(i+1, bytes)?.finish(),
-                    }
-                }
-                collector = collector.accept(*i,bytes)?;
-            }
-            collector.finish()
-        };
-        prop_assert!(deliver().is_err());
+        prop_assert!(deliver(true).is_err());
     }
 }
 
