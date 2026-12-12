@@ -957,6 +957,62 @@ mod tests {
     }
 
     #[test]
+    fn nested_arrays_charge_overwritten_fields_and_skip_empty_objects() {
+        let body = json!({
+            "long_parent_x": 123,
+            "long_parent": [[{}], [{"x": 1, "y": 2, "z": 3}]]
+        });
+        // The empty object contributes no field. Preflight counts both occurrences
+        // of long_parent_x in the second row, even though the later one wins.
+        let first = r#"{"long_parent_x":123}"#;
+        let second =
+            r#"{"long_parent_x":123,"long_parent_x":1,"long_parent_y":2,"long_parent_z":3}"#;
+        let bytes = first.len() + second.len();
+        let mut budget = limits(2, 2, bytes);
+        assert_eq!(
+            flatten_body(body.clone(), &mut budget).unwrap(),
+            json!([
+                {"long_parent_x": 123},
+                {"long_parent_x": 1, "long_parent_y": 2, "long_parent_z": 3}
+            ])
+        );
+        assert_eq!(budget.used(), flatten::FlattenCost { rows: 2, bytes });
+
+        let mut short = limits(2, 2, bytes - 1);
+        assert!(matches!(
+            limit_error(flatten_body(body, &mut short)),
+            JsonFlattenError::BytesPerRequestLimitExceeded(limit) if limit == bytes - 1
+        ));
+        assert_eq!(short.used(), flatten::FlattenCost::default());
+    }
+
+    #[test]
+    fn shared_budget_rejects_a_utf8_expansion_one_byte_over() {
+        let first = r#"{"都市":"東京"}"#.len();
+        let bytes = first + r#"{"名":"雪"}{"名":"猫"}"#.len();
+        let mut budget = limits(2, 3, bytes);
+        // The last value takes four bytes instead of the three remaining for it.
+        let batch = json!([{"都市": "東京"}, {"名": ["雪", "🧊"]}]);
+        assert!(matches!(
+            limit_error(flatten_body(batch, &mut budget)),
+            JsonFlattenError::BytesPerRequestLimitExceeded(limit) if limit == bytes
+        ));
+        assert_eq!(
+            budget.used(),
+            flatten::FlattenCost {
+                rows: 1,
+                bytes: first
+            }
+        );
+
+        assert_eq!(
+            flatten_body(json!({"名": ["雪", "猫"]}), &mut budget).unwrap(),
+            json!([{"名": "雪"}, {"名": "猫"}])
+        );
+        assert_eq!(budget.used(), flatten::FlattenCost { rows: 3, bytes });
+    }
+
+    #[test]
     fn structural_field_names_are_charged_before_expansion() {
         // The configuration of the HTTP smoke test
         let small = FlattenLimits {
