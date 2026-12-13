@@ -3,6 +3,8 @@
 //! Run with cargo bench -p parseable-promql --bench rolling_scale -- 1000000
 //! Repeat with 100000000 in a fresh process for independent Linux VmHWM.
 //! 150000000 runs three bounded scans through the partition protocol.
+//! Use merge-dense or merge-sparse in place of the row count to time
+//! the coordinator after decoding three real shard replies.
 
 #[path = "../../../tools/flatten-bench/src/alloc_counter.rs"]
 pub mod alloc_counter;
@@ -10,6 +12,7 @@ pub mod alloc_counter;
 use parseable_promql::{
     ExecutionBudget, Labels, QueryPlan, QueryValue, RollingInput, Sample, Spill,
     partition::{ScanPlan, ScanReply},
+    shard::{SeriesShard, ShardReply, merge},
 };
 use std::io::{self, Read, Seek, Write};
 use std::time::Instant;
@@ -41,6 +44,11 @@ const BATCH: usize = 10000;
 const NAME: &str = "tigris_request_duration_0000_count";
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("merge-dense") => return benchmark_merge(false),
+        Some("merge-sparse") => return benchmark_merge(true),
+        _ => {}
+    }
     let rows: usize = std::env::args()
         .skip(1)
         .find_map(|s| s.parse().ok())
@@ -128,6 +136,123 @@ fn main() {
     );
     assert!(peak <= 64 * 1024 * 1024 && stats.peak_bytes <= 64 * 1024 * 1024);
     assert_eq!(stats.net_bytes, 0);
+}
+
+fn benchmark_merge(sparse: bool) {
+    const SHARDS: usize = 3;
+    const GROUPS: usize = 87;
+    const ITERATIONS: usize = 100;
+    let plan = QueryPlan::parse("topk(5,sum by(bucket)(rate(c[15s])))").unwrap();
+    let scan = ScanPlan::new(&plan, 15_000, 15_000 + 12 * 3_600_000, 30_000, 1).unwrap();
+    let part = scan.partitions()[0];
+    let steps = ((part.end_ms - part.start_ms) / part.step_ms + 1) as usize;
+    let present = |step: usize, group: usize, index: usize| {
+        !sparse || (step + group * 7 + index * 11).is_multiple_of(64)
+    };
+    let mut packets = Vec::new();
+    let mut partial_points = 0;
+    for index in (0..SHARDS).rev() {
+        let shard = SeriesShard::new(index, SHARDS).unwrap();
+        let mut budget = ExecutionBudget::default();
+        let mut input = RollingInput::new(|| panic!("unexpected spill"));
+        let mut labels = Vec::new();
+        let mut n = 0;
+        for group in 0..GROUPS {
+            labels.push(Labels::from([
+                ("__name__".into(), "c".into()),
+                ("bucket".into(), format!("g{group:04}")),
+                ("instance".into(), index.to_string()),
+            ]));
+            let slope = ((group + 1) * (index + 1)) as f64;
+            for step in 0..steps {
+                if !present(step, group, index) {
+                    continue;
+                }
+                let end = part.start_ms + step as i64 * part.step_ms;
+                for timestamp_ms in [end - 10000, end] {
+                    let value = 1e6 + slope * (timestamp_ms / 1000) as f64;
+                    input
+                        .push(
+                            group,
+                            Sample {
+                                timestamp_ms,
+                                value,
+                            },
+                            &mut budget,
+                        )
+                        .unwrap();
+                    n += 1;
+                }
+            }
+        }
+        let reply = plan
+            .rolling()
+            .unwrap()
+            .evaluate_partial(input, labels, part, shard, n, n, &mut budget)
+            .unwrap();
+        partial_points += n / 2;
+        packets.push(reply.encode().unwrap());
+    }
+    // Keep fixture construction, decoding, allocation counting and result
+    // comparisons out of the latency samples. VmHWM covers the whole process.
+    let decode = || {
+        packets
+            .iter()
+            .map(|p| ShardReply::decode(p).unwrap())
+            .collect()
+    };
+    let run = |replies| {
+        let mut budget = ExecutionBudget::default();
+        let result = merge(&plan, part, SHARDS, replies, &mut budget).unwrap();
+        (result, budget.peak_state_bytes())
+    };
+    let replies = decode();
+    let (expected, stats) = alloc_counter::measure(|| run(replies));
+    // Sparse steps have at most five contributors. On the full grid the
+    // five highest slopes win every step. Check both against the input rates.
+    let QueryValue::Matrix(rows) = &expected.0 else {
+        panic!()
+    };
+    let first = if sparse { 0 } else { GROUPS - 5 };
+    assert_eq!(rows.len(), GROUPS - first);
+    for (group, row) in (first..GROUPS).zip(rows) {
+        assert_eq!(row.labels["bucket"], format!("g{group:04}"));
+        let mut samples = row.samples.iter();
+        for step in 0..steps {
+            let slope: usize = (0..SHARDS)
+                .filter(|&index| present(step, group, index))
+                .map(|index| (group + 1) * (index + 1))
+                .sum();
+            if slope != 0 {
+                let sample = samples.next().unwrap();
+                assert_eq!(
+                    sample.timestamp_ms,
+                    part.start_ms + step as i64 * part.step_ms
+                );
+                assert!((sample.value - slope as f64).abs() < 1e-8);
+            }
+        }
+        assert!(samples.next().is_none());
+    }
+
+    let mut times = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        let replies = decode();
+        let start = Instant::now();
+        let result = run(replies);
+        times.push(start.elapsed().as_nanos());
+        assert_eq!(result, expected);
+    }
+    times.sort_unstable();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let rss = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+    println!(
+        "shards={SHARDS} groups={GROUPS} steps={steps} partial_points={partial_points} p50_ns={} p99_ns={} {rss} alloc_bytes={} peak_state={}",
+        times[ITERATIONS / 2 - 1],
+        times[ITERATIONS * 99 / 100 - 1],
+        stats.total_bytes,
+        expected.1
+    );
 }
 
 fn evaluate(

@@ -34,18 +34,24 @@ def exercise(args, left, right, password, end):
     env = dict(os.environ, P_USERNAME="replay", P_PASSWORD=password)
     expr = fixture["EXPR"]
 
-    def run(start, step, parts, expected, success=True, strategy="time", retries=0):
+    def run(start, step, parts, expected, success=True, strategy="time", retries=0, shards=None):
         cmd = [args.client, *nodes, "--query", expr, "--stream", "histogram_replay",
                "--start-ms", str(start * 1000), "--end-ms", str(end * 1000),
                "--step-ms", str(step * 1000), "--partitions", str(parts),
                "--expect-scanned", str(expected), "--strategy", strategy, "--retries", str(retries)]
+        if shards is not None:
+            cmd.extend(["--series-shards", str(shards)])
         result = subprocess.run(cmd, env=env, capture_output=True, timeout=90)
         if not success:
             assert result.returncode != 0 and not result.stdout, result.stdout[:256]
             return result.stderr.decode()
         assert result.returncode == 0, result.stderr.decode()
         receipts = [json.loads(line) for line in result.stderr.splitlines()]
-        assert len(receipts) == parts
+        times = 1 if strategy == "series" else parts
+        width = parts if strategy == "series" else (shards or 1)
+        assert len(receipts) == times * width
+        steps = (end - start) // step + 1
+        slice_rows = 0
         cursor = start
         per_node = [0, 0]
         for index, item in enumerate(receipts):
@@ -53,23 +59,24 @@ def exercise(args, left, right, password, end):
             assert item["attempts"] == (2 if retries and index % 2 == 0 else 1)
             stats = item["receipt"]
             part = stats["partition"]
-            if strategy == "series":
-                assert stats["shard"] == dict(index=index, count=parts)
-                assert part["start_ms"] == start * 1000 and part["end_ms"] == end * 1000
-                assert stats["matched"] == stats["scanned"]
-                per_node[item["node"]] += stats["scanned"]
-                continue
-            assert part["index"] == index and part["count"] == parts
-            assert part["start_ms"] == cursor * 1000
+            time_index, shard_index = divmod(index, width)
+            if strategy != "time":
+                assert stats["shard"] == dict(index=shard_index, count=width)
+            assert part["index"] == time_index and part["count"] == times
+            assert part["start_ms"] == cursor * 1000 and part["step_ms"] == step * 1000
             assert part["sample_from_ms"] == (cursor - 15) * 1000 + 1
-            last = part["end_ms"] // 1000
+            last = start + ((time_index + 1) * steps // times - 1) * step
+            assert part["end_ms"] == last * 1000
             through = last if last == end else last + max(0, step - 15)
             assert part["sample_through_ms"] == through * 1000
-            rows = ((through - cursor) // 5 + 3) * len(fixture["BUCKETS"])
-            assert stats["matched"] == stats["scanned"] == rows
-            per_node[item["node"]] += rows
-            cursor = last + step
-        assert (strategy == "series" or cursor == end + step) and sum(per_node) == expected
+            assert stats["matched"] == stats["scanned"]
+            slice_rows += stats["scanned"]
+            per_node[item["node"]] += stats["scanned"]
+            if shard_index + 1 == width:
+                assert slice_rows == ((through - cursor) // 5 + 3) * len(fixture["BUCKETS"])
+                slice_rows = 0
+                cursor = last + step
+        assert cursor == end + step and sum(per_node) == expected
         payload = json.loads(result.stdout)
         fixture["check_matrix"](payload, start, end, step)
         path = "/prometheus/api/v1/query_range?" + urllib.parse.urlencode(
@@ -77,7 +84,7 @@ def exercise(args, left, right, password, end):
         if not retries:
             assert payload == json.loads(send(path))
         print(json.dumps(dict(hours=(end-start)/3600, step=step, partitions=parts,
-                              strategy=strategy, scanned=per_node, verified=True)), flush=True)
+                              strategy=strategy, shards=width, scanned=per_node, verified=True)), flush=True)
 
     for hours, step, parts in [(1, 5, 7), (1, 30, 3), (2, 30, 5), (6, 30, 11), (24, 30, 64)]:
         # The full predicate must be covered. Shorter steps additionally
@@ -88,6 +95,16 @@ def exercise(args, left, right, password, end):
 
     run(end-3600, 5, 7, 723*len(fixture["BUCKETS"]), strategy="series")
     run(end-3600, 30, 4, 723*len(fixture["BUCKETS"]), strategy="series")
+    for times, shards in [(1, 3), (3, 1)]:
+        run(end-3600, 30, times, 723*len(fixture["BUCKETS"]), strategy="hybrid", shards=shards)
+    run(end-3600, 5, 5, (723+4*2)*len(fixture["BUCKETS"]), strategy="hybrid", shards=3)
+    run(end-86400, 30, 2, 207396, strategy="hybrid", shards=3)
+    assert "expected 1 scanned rows" in run(end-3600, 30, 2, 1, False, strategy="hybrid", shards=3)
+    assert "requires --series-shards" in run(end-3600, 30, 2, 1, False, strategy="hybrid")
+    for mode in ("time", "series"):
+        assert "requires --strategy hybrid" in run(end-3600, 30, 2, 1, False, strategy=mode, shards=3)
+    for times, shards in [(2, 0), (65, 2)]:
+        assert "between 1 and 128" in run(end-3600, 30, times, 1, False, strategy="hybrid", shards=shards)
     profile_and_cache(send, expr, end)
     assert "expected 1 scanned rows" in run(end-3600, 30, 3, 1, False)
     fixture["stop"](workers[0])
@@ -95,6 +112,7 @@ def exercise(args, left, right, password, end):
     run(end-3600, 30, 3, 723*len(fixture["BUCKETS"]), retries=1)
     fixture["stop"](server)
     run(end-3600, 5, 4, 723*len(fixture["BUCKETS"]), strategy="series", retries=1)
+    run(end-3600, 30, 3, 723*len(fixture["BUCKETS"]), strategy="hybrid", shards=3, retries=1)
     print("PASS: scan count mismatch and failed worker both suppressed the complete result")
 
 
@@ -103,7 +121,11 @@ def profile_and_cache(send, expr, end):
         params = dict(query=expr, start=start, end=stop, step=5, **options)
         return json.loads(send("/prometheus/api/v1/query_range?" + urllib.parse.urlencode(params)))["data"]
 
-    for options in (dict(series_shard="0/2", scan_partition="1/2"), dict(cache_ttl="31s"),
+    for options in (dict(series_shard="0/65", scan_partition="1/2"), dict(cache_ttl="31s"),
+                    dict(series_shard="0/2", scan_partition="2/2"),
+                    dict(series_shard="1/2", scan_partition="0/2", stats="all"),
+                    dict(series_shard="1/2", scan_partition="0/2", explain="true"),
+                    dict(series_shard="1/2", scan_partition="0/2", cache_ttl="1s"),
                     dict(series_shard="2/2"), dict(series_shard="0/129"),
                     dict(scan_partition="1/2", cache_ttl="1s"), dict(stats="unknown")):
         try:

@@ -9,9 +9,9 @@ use chrono::{DateTime, SecondsFormat};
 use clap::{Parser, ValueEnum};
 use futures::{StreamExt, stream};
 use parseable_promql::{
-    ExecutionBudget, QueryPlan, QueryValue,
+    MAX_SCAN_BYTES, QueryPlan, QueryValue,
     partition::{MAX_REPLY_BYTES, Partition, Receipt, ScanPlan},
-    shard::{self, SeriesShard, ShardReply},
+    shard::{SeriesShard, ShardReply},
 };
 use reqwest::{Client, Url};
 use serde_json::json;
@@ -23,6 +23,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 enum Strategy {
     Time,
     Series,
+    Hybrid,
 }
 
 #[derive(Parser)]
@@ -45,18 +46,33 @@ struct Args {
     end_ms: i64,
     #[arg(long)]
     step_ms: i64,
-    /// Split the evaluation grid by time, or assign series hashes to shards.
+    /// Split by time, by series hash, or by both axes.
     #[arg(long, value_enum, default_value = "time")]
     strategy: Strategy,
     /// Additional attempts on other replicas for transient failures only.
     #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u8).range(0..=7))]
     retries: u8,
-    /// Number of partitions, scheduled round-robin.
+    /// Time partitions for time/hybrid, or series shards for series.
     #[arg(long)]
     partitions: usize,
-    /// Reject a replay unless the physical scan count matches the fixture.
+    /// Shards per time partition. Required only for hybrid. At most 128 tasks in total.
+    #[arg(long)]
+    series_shards: Option<usize>,
+    /// Check returned scan rows, including repeated history at time boundaries.
     #[arg(long)]
     expect_scanned: Option<u64>,
+}
+
+impl Args {
+    fn dimensions(&self) -> Result<(usize, Option<usize>)> {
+        match (self.strategy, self.series_shards) {
+            (Strategy::Time, None) => Ok((self.partitions, None)),
+            (Strategy::Series, None) => Ok((1, Some(self.partitions))),
+            (Strategy::Hybrid, Some(count)) => Ok((self.partitions, Some(count))),
+            (Strategy::Hybrid, None) => Err("--strategy hybrid requires --series-shards".into()),
+            (_, Some(_)) => Err("--series-shards requires --strategy hybrid".into()),
+        }
+    }
 }
 
 fn origin(s: &str) -> std::result::Result<Url, String> {
@@ -95,13 +111,39 @@ struct Session<'a> {
     attempts: Vec<std::cell::Cell<usize>>,
 }
 
+#[derive(Clone, Copy)]
+struct Task {
+    part: Partition,
+    shard: Option<SeriesShard>,
+}
+
+impl Task {
+    // Time-major order keeps retries and receipts attached to the same pair.
+    fn index(self) -> usize {
+        self.shard
+            .map_or(self.part.index, |s| self.part.index * s.count + s.index)
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ScanRequest<'a> {
+    stream: &'a str,
+    query: &'a str,
+    start: String,
+    end: String,
+    step: String,
+    scan_partition: Option<String>,
+    series_shard: Option<String>,
+}
+
 impl Session<'_> {
-    async fn read(&self, index: usize) -> Result<Vec<u8>> {
+    async fn read(&self, task: Task) -> Result<Vec<u8>> {
+        let index = task.index();
         for attempt in 0..=usize::from(self.args.retries) {
             let node = (index + attempt) % self.slots.len();
             self.attempts[index].set(attempt + 1);
             let permit = self.slots[node].acquire().await?;
-            let result = self.request(node, index).await;
+            let result = self.request(node, task).await;
             drop(permit);
             if attempt == usize::from(self.args.retries)
                 || !matches!(&result, Err(e) if retryable(e.as_ref()))
@@ -113,40 +155,44 @@ impl Session<'_> {
         unreachable!()
     }
 
-    async fn request(&self, node: usize, index: usize) -> Result<Vec<u8>> {
+    async fn request(&self, node: usize, task: Task) -> Result<Vec<u8>> {
         let a = self.args;
+        // Keep the original range on every request. Nodes derive the slice's
+        // sample bounds (including overlapping history or gaps) independently.
         let response = self
             .client
             .post(a.node[node].clone())
             .basic_auth(&self.user, Some(&self.password))
-            .form(&[
-                ("stream", a.stream.as_str()),
-                ("query", a.query.as_str()),
-                ("start", &timestamp(a.start_ms)),
-                ("end", &timestamp(a.end_ms)),
-                ("step", &format!("{}ms", a.step_ms)),
-                (
-                    match a.strategy {
-                        Strategy::Time => "scan_partition",
-                        Strategy::Series => "series_shard",
-                    },
-                    &format!("{}/{}", index, a.partitions),
-                ),
-            ])
+            .form(&ScanRequest {
+                stream: &a.stream,
+                query: &a.query,
+                start: timestamp(a.start_ms),
+                end: timestamp(a.end_ms),
+                step: format!("{}ms", a.step_ms),
+                scan_partition: (a.strategy != Strategy::Series)
+                    .then(|| format!("{}/{}", task.part.index, task.part.count)),
+                series_shard: task.shard.map(|s| format!("{}/{}", s.index, s.count)),
+            })
             .send()
             .await?;
         response.error_for_status_ref()?;
         if !response.status().is_success() {
             return Err(format!(
                 "partition {} on node {} returned HTTP {}",
-                index,
+                task.index(),
                 node,
                 response.status()
             )
             .into());
         }
         let mut response = response;
-        let mut body = Vec::new();
+        // Content-Length is only a bounded allocation hint. Enforce the
+        // actual byte limit on every chunk, including for streaming replies.
+        let capacity = response
+            .content_length()
+            .filter(|&n| n <= MAX_REPLY_BYTES as u64)
+            .unwrap_or(0) as usize;
+        let mut body = Vec::with_capacity(capacity);
         while let Some(chunk) = response.chunk().await? {
             if chunk.len() > MAX_REPLY_BYTES - body.len() {
                 return Err("oversized partition reply".into());
@@ -167,44 +213,96 @@ fn retryable(error: &(dyn Error + 'static)) -> bool {
     })
 }
 
-async fn dispatch_series(
+// Give each node its own queue. A slow request cannot use up another
+// node's slot, and dropping the stream cancels all outstanding reads.
+fn requests<'a, T: Copy + 'a, F>(
+    tasks: impl Iterator<Item = T> + Clone + 'a,
+    width: usize,
+    read: &'a impl Fn(usize, T) -> F,
+) -> impl futures::Stream<Item = (T, Result<Vec<u8>>)> + 'a
+where
+    F: Future<Output = Result<Vec<u8>>> + 'a,
+{
+    stream::select_all((0..width).map(|node| {
+        stream::iter(tasks.clone().skip(node).step_by(width))
+            .then(move |task| async move { (task, read(node, task).await) })
+            .boxed_local()
+    }))
+}
+
+#[derive(Default)]
+struct PartialSlice {
+    replies: Vec<ShardReply>,
+    encoded: usize,
+    decoded: usize,
+}
+
+async fn dispatch_series<F>(
     plan: &QueryPlan,
-    part: Partition,
-    session: &Session<'_>,
-) -> Result<(QueryValue, Vec<serde_json::Value>, u64)> {
-    let count = session.args.partitions;
-    let mut pending = stream::iter(0..count)
-        .map(|index| async move { (index, session.read(index).await) })
-        .buffer_unordered(session.slots.len());
-    let mut replies = Vec::with_capacity(count);
-    let mut receipts = vec![serde_json::Value::Null; count];
-    let mut remaining = 64usize * 1024 * 1024;
-    let mut resident = 64usize * 1024 * 1024;
-    let mut scanned = 0u64;
-    while let Some((index, result)) = pending.next().await {
+    scan: &ScanPlan,
+    count: usize,
+    width: usize,
+    read: impl Fn(Task) -> F,
+) -> Result<(QueryValue, Vec<serde_json::Value>, u64)>
+where
+    F: Future<Output = Result<Vec<u8>>>,
+{
+    let mut receipts = vec![serde_json::Value::Null; scan.task_count(count)?];
+    let mut collector = scan.collector();
+    let mut slices: Vec<_> = scan
+        .partitions()
+        .iter()
+        .map(|_| PartialSlice::default())
+        .collect();
+    // Work can cross time boundaries. All unfinished slices share the
+    // same encoded and decoded byte budgets, released as each slice finishes.
+    let tasks = scan.partitions().iter().flat_map(|&part| {
+        (0..count).map(move |index| Task {
+            part,
+            shard: Some(SeriesShard { index, count }),
+        })
+    });
+    let fetch = |_, task| read(task);
+    let mut pending = requests(tasks, width, &fetch);
+    let mut remaining = MAX_SCAN_BYTES;
+    let mut resident = MAX_SCAN_BYTES;
+    while let Some((task, result)) = pending.next().await {
         let bytes = result?;
+        let encoded = bytes.len();
         remaining = remaining
-            .checked_sub(bytes.len())
+            .checked_sub(encoded)
             .ok_or("aggregate shard replies exceed 64 MiB")?;
         let reply = ShardReply::decode(&bytes)?;
+        // Keep the encoded charge until the slice completes, but release
+        // the buffer before allocating any merge state.
+        drop(bytes);
+        let decoded = reply.resident_bytes();
         resident = resident
-            .checked_sub(reply.resident_bytes())
+            .checked_sub(decoded)
             .ok_or("decoded shard replies exceed 64 MiB")?;
-        if reply.shard != SeriesShard::new(index, count)? || reply.partition != part {
+        if Some(reply.shard) != task.shard || reply.partition != task.part {
             return Err("misrouted series shard".into());
         }
-        scanned = scanned
-            .checked_add(reply.scanned as u64)
-            .ok_or("scan count overflow")?;
-        receipts[index] = json!({"shard":reply.shard,"partition":part,"scanned":reply.scanned,"matched":reply.matched});
-        replies.push(reply);
+        receipts[task.index()] = json!({
+            "shard":reply.shard, "partition":reply.partition,
+            "scanned":reply.scanned, "matched":reply.matched
+        });
+        let slice = &mut slices[task.part.index];
+        slice.encoded += encoded;
+        slice.decoded += decoded;
+        slice.replies.push(reply);
+        if slice.replies.len() == count {
+            let complete = std::mem::take(slice);
+            collector = collector.accept_shards(plan, task.part.index, count, complete.replies)?;
+            remaining += complete.encoded;
+            resident += complete.decoded;
+        }
     }
-    let matrix = shard::merge(plan, part, count, replies, &mut ExecutionBudget::default())?;
+    let (matrix, totals) = collector.finish()?;
+    let scanned = totals.iter().map(|r| r.scanned as u64).sum();
     Ok((matrix, receipts, scanned))
 }
 
-// One in-flight request per node. Dropping this stream on any error
-// cancels the other futures. No task can detach and publish a late result.
 async fn dispatch<F>(
     scan: &ScanPlan,
     width: usize,
@@ -213,38 +311,22 @@ async fn dispatch<F>(
 where
     F: Future<Output = Result<Vec<u8>>>,
 {
-    let read = &read;
-    let mut pending = stream::select_all((0..width).map(|node| {
-        let parts = scan.partitions().iter().copied().skip(node).step_by(width);
-        stream::iter(parts)
-            .then(move |part| async move { (part.index, read(node, part).await) })
-            .boxed_local()
-    }));
+    let mut pending = requests(scan.partitions().iter().copied(), width, &read);
     let mut collector = scan.collector();
-    while let Some((index, reply)) = pending.next().await {
-        collector = collector.accept(index, &reply?)?;
+    while let Some((part, reply)) = pending.next().await {
+        collector = collector.accept(part.index, &reply?)?;
     }
     Ok(collector.finish()?)
 }
 
 async fn execute(args: &Args) -> Result<()> {
     let plan = QueryPlan::parse(&args.query)?;
-    let scan = ScanPlan::new(
-        &plan,
-        args.start_ms,
-        args.end_ms,
-        args.step_ms,
-        match args.strategy {
-            Strategy::Time => args.partitions,
-            Strategy::Series => {
-                SeriesShard::new(0, args.partitions)?;
-                1
-            }
-        },
-    )?;
+    let (times, shards) = args.dimensions()?;
+    let scan = ScanPlan::new(&plan, args.start_ms, args.end_ms, args.step_ms, times)?;
+    let tasks = scan.task_count(shards.unwrap_or(1))?;
     let width = args.node.len();
-    if width > 8 || width > args.partitions {
-        return Err("use at most eight nodes and at least one partition per node".into());
+    if width > 8 || width > tasks {
+        return Err("use at most eight nodes and at least one task per node".into());
     }
     if args
         .node
@@ -259,9 +341,7 @@ async fn execute(args: &Args) -> Result<()> {
     }
     let session = Session {
         slots: (0..width).map(|_| Semaphore::new(1)).collect(),
-        attempts: (0..args.partitions)
-            .map(|_| std::cell::Cell::new(0))
-            .collect(),
+        attempts: (0..tasks).map(|_| std::cell::Cell::new(0)).collect(),
         args,
         client: Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -270,10 +350,12 @@ async fn execute(args: &Args) -> Result<()> {
         user: env::var("P_USERNAME")?,
         password: env::var("P_PASSWORD")?,
     };
-    let (matrix, receipts, scanned) = match args.strategy {
-        Strategy::Time => {
-            let (matrix, receipts) =
-                dispatch(&scan, width, |_, part| session.read(part.index)).await?;
+    let (matrix, receipts, scanned) = match shards {
+        None => {
+            let (matrix, receipts) = dispatch(&scan, width, |_, part| {
+                session.read(Task { part, shard: None })
+            })
+            .await?;
             let scanned = receipts.iter().map(|r| r.scanned as u64).sum();
             (
                 matrix,
@@ -281,7 +363,9 @@ async fn execute(args: &Args) -> Result<()> {
                 scanned,
             )
         }
-        Strategy::Series => dispatch_series(&plan, scan.partitions()[0], &session).await?,
+        Some(count) => {
+            dispatch_series(&plan, &scan, count, width, |task| session.read(task)).await?
+        }
     };
     if let Some(expected) = args.expect_scanned
         && expected != scanned
@@ -311,7 +395,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parseable_promql::partition::ScanReply;
+    use parseable_promql::{ExecutionBudget, Labels, RollingInput, Sample, partition::ScanReply};
     use std::{cell::Cell, future::pending, task::Poll};
 
     #[test]
@@ -337,6 +421,174 @@ mod tests {
     impl Drop for InFlight<'_> {
         fn drop(&mut self) {
             self.0.set(self.0.get() - 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_slices_fit_dense_partials_and_match_the_unsplit_evaluator() {
+        let query = QueryPlan::parse("topk(5,sum by (bucket)(rate(c[15s])))").unwrap();
+        let plan = &query;
+        let grid = |times| ScanPlan::new(plan, 15_000, 86_415_000, 30_000, times).unwrap();
+        // The busy shard has 87 * 2881 partials, just over the 250k limit.
+        // The two other shards each add a series to the lowest-ranked
+        // bucket, making it the overall winner only after summation.
+        let input = |part: Partition, owner: Option<usize>| {
+            let mut budget = ExecutionBudget::default();
+            let mut input = RollingInput::new(|| panic!("unexpected spill"));
+            let mut labels = vec![];
+            let mut rows = 0;
+            for id in 0..89usize {
+                if owner.is_some_and(|shard| id.saturating_sub(86) != shard) {
+                    continue;
+                }
+                let bucket = if id < 87 { id } else { 0 };
+                let rate = if id < 87 { id + 1 } else { 50 };
+                let index = labels.len();
+                labels.push(Labels::from([
+                    ("__name__".into(), "c".into()),
+                    ("bucket".into(), bucket.to_string()),
+                    ("host".into(), id.to_string()),
+                ]));
+                for t in (part.start_ms..=part.end_ms).step_by(part.step_ms as usize) {
+                    for timestamp_ms in [t - 10_000, t] {
+                        let value = (timestamp_ms / 1000) as f64 * rate as f64;
+                        input
+                            .push(
+                                index,
+                                Sample {
+                                    timestamp_ms,
+                                    value,
+                                },
+                                &mut budget,
+                            )
+                            .unwrap();
+                        rows += 1;
+                    }
+                }
+            }
+            (input, labels, rows, budget)
+        };
+        let read = |task: Task| async move {
+            let shard = task.shard.unwrap();
+            let (input, labels, n, mut budget) = input(task.part, Some(shard.index));
+            let reply = plan.rolling().unwrap().evaluate_partial(
+                input,
+                labels,
+                task.part,
+                shard,
+                n,
+                n,
+                &mut budget,
+            )?;
+            Ok(reply.encode()?)
+        };
+        let single = grid(1);
+        let error = dispatch_series(plan, &single, 3, 3, read)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("partial sample limit"));
+        let (matrix, receipts, scanned) =
+            dispatch_series(plan, &grid(2), 3, 3, read).await.unwrap();
+        let part = single.partitions()[0];
+        let (input, labels, rows, mut budget) = input(part, None);
+        let reference = plan
+            .rolling()
+            .unwrap()
+            .evaluate(
+                input,
+                labels,
+                part.start_ms,
+                part.end_ms,
+                Some(part.step_ms),
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(matrix, reference);
+        assert_eq!(scanned, rows as u64);
+        assert_eq!(receipts.len(), 6);
+    }
+
+    fn empty_shard(task: Task) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&json!({
+            "partition": task.part, "shard": task.shard, "scanned": 0,
+            "matched": 0, "identities": [], "rows": []
+        }))?)
+    }
+
+    #[tokio::test]
+    async fn shard_reply_budget_is_released_only_after_a_complete_slice() {
+        let query = QueryPlan::parse("topk(1,sum(rate(c[15s])))").unwrap();
+        let grid = |times| ScanPlan::new(&query, 0, 30000, 5000, times).unwrap();
+        let padded = |task| async move {
+            let mut bytes = empty_shard(task)?;
+            bytes.resize(MAX_REPLY_BYTES, b' ');
+            Ok(bytes)
+        };
+        // Nine full-size replies exceed the aggregate budget in one slice.
+        let error = dispatch_series(&query, &grid(1), 9, 1, padded)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("aggregate shard replies"));
+        let (_, receipts, _) = dispatch_series(&query, &grid(3), 3, 1, padded)
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn hybrid_fast_node_crosses_time_boundaries_while_its_peer_is_stalled() {
+        let query = QueryPlan::parse("topk(1,sum(rate(c[15s])))").unwrap();
+        let scan = ScanPlan::new(&query, 0, 30000, 5000, 2).unwrap();
+        let started = std::cell::RefCell::new(Vec::new());
+        let resume = Semaphore::new(0);
+        let mut work = Box::pin(dispatch_series(&query, &scan, 3, 2, |task| {
+            let resume = &resume;
+            started.borrow_mut().push(task.index());
+            async move {
+                if task.index().is_multiple_of(2) {
+                    drop(resume.acquire().await?);
+                }
+                empty_shard(task)
+            }
+        }));
+        // While node 0 is busy, node 1 should finish its work on both slices.
+        assert!(matches!(futures::poll!(&mut work), Poll::Pending));
+        assert_eq!(*started.borrow(), [0, 1, 3, 5]);
+        resume.add_permits(1);
+        let (_, receipts, scanned) = work.await.unwrap();
+        assert_eq!(scanned, 0);
+        assert_eq!(receipts.len(), 6);
+        for (i, receipt) in receipts.iter().enumerate() {
+            assert_eq!(receipt["partition"]["index"], i / 3);
+            assert_eq!(receipt["shard"]["index"], i % 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_rejects_wrong_coordinates_and_cancels_stalled_peers() {
+        let query = QueryPlan::parse("topk(1,sum(rate(c[15s])))").unwrap();
+        let scan = plan();
+        let live = Cell::new(0);
+        for wrong_time in [true, false] {
+            let result = dispatch_series(&query, &scan, 2, 4, |mut task| {
+                let live = &live;
+                let scan = &scan;
+                async move {
+                    live.set(live.get() + 1);
+                    let _guard = InFlight(live);
+                    match task.index() {
+                        0..4 => (),
+                        4 => return pending().await,
+                        5 if wrong_time => task.part = scan.partitions()[0],
+                        5 => task.shard = Some(SeriesShard::new(0, 2)?),
+                        _ => return pending().await,
+                    }
+                    empty_shard(task)
+                }
+            })
+            .await;
+            assert!(result.unwrap_err().to_string().contains("misrouted"));
+            assert_eq!(live.get(), 0);
         }
     }
 

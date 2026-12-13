@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Distribute evaluation instants, not raw batches. The scan node owns every
-//! series at each assigned instant, so it can rank after merging all sums.
+//! Distribute evaluation instants. Each time partition ranks its complete
+//! group sums, either on one node or after merging all of its series shards.
 //! Input windows may overlap. Output timestamps must never overlap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ExecutionBudget, Labels, MAX_OUTPUT_SAMPLES, MAX_ROLLING_SAMPLES, MAX_SERIES, PromqlError,
-    QueryPlan, QueryValue, Sample, Series, evaluation, limit, step_count, unsupported,
+    QueryPlan, QueryValue, Sample, Series, evaluation, limit, shard, step_count, unsupported,
 };
 
 pub const MAX_PARTITIONS: usize = 128;
@@ -96,6 +96,19 @@ impl ScanPlan {
 
     pub fn partitions(&self) -> &[Partition] {
         &self.parts
+    }
+
+    /// Bound the whole grid before scheduling or allocating per-request state.
+    pub fn task_count(&self, series_shards: usize) -> Result<usize, PromqlError> {
+        self.parts
+            .len()
+            .checked_mul(series_shards)
+            .filter(|n| (1..=MAX_PARTITIONS).contains(n))
+            .ok_or_else(|| {
+                PromqlError::Limit(format!(
+                    "time partitions × series shards must be between 1 and {MAX_PARTITIONS}"
+                ))
+            })
     }
 
     pub fn collector(&self) -> Collector<'_> {
@@ -198,31 +211,81 @@ pub struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    fn pending(&self, index: usize) -> Result<Partition, PromqlError> {
+        if !matches!(self.receipts.get(index), Some(None)) {
+            return Err(evaluation("invalid or duplicate scan partition"));
+        }
+        Ok(self.plan.parts[index])
+    }
+
     /// Consuming self makes a failed acknowledgement terminal. A caller
     /// cannot accidentally publish a partially mutated matrix after an error.
-    pub fn accept(mut self, index: usize, bytes: &[u8]) -> Result<Self, PromqlError> {
+    pub fn accept(self, index: usize, bytes: &[u8]) -> Result<Self, PromqlError> {
         let invalid = || evaluation("invalid or duplicate scan partition");
-        let expected = self.plan.parts.get(index).ok_or_else(invalid)?;
-        if self.receipts[index].is_some() || bytes.len() > MAX_REPLY_BYTES {
+        let part = self.pending(index)?;
+        if bytes.len() > MAX_REPLY_BYTES {
             return Err(invalid());
         }
         let ScanReply { receipt, rows } = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if receipt.partition != *expected
+        // A worker must send each key exactly once, in canonical label order.
+        if receipt.matched > receipt.scanned || rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(invalid());
+        }
+        let rows = rows.into_iter().map(|(labels, points)| {
+            let samples = points
+                .into_iter()
+                .map(|(timestamp_ms, bits)| Sample {
+                    timestamp_ms,
+                    value: f64::from_bits(bits),
+                })
+                .collect();
+            (labels, samples)
+        });
+        self.accept_rows(part, receipt, rows)
+    }
+
+    /// Rank only after all shards of this time partition have been validated.
+    /// The merged result stays local, so it needs no JSON round trip. Each
+    /// partition releases its merge state before the next one is ranked.
+    pub fn accept_shards(
+        self,
+        plan: &QueryPlan,
+        index: usize,
+        count: usize,
+        replies: Vec<shard::ShardReply>,
+    ) -> Result<Self, PromqlError> {
+        self.plan.task_count(count)?;
+        let part = self.pending(index)?;
+        // A stored histogram can expand to more matched samples than scanned
+        // rows. The shard merge independently bounds and verifies both totals.
+        let (rows, receipt) =
+            shard::merge_partition(plan, part, count, replies, &mut ExecutionBudget::default())?;
+        // The merge emits float samples in BTreeMap key order. Keep the
+        // sample buffers intact instead of converting to wire tuples and back.
+        self.accept_rows(
+            part,
+            receipt,
+            rows.into_iter().map(|r| (r.labels, r.samples)),
+        )
+    }
+
+    fn accept_rows(
+        mut self,
+        expected: Partition,
+        receipt: Receipt,
+        rows: impl ExactSizeIterator<Item = (Labels, Vec<Sample>)>,
+    ) -> Result<Self, PromqlError> {
+        let invalid = || evaluation("invalid or duplicate scan partition");
+        if receipt.partition != expected
             || receipt.scanned > MAX_ROLLING_SAMPLES
-            || receipt.matched > receipt.scanned
             || receipt.output_series != rows.len()
-            || (receipt.matched < 2 && !rows.is_empty())
+            || (receipt.matched < 2 && rows.len() != 0)
         {
             return Err(invalid());
         }
         let steps = ((expected.end_ms - expected.start_ms) / expected.step_ms + 1) as usize;
         let mut widths = vec![0usize; steps];
         let before = self.points;
-        // Rolling sums are emitted in canonical label order, even when the
-        // storage batches arrived in reverse order. Reject repeated keys.
-        if rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err(invalid());
-        }
         for (labels, samples) in rows {
             if samples.is_empty() || labels.contains_key("__name__") {
                 return Err(invalid());
@@ -231,15 +294,17 @@ impl Collector<'_> {
             if self.points > MAX_OUTPUT_SAMPLES {
                 return Err(limit("partitioned output sample limit exceeded"));
             }
-            let fresh = !self.rows.contains_key(&labels);
-            if fresh && self.rows.len() >= MAX_SERIES {
+            let at_capacity = self.rows.len() >= MAX_SERIES;
+            let entry = self.rows.entry(labels);
+            let fresh = matches!(entry, Entry::Vacant(_));
+            if fresh && at_capacity {
                 return Err(limit("partitioned output series limit exceeded"));
             }
             self.budget
-                .output(fresh.then_some(&labels), samples.len())?;
-            let row = self.rows.entry(labels).or_default();
+                .output(fresh.then_some(entry.key()), samples.len())?;
             let mut previous = None;
-            for (time, value) in samples {
+            for sample in &samples {
+                let time = sample.timestamp_ms;
                 if time < expected.start_ms
                     || time > expected.end_ms
                     || previous.is_some_and(|last| last >= time)
@@ -252,17 +317,19 @@ impl Collector<'_> {
                 if widths[i] > self.plan.k {
                     return Err(invalid());
                 }
-                row.push(Sample {
-                    timestamp_ms: time,
-                    value: f64::from_bits(value),
-                });
                 previous = Some(time);
+            }
+            match entry {
+                Entry::Vacant(row) => {
+                    row.insert(samples);
+                }
+                Entry::Occupied(mut row) => row.get_mut().extend(samples),
             }
         }
         if self.points - before != receipt.output_samples {
             return Err(invalid());
         }
-        self.receipts[index] = Some(receipt);
+        self.receipts[expected.index] = Some(receipt);
         Ok(self)
     }
 

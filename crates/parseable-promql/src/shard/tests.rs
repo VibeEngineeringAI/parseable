@@ -41,10 +41,13 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 96, rng_seed: RngSeed::Fixed(0x51a2de26), ..ProptestConfig::default() })]
     #[test]
     fn sparse_series_delivery_simulation(events in prop::collection::vec(any::<u8>(), 1..128),
-        schedule in crate::delivery_test::schedule(9)) {
-        let plan = QueryPlan::parse(QUERY).unwrap();
-        let grid = ScanPlan::new(&plan, 8000, 63001, 2000, 1).unwrap();
-        let part = grid.partitions()[0];
+        schedule in crate::delivery_test::schedule(9),
+        times in 1..=5usize,
+        step in prop_oneof![Just(2000i64), Just(8000), Just(12000)],
+        offset in prop_oneof![Just(""), Just(" offset 4s"), Just(" offset -4s")],
+    ) {
+        let plan = QueryPlan::parse(&QUERY.replace("[8s]", &format!("[8s]{offset}"))).unwrap();
+        let grid = ScanPlan::new(&plan, 8000, 63001, step, times).unwrap();
         let mut data = vec![];
         for id in 0..16 {
             let mut samples = vec![];
@@ -59,19 +62,26 @@ proptest! {
             data.push(Series{labels, samples,histograms: vec![]});
         }
         let count = schedule.nodes();
-        let packets: Vec<_> = (0..count).map(|i| node(&plan, part, SeriesShard::new(i,count).unwrap(), &data).unwrap()).collect();
+        let packets: Vec<Vec<_>> = grid.partitions().iter().map(|&part| {
+            (0..count).map(|i| node(&plan, part, SeriesShard::new(i,count).unwrap(), &data).unwrap()).collect()
+        }).collect();
         let deliver = |inject| -> Result<_,PromqlError> {
-            let mut replies = vec![];
-            for (index,bytes) in schedule.deliveries(&packets,inject) {
-                let reply = ShardReply::decode(bytes)?;
-                if reply.shard != SeriesShard::new(index,count)? {
-                    return Err(evaluation("misrouted series shard"));
+            let mut collector = grid.collector();
+            // A fault in the final delivery must invalidate earlier slices too.
+            for (time, packets) in packets.iter().enumerate().rev() {
+                let mut replies = vec![];
+                for (index,bytes) in schedule.deliveries(packets,inject && time == 0) {
+                    let reply = ShardReply::decode(bytes)?;
+                    if reply.shard != SeriesShard::new(index,count)? {
+                        return Err(evaluation("misrouted series shard"));
+                    }
+                    replies.push(reply);
                 }
-                replies.push(reply);
+                collector = collector.accept_shards(&plan, time, count, replies)?;
             }
-            merge(&plan,part,count,replies,&mut ExecutionBudget::default())
+            Ok(collector.finish()?.0)
         };
-        prop_assert_eq!(deliver(false).unwrap(),evaluate_range(&plan,&data,8000,63001,2000).unwrap());
+        prop_assert_eq!(deliver(false).unwrap(),evaluate_range(&plan,&data,8000,63001,step).unwrap());
         prop_assert!(deliver(true).is_err());
     }
 }
@@ -158,14 +168,16 @@ fn left_open_windows_need_two_live_samples_and_preserve_absent_steps() {
                 ShardReply::decode(&node(&plan, part, shard, &data).unwrap()).unwrap()
             })
             .collect();
-        let matrix = merge(&plan, part, 3, replies, &mut ExecutionBudget::default()).unwrap();
-        let bytes = crate::partition::ScanReply::new(part, 5, 5, matrix)
-            .unwrap()
-            .encode()
+        collector = collector
+            .accept_shards(&plan, part.index, 3, replies)
             .unwrap();
-        collector = collector.accept(part.index, &bytes).unwrap();
     }
-    let actual = collector.finish().unwrap().0;
+    let (actual, receipts) = collector.finish().unwrap();
+    // The sample at 12s is read in both partitions.
+    assert_eq!(
+        receipts.iter().map(|r| r.scanned).collect::<Vec<_>>(),
+        [3, 2]
+    );
     assert_eq!(
         actual,
         evaluate_range(&plan, &data, 8000, 20000, 4000).unwrap()
@@ -180,9 +192,8 @@ fn left_open_windows_need_two_live_samples_and_preserve_absent_steps() {
 #[test]
 fn rejects_invalid_receipt_counts_bounds_and_partial_ordinals() {
     let plan = QueryPlan::parse(QUERY).unwrap();
-    let part = ScanPlan::new(&plan, 8000, 12000, 2000, 1)
-        .unwrap()
-        .partitions()[0];
+    let grid = ScanPlan::new(&plan, 8000, 12000, 2000, 1).unwrap();
+    let part = grid.partitions()[0];
     let shard = SeriesShard::new(0, 1).unwrap();
     let create = |part, scanned, matched| {
         let labels = Labels::from([("__name__".into(), "c".into())]);
@@ -222,7 +233,15 @@ fn rejects_invalid_receipt_counts_bounds_and_partial_ordinals() {
         )
         .is_err()
     );
-    let mut reply = create(part, 1, 2).unwrap(); // One stored histogram can expand to several samples.
+    // One stored histogram can expand to several samples.
+    let (_, receipts) = grid
+        .collector()
+        .accept_shards(&plan, 0, 1, vec![create(part, 1, 2).unwrap()])
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!((receipts[0].scanned, receipts[0].matched), (1, 2));
+    let mut reply = create(part, 1, 2).unwrap();
     reply.rows[0].0.insert("host".into(), "unexpected".into());
     assert!(merge(&plan, part, 1, vec![reply], &mut ExecutionBudget::default()).is_err());
     let mut reply = create(part, 1, 2).unwrap();
@@ -276,4 +295,163 @@ fn skewed_owner_accounts_for_dense_series_and_sparse_peers() {
         actual,
         evaluate_range(&plan, &data, 8000, 63000, 1000).unwrap()
     );
+}
+
+#[test]
+fn mixed_groups_preserve_gaps_corrections_ties_and_bounds() {
+    let plan = QueryPlan::parse("topk(1,sum by (job)(rate(c[8s])))").unwrap();
+    let part = ScanPlan::new(&plan, 8000, 14000, 2000, 1)
+        .unwrap()
+        .partitions()[0];
+    let make = |bad_step| {
+        let point = |i, value: f64, correction: f64| (i, value.to_bits(), correction.to_bits());
+        let mut replies = Vec::new();
+        for i in (0..3).rev() {
+            let mut reply = ShardReply::new(part, SeriesShard::new(i, 3).unwrap(), 10, 10).unwrap();
+            reply.identities = vec![2 * i as u64, 2 * i as u64 + 1];
+            let dense = match i {
+                0 => vec![point(0, 1e25, 0.25)],
+                1 => vec![
+                    point(0, 1.0, 0.0),
+                    point(1, 3.0, 0.0),
+                    point(2, -1.0, 0.0),
+                    point(3, 2.0, 0.0),
+                ],
+                _ => vec![
+                    point(0, -1e25, 0.0),
+                    point(if bad_step { 4 } else { 3 }, 1.0, 0.0),
+                ],
+            };
+            let sparse = match i {
+                0 => vec![point(0, 1.0, 0.0), point(1, 1e25, 0.5)],
+                1 => vec![point(1, 3.0, 0.0), point(3, 3.0, 0.0)],
+                _ => vec![point(1, -1e25, 0.0)],
+            };
+            reply.rows = vec![
+                (Labels::from([("job".into(), "a".into())]), dense),
+                (Labels::from([("job".into(), "b".into())]), sparse),
+            ];
+            replies.push(reply);
+        }
+        replies
+    };
+    let mut budget = ExecutionBudget::default();
+    let QueryValue::Matrix(rows) = merge(&plan, part, 3, make(false), &mut budget).unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 2);
+    let points = |row: &Series| {
+        row.samples
+            .iter()
+            .map(|s| (s.timestamp_ms, s.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows[0].labels["job"], "a");
+    assert_eq!(
+        points(&rows[0]),
+        [(8000, 1.25), (12000, -1.0), (14000, 3.0)]
+    );
+    assert_eq!(rows[1].labels["job"], "b");
+    assert_eq!(points(&rows[1]), [(10000, 3.5)]);
+    assert!(merge(&plan, part, 3, make(true), &mut ExecutionBudget::default()).is_err());
+
+    // Near the limit, the sparse fallback must admit exactly the same data.
+    let mut exact = ExecutionBudget::default();
+    let reserve = exact.remaining() - budget.peak_state_bytes();
+    exact.charge_state(reserve).unwrap();
+    assert_eq!(
+        merge(&plan, part, 3, make(false), &mut exact).unwrap(),
+        QueryValue::Matrix(rows)
+    );
+    assert_eq!(exact.remaining(), 0);
+    let mut short = ExecutionBudget::default();
+    short.charge_state(reserve + 1).unwrap();
+    assert!(matches!(
+        merge(&plan, part, 3, make(false), &mut short),
+        Err(PromqlError::Limit(_))
+    ));
+}
+
+fn partial_bits() -> impl Strategy<Value = u64> {
+    // Uniform random bits almost never produce infinities or signed zeros.
+    prop_oneof![
+        8 => any::<u64>(),
+        2 => Just(0),
+        1 => Just((-0.0f64).to_bits()),
+        1 => Just(f64::INFINITY.to_bits()),
+        1 => Just(f64::NEG_INFINITY.to_bits()),
+        1 => Just(f64::NAN.to_bits()),
+        1 => Just(0xfff8_0000_0000_0101),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 192, rng_seed: RngSeed::Fixed(0x1e55b00d), ..ProptestConfig::default() })]
+    #[test]
+    fn ordered_merge_matches_per_step_tree(
+        rows in prop::collection::vec(
+            prop::collection::btree_map(0..19usize, (partial_bits(), partial_bits()), 1..12), 1..17),
+        dense_shard in prop::option::of(0..16usize)
+    ) {
+        let mut partials: Vec<PartialPoints> = Vec::new();
+        let mut expected = BTreeMap::<usize, CompensatedSum>::new();
+        for (n, mut row) in rows.into_iter().enumerate() {
+            if Some(n) == dense_shard {
+                for i in 0..19 {
+                    row.entry(i).or_insert((1.0f64.to_bits(), 0));
+                }
+            }
+            let mut points = Vec::new();
+            for (i, (value, correction)) in row {
+                let sum = expected.entry(i).or_default();
+                sum.add(f64::from_bits(value));
+                sum.add(f64::from_bits(correction));
+                points.push((i, value, correction));
+            }
+            partials.push(points);
+        }
+        let mut actual = Vec::new();
+        let mut budget = ExecutionBudget::default();
+        GroupMerger::default().fold(Group::Pending(partials.iter().collect()), 19, &mut budget, |i, sum, _| {
+            actual.push((i, sum.total()));
+            Ok(())
+        }).unwrap();
+        actual.sort_unstable_by_key(|point| point.0);
+        prop_assert_eq!(budget.peak_state_bytes(), expected.len() * size_of::<(usize, CompensatedSum)>());
+        prop_assert_eq!(actual.len(), expected.len());
+        for ((i, value), (step, sum)) in actual.into_iter().zip(expected) {
+            prop_assert_eq!(i, step);
+            // Arithmetic on two NaNs may propagate either payload. The wire
+            // test checks exact bits for values transported without arithmetic.
+            let reference = sum.total();
+            if reference.is_nan() {
+                prop_assert!(value.is_nan());
+            } else {
+                prop_assert_eq!(value.to_bits(), reference.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausted_earlier_shard_precedes_later_duplicate_identity() {
+    let plan = QueryPlan::parse(QUERY).unwrap();
+    let part = ScanPlan::new(&plan, 8000, 14000, 2000, 1)
+        .unwrap()
+        .partitions()[0];
+    let mut first = ShardReply::new(part, SeriesShard::new(0, 2).unwrap(), 2, 2).unwrap();
+    let mut later = ShardReply::new(part, SeriesShard::new(1, 2).unwrap(), 2, 2).unwrap();
+    first.identities.push(1);
+    later.identities.push(1);
+    let labels = Labels::from([("job".into(), "a".into())]);
+    let label_cost = label_bytes(&labels) + size_of::<Series>();
+    first.rows.push((labels, vec![(0, 1.0f64.to_bits(), 0)]));
+    // The remaining space fits both identity checks, but the first shard's
+    // group step exhausts it before the duplicate can be examined.
+    let available =
+        first.resident_bytes() + later.resident_bytes() + label_cost + 2 * size_of::<u64>();
+    let mut budget = ExecutionBudget::default();
+    budget.charge_state(budget.remaining() - available).unwrap();
+    let error = merge(&plan, part, 2, vec![later, first], &mut budget).unwrap_err();
+    assert!(matches!(error, PromqlError::Limit(_)), "{error}");
 }

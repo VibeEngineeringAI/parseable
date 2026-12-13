@@ -57,13 +57,100 @@ class TestPerfLintRules(unittest.TestCase):
         """
         self.assertEqual(_rules_for("src/main.rs", good_mut), [])
 
+    def test_ignored_durable_write(self) -> None:
+        src = """
+        fn persist() {
+            let _ = dir.sync_all();
+            drop(self.file.sync_data());
+            std::mem::drop(
+                log.sync_all(),
+            );
+            // PERF-ALLOW(ignored-durable-write): cleanup after failed test fixture setup
+            let _ = scratch.sync_data();
+            let _ = ignored.sync_all(); // PERF-ALLOW(ignored-durable-write): scratch file
+        }
+        async fn persist_async() {
+            let _ = self.fd.sync_data().await;
+            drop(f.sync_all().await);
+            mem::drop(self.backup.sync_data().await);
+        }
+        """
+        hits = perf_lint.lint_source("src/file.rs", src)
+        self.assertEqual([f.line for f in hits], [3, 4, 5, 13, 14, 15])
+        self.assertTrue(all(f.rule == "ignored-durable-write" and f.severity == "WARN" for f in hits))
+
+    def test_discarding_blocking_sync_reports_both_problems(self) -> None:
+        src = "fn start() { spawn(async move { let _ = file.sync_all(); }); }"
+        self.assertCountEqual(
+            _rules_for("src/file.rs", src), ["blocking-io-in-async", "ignored-durable-write"]
+        )
+
+    def test_handled_sync_and_non_code(self) -> None:
+        src = """
+        fn persist() {
+            let _ = file.sync_all()?;
+            let _ = file.sync_data().map_err(log_error)?;
+            let _ = file.sync_all().unwrap_or_else(report);
+            drop(file.sync_data()?);
+            let _ = f.flush();
+            let result = file.sync_all();
+            // let _ = file.sync_all();
+            let example = "drop(log.sync_data())";
+        }
+        #[cfg(test)]
+        fn example() { let _ = file.sync_all(); }
+        """
+        self.assertEqual(_rules_for("src/storage/store.rs", src), [])
+
     # 2. blocking-io-in-async
+    def test_blocking_io_in_async_blocks(self) -> None:
+        src = """
+        use std::fs::read as read_file;
+        fn launch() {
+            tokio::spawn(async move {
+                read_file("input");
+                tokio::task::spawn_blocking(|| std::fs::read("offloaded")).await;
+                async { std::thread::sleep(delay); }.await;
+            });
+            let _future = async { std::fs::read("other") };
+            std::fs::read("synchronous");
+        }
+        async fn outer() {
+            tokio::spawn(async move { std::fs::read("nested"); });
+        }
+        #[cfg(test)]
+        fn probe() { let f = async { std::fs::read("test") }; }
+        """
+        hits = perf_lint.lint_source("src/file.rs", src)
+        self.assertEqual([f.line for f in hits], [5, 7, 9, 13])
+        self.assertTrue(all(f.rule == "blocking-io-in-async" for f in hits))
+        self.assertIn("async block", hits[0].message)
+        self.assertIn("async fn outer", hits[-1].message)
+
+    def test_nested_async_functions_and_sibling_blocks(self) -> None:
+        src = """
+        fn launch() {
+            let first = async {
+                async fn inner() {
+                    async { std::thread::sleep(delay); }.await;
+                }
+                spawn_blocking(move || std::fs::read("ok")).await;
+            };
+            let second = async move { std::fs::read("bad"); };
+            std::fs::read("synchronous");
+        }
+        """
+        hits = perf_lint.lint_source("src/file.rs", src)
+        self.assertEqual([f.line for f in hits], [5, 9])
+        self.assertIn("async fn inner", hits[0].message)
+        self.assertIn("async block", hits[1].message)
+
     def test_blocking_io_in_async(self) -> None:
         bad = """
         pub async fn handle(f: std::fs::File) {
             let _ = std::fs::read("a");
-            let _ = f.sync_all();
-            let _ = f.sync_data();
+            let _full = f.sync_all();
+            let _data = f.sync_data();
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
         """
@@ -76,8 +163,8 @@ class TestPerfLintRules(unittest.TestCase):
         pub async fn handle(f: tokio::fs::File) {
             let _h: Option<Arc<std::fs::File>> = None;
             let _p = std::fs::Permissions::from_mode(0o600);
-            let _ = f.sync_all().await;
-            let _ = f.sync_data().await;
+            let _full = f.sync_all().await;
+            let _data = f.sync_data().await;
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::fs::read("a");
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -517,13 +604,16 @@ class TestPerfLintInfrastructure(unittest.TestCase):
             self.assertEqual(payload["error_count"], 1)
             self.assertEqual(payload["findings"][0]["rule"], "vec-front-shift")
 
-            # --list-rules -> exit 0 and lists all 13 rules
+            # --list-rules -> exit 0 and lists every registered rule
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
                 rc = perf_lint.main(["--list-rules", "--json"])
             self.assertEqual(rc, 0)
             rules_json = json.loads(buf_out.getvalue())
-            self.assertEqual(len(rules_json), 13)
+            self.assertEqual(len(rules_json), 14)
+            self.assertCountEqual([r["id"] for r in rules_json], perf_lint.RULES.keys())
+            sync = next(r for r in rules_json if r["id"] == "ignored-durable-write")
+            self.assertEqual((sync["severity"], sync["scope"]), ("WARN", "all-prod"))
 
             # Nonexistent --root or --paths fails closed with exit 2
             buf_out, buf_err = io.StringIO(), io.StringIO()

@@ -51,6 +51,10 @@ redundant_allocation = "deny"
 zero_sized_map_values = "deny"
 format_push_string = "deny"
 format_collect = "deny"
+dbg_macro = "deny"
+todo = "deny"
+large_types_passed_by_value = "deny"
+flat_map_option = "warn"
 
 [package]
 name = "parseable"
