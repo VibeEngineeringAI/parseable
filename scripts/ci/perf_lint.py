@@ -71,7 +71,7 @@ RULES: Dict[str, RuleSpec] = {
             "blocking-io-in-async",
             "ERROR",
             False,
-            "Blocking std::fs / sync_all / sync_data / std::thread::sleep directly inside async fn",
+            "Blocking std::fs / sync_all / sync_data / std::thread::sleep directly inside an async function or block",
         ),
         RuleSpec(
             "vec-front-shift",
@@ -90,6 +90,12 @@ RULES: Dict[str, RuleSpec] = {
             "WARN",
             True,
             "Inline format! inside Err(...) or .ok_or_else(...) in non-#[cold] hot-module function",
+        ),
+        RuleSpec(
+            "ignored-durable-write",
+            "WARN",
+            False,
+            "Directly discarded sync_all or sync_data result",
         ),
         RuleSpec(
             "tokio-sync-lock",
@@ -1297,6 +1303,34 @@ def check_tokio_builder_uncapped(
     return hits
 
 
+def _async_bodies(
+    code: str, delim: Dict[int, int], fns: Sequence[FnSpan]
+) -> Dict[FnSpan, List[Tuple[int, int]]]:
+    """Map each async body to the nested function ranges it should skip."""
+    candidates = [fn for fn in fns if fn.is_async]
+    for match in re.finditer(r"(?<![.\w:#])async\b(?:\s+move\b)?\s*\{", code):
+        start = match.end() - 1
+        if start in delim:
+            candidates.append(
+                FnSpan("", match.start(), start, delim[start], is_async=True, is_cold=False)
+            )
+
+    # Walk the brace nesting once. An enclosing async body already covers
+    # nested blocks, but a nested function has its own offload context.
+    bodies: Dict[FnSpan, List[Tuple[int, int]]] = {}
+    parents: List[FnSpan] = []
+    for body in sorted(candidates, key=lambda span: span.body_start):
+        while parents and parents[-1].body_end < body.body_start:
+            parents.pop()
+        if parents:
+            if not body.name:
+                continue
+            bodies[parents[-1]].append((body.body_start, body.body_end))
+        bodies[body] = []
+        parents.append(body)
+    return bodies
+
+
 def check_blocking_io_in_async(
     code: str, delim: Dict[int, int], fns: Sequence[FnSpan], line_starts: List[int]
 ) -> List[Tuple[int, str]]:
@@ -1328,9 +1362,8 @@ def check_blocking_io_in_async(
         extra_parts.append(rf"(?P<baresleep>(?<![.\w:])(?:{s_alt})\s*\()")
     extra_re = re.compile("|".join(extra_parts)) if extra_parts else None
 
-    for fn in fns:
-        if not fn.is_async:
-            continue
+    for fn, inner_async_ranges in _async_bodies(code, delim, fns).items():
+        context = f"async fn {fn.name}" if fn.name else "async block"
         body = code[fn.body_start : fn.body_end + 1]
         # Exclude only the closure body inside offload calls: spawn_blocking(...),
         # run_blocking(...), block_in_place(...), cpu_pool::*(...)
@@ -1342,16 +1375,6 @@ def check_blocking_io_in_async(
                 offload_ranges.extend(
                     _find_offload_closure_body_spans(code, delim, open_p, close_p)
                 )
-
-        # Avoid double-reporting spans belonging to any inner `async fn`
-        inner_async_ranges = [
-            (other.body_start, other.body_end)
-            for other in fns
-            if other is not fn
-            and other.is_async
-            and fn.body_start < other.body_start
-            and other.body_end < fn.body_end
-        ]
 
         seen_offsets: Set[int] = set()
 
@@ -1381,7 +1404,7 @@ def check_blocking_io_in_async(
                 hits.append(
                     (
                         offset_to_line(line_starts, abs_pos),
-                        f"blocking `{bm.group(0)}` directly in `async fn {fn.name}`; offload via cpu_pool or spawn_blocking",
+                        f"blocking `{bm.group(0)}` directly in `{context}`; offload via cpu_pool or spawn_blocking",
                     )
                 )
             elif bm.group("sync"):
@@ -1392,7 +1415,7 @@ def check_blocking_io_in_async(
                 hits.append(
                     (
                         offset_to_line(line_starts, abs_pos),
-                        f"blocking `{bm.group(0).strip()}` directly in `async fn {fn.name}`; offload via spawn_blocking",
+                        f"blocking `{bm.group(0).strip()}` directly in `{context}`; offload via spawn_blocking",
                     )
                 )
             elif bm.group("sleep"):
@@ -1400,7 +1423,7 @@ def check_blocking_io_in_async(
                 hits.append(
                     (
                         offset_to_line(line_starts, abs_pos),
-                        f"blocking `std::thread::sleep` directly in `async fn {fn.name}`; use tokio::time::sleep or offload",
+                        f"blocking `std::thread::sleep` directly in `{context}`; use tokio::time::sleep or offload",
                     )
                 )
 
@@ -1436,7 +1459,7 @@ def check_blocking_io_in_async(
                     hits.append(
                         (
                             offset_to_line(line_starts, abs_pos),
-                            f"blocking `{em.group(0)}` (imported from std::fs) directly in `async fn {fn.name}`; offload via cpu_pool or spawn_blocking",
+                            f"blocking `{em.group(0)}` (imported from std::fs) directly in `{context}`; offload via cpu_pool or spawn_blocking",
                         )
                     )
                 elif gd.get("fstype"):
@@ -1448,7 +1471,7 @@ def check_blocking_io_in_async(
                     hits.append(
                         (
                             offset_to_line(line_starts, abs_pos),
-                            f"blocking `{em.group(0).rstrip('(').strip()}` (imported from std::fs) directly in `async fn {fn.name}`; offload via cpu_pool or spawn_blocking",
+                            f"blocking `{em.group(0).rstrip('(').strip()}` (imported from std::fs) directly in `{context}`; offload via cpu_pool or spawn_blocking",
                         )
                     )
                 elif gd.get("barefs"):
@@ -1461,7 +1484,7 @@ def check_blocking_io_in_async(
                     hits.append(
                         (
                             offset_to_line(line_starts, abs_pos),
-                            f"blocking `{em.group(0).rstrip('(').strip()}` (imported from std::fs) directly in `async fn {fn.name}`; offload via cpu_pool or spawn_blocking",
+                            f"blocking `{em.group(0).rstrip('(').strip()}` (imported from std::fs) directly in `{context}`; offload via cpu_pool or spawn_blocking",
                         )
                     )
                 elif gd.get("aliassleep") or gd.get("baresleep"):
@@ -1473,10 +1496,31 @@ def check_blocking_io_in_async(
                     hits.append(
                         (
                             offset_to_line(line_starts, abs_pos),
-                            f"blocking `{em.group(0).rstrip('(').strip()}` (imported from std::thread) directly in `async fn {fn.name}`; use tokio::time::sleep or offload",
+                            f"blocking `{em.group(0).rstrip('(').strip()}` (imported from std::thread) directly in `{context}`; use tokio::time::sleep or offload",
                         )
                     )
     return hits
+
+
+# Match simple receivers only. A following ?, error handler or conversion
+# means the result is not directly discarded. Strings and comments are masked.
+_SYNC_CALL = r"(?:[a-zA-Z_]\w*\s*\.\s*)+(sync_all|sync_data)\s*\(\s*\)(?:\s*\.\s*await)?"
+DISCARDED_SYNC = (
+    re.compile(r"\blet\s+_\s*=\s*" + _SYNC_CALL + r"\s*;"),
+    re.compile(
+        r"(?<![.\w:])(?:(?:(?:std|core)\s*::\s*)?mem\s*::\s*)?drop\s*\(\s*"
+        + _SYNC_CALL + r"\s*,?\s*\)"
+    ),
+)
+
+
+def check_ignored_durable_write(code: str, line_starts: List[int]) -> Iterable[Tuple[int, str]]:
+    for pattern in DISCARDED_SYNC:
+        for match in pattern.finditer(code):
+            yield (
+                offset_to_line(line_starts, match.start()),
+                f"Discarded {match.group(1)}() result can hide a persistence failure",
+            )
 
 
 def _collect_deque_vars(region: str) -> Set[str]:
@@ -2052,6 +2096,7 @@ def lint_source(rel_posix: str, src: str) -> List[Finding]:
     add("vec-front-shift", check_vec_front_shift(prod_code, fns, lexed.line_starts))
 
     # WARN rules (all prod)
+    add("ignored-durable-write", check_ignored_durable_write(prod_code, lexed.line_starts))
     add("tokio-sync-lock", check_tokio_sync_lock(prod_code, lexed.line_starts))
     add("spawn-in-loop", check_spawn_in_loop(prod_code, loop_spans, lexed.line_starts))
     add("unbounded-os-thread-stack", check_unbounded_os_thread_stack(prod_code, lexed.line_starts))
