@@ -95,6 +95,8 @@ pub(super) struct Histogram<'a> {
     counts: Option<NumericColumn<'a>>,
     sums: Option<NumericColumn<'a>>,
     has_sum: Option<&'a BooleanArray>,
+    emit_count: bool,
+    emit_sum: bool,
     buckets: bool,
     discovery: bool,
     name: String,
@@ -109,6 +111,8 @@ impl<'a> Histogram<'a> {
             has_sum: batch
                 .column_by_name(SUM)
                 .and_then(|a| a.as_any().downcast_ref()),
+            emit_count: plan.is_none_or(|plan| wants(plan, "_count")),
+            emit_sum: plan.is_none_or(|plan| wants(plan, "_sum")),
             buckets: plan.is_none_or(|plan| wants(plan, "_bucket")),
             discovery: plan.is_none(),
             name: String::new(),
@@ -122,25 +126,33 @@ impl<'a> Histogram<'a> {
         stale: bool,
         mut emit: impl FnMut(&str, Option<String>, Option<f64>) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
-        let total = self
-            .counts
-            .as_ref()
-            .and_then(|c| c.value_at(row))
-            .filter(|v| count(*v));
         self.name.clear();
         self.name.push_str(base);
-        self.name.push_str("_count");
-        emit(&self.name, None, total)?;
-        let sum = self.sums.as_ref().and_then(|c| c.value_at(row));
-        if sum.is_some()
-            || self
-                .has_sum
-                .is_some_and(|a| a.is_valid(row) && a.value(row))
-            || stale
-        {
-            self.name.truncate(base.len());
-            self.name.push_str("_sum");
-            emit(&self.name, None, sum)?;
+        // Buckets still need the total for validation and the +Inf sample.
+        let total = if self.emit_count || self.buckets {
+            self.counts
+                .as_ref()
+                .and_then(|c| c.value_at(row))
+                .filter(|v| count(*v))
+        } else {
+            None
+        };
+        if self.emit_count {
+            self.name.push_str("_count");
+            emit(&self.name, None, total)?;
+        }
+        if self.emit_sum {
+            let sum = self.sums.as_ref().and_then(|c| c.value_at(row));
+            if sum.is_some()
+                || self
+                    .has_sum
+                    .is_some_and(|a| a.is_valid(row) && a.value(row))
+                || stale
+            {
+                self.name.truncate(base.len());
+                self.name.push_str("_sum");
+                emit(&self.name, None, sum)?;
+            }
         }
         if !self.buckets {
             return Ok(());

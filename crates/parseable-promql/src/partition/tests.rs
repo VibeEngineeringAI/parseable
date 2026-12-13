@@ -164,12 +164,14 @@ fn inconsistent_or_impossible_replies_are_terminal() {
         );
     };
     corrupt(|r| r.receipt.output_samples += 1);
+    corrupt(|r| r.receipt.output_series += 1);
     corrupt(|r| r.receipt.scanned = MAX_ROLLING_SAMPLES + 1);
     corrupt(|r| r.receipt.matched += 1);
     corrupt(|r| r.rows[0].1[0].0 += 1);
     corrupt(|r| r.rows[0].1[0].0 = r.receipt.partition.end_ms + 5000);
     corrupt(|r| r.rows[0].1[1].0 = r.rows[0].1[0].0);
     corrupt(|r| r.rows[1].0 = r.rows[0].0.clone());
+    corrupt(|r| r.rows.swap(0, 1));
     corrupt(|r| {
         let mut extra = r.rows[1].clone();
         extra.0.insert("bucket".into(), "zz".into());
@@ -177,6 +179,73 @@ fn inconsistent_or_impossible_replies_are_terminal() {
         r.receipt.output_series += 1;
         r.rows.push(extra);
     });
+}
+
+#[test]
+fn reuses_local_samples_and_preserves_wire_bits_across_partitions() {
+    let query = QueryPlan::parse(QUERY).unwrap();
+    let plan = ScanPlan::new(&query, 20000, 35000, 5000, 2).unwrap();
+    let labels = Labels::from([("bucket".into(), "a".into())]);
+    let receipt = Receipt {
+        partition: plan.parts[1],
+        scanned: 1,
+        matched: 2, // One histogram can contribute several samples.
+        output_series: 1,
+        output_samples: 2,
+    };
+    let samples = vec![
+        Sample {
+            timestamp_ms: 30000,
+            value: f64::NEG_INFINITY,
+        },
+        Sample {
+            timestamp_ms: 35000,
+            value: f64::from_bits(STALE_NAN_BITS),
+        },
+    ];
+    let buffer = samples.as_ptr();
+    let collector = plan
+        .collector()
+        .accept_rows(
+            plan.parts[1],
+            receipt,
+            std::iter::once((labels.clone(), samples)),
+        )
+        .unwrap();
+    assert_eq!(collector.rows[&labels].as_ptr(), buffer);
+
+    let nan = 0x7ff8_0000_0000_1010;
+    let wire = ScanReply {
+        receipt: Receipt {
+            partition: plan.parts[0],
+            scanned: 2,
+            ..receipt
+        },
+        rows: vec![(labels, vec![(20000, (-0.0f64).to_bits()), (25000, nan)])],
+    };
+    let (result, receipts) = collector
+        .accept(0, &wire.encode().unwrap())
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(receipts[1].matched, 2);
+    let QueryValue::Matrix(rows) = result else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]
+            .samples
+            .iter()
+            .map(|s| (s.timestamp_ms, s.value.to_bits()))
+            .collect::<Vec<_>>(),
+        [
+            (20000, (-0.0f64).to_bits()),
+            (25000, nan),
+            (30000, f64::NEG_INFINITY.to_bits()),
+            (35000, STALE_NAN_BITS),
+        ]
+    );
 }
 
 #[test]
@@ -214,6 +283,45 @@ fn output_limits_span_all_replies_and_empty_partitions_must_acknowledge() {
             .finish()
             .is_err()
     );
+}
+
+#[test]
+fn at_series_limit_existing_keys_can_still_receive_later_samples() {
+    let query =
+        QueryPlan::parse(&format!("topk({MAX_SERIES},sum by(bucket)(rate(c[15s])))")).unwrap();
+    let scan = ScanPlan::new(&query, 20000, 30000, 5000, 3).unwrap();
+    let encode = |partition: Partition, ids: std::ops::Range<usize>| {
+        let count = ids.len();
+        ScanReply {
+            receipt: Receipt {
+                partition,
+                scanned: count * 2,
+                matched: count * 2,
+                output_series: count,
+                output_samples: count,
+            },
+            rows: ids
+                .map(|id| {
+                    let labels = Labels::from([("bucket".into(), format!("{id:08}"))]);
+                    (labels, vec![(partition.start_ms, 0)])
+                })
+                .collect(),
+        }
+        .encode()
+        .unwrap()
+    };
+    let full = scan
+        .collector()
+        .accept(0, &encode(scan.parts[0], 0..MAX_SERIES))
+        .unwrap()
+        .accept(1, &encode(scan.parts[1], 0..1))
+        .unwrap();
+    assert_eq!(full.rows.len(), MAX_SERIES);
+    assert_eq!(full.points, MAX_SERIES + 1);
+    assert!(matches!(
+        full.accept(2, &encode(scan.parts[2], MAX_SERIES..MAX_SERIES + 1)),
+        Err(PromqlError::Limit(_))
+    ));
 }
 
 #[test]

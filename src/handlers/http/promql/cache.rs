@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque, btree_map::Entry as RowEntry},
     sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -39,7 +39,7 @@ struct Entry {
     end: i64,
     born: Instant,
     expires: Instant,
-    rows: Arc<Vec<Series>>,
+    rows: Arc<[Series]>,
     bytes: usize,
 }
 
@@ -52,7 +52,7 @@ pub(super) struct RangeReuse {
     end: i64,
     born: Instant,
     expires: Instant,
-    prefix: Option<(i64, Arc<Vec<Series>>)>,
+    prefix: Option<(i64, Arc<[Series]>)>,
 }
 
 impl RangeCache {
@@ -141,7 +141,7 @@ impl RangeReuse {
                 let first = row.samples.partition_point(|p| p.timestamp_ms < self.start);
                 let last = row.samples.partition_point(|p| p.timestamp_ms <= *through);
                 if first < last {
-                    builder.append(&row.labels, &row.samples[first..last])?;
+                    builder.append(row.labels.clone(), row.samples[first..last].to_vec())?;
                 }
             }
         }
@@ -150,7 +150,7 @@ impl RangeReuse {
                 if rows.windows(2).any(|p| p[0].labels >= p[1].labels) {
                     return Err(ApiError::execution("unordered PromQL cache input"));
                 }
-                for row in &rows {
+                for row in rows {
                     if !row.histograms.is_empty()
                         || row.samples.is_empty()
                         || row
@@ -165,7 +165,7 @@ impl RangeReuse {
                     {
                         return Err(ApiError::execution("invalid PromQL cache input"));
                     }
-                    builder.append(&row.labels, &row.samples)?;
+                    builder.append(row.labels, row.samples)?;
                 }
             }
             (None, None) => {}
@@ -206,7 +206,7 @@ impl RangeReuse {
                 end: self.end,
                 born: self.born,
                 expires: self.expires,
-                rows: Arc::new(rows.clone()),
+                rows: Arc::from(rows.as_slice()),
                 bytes,
             };
             if let Ok(mut entries) = CACHE.lock() {
@@ -249,15 +249,18 @@ struct Matrix {
 }
 
 impl Matrix {
-    fn append(&mut self, labels: &Labels, points: &[Sample]) -> Result<(), ApiError> {
-        let sample_bytes = size_of_val(points);
+    fn append(&mut self, labels: Labels, points: Vec<Sample>) -> Result<(), ApiError> {
+        let sample_bytes = size_of_val(points.as_slice());
         self.points += points.len();
         self.output_bytes += sample_bytes;
         self.cache_bytes += sample_bytes;
-        if !self.rows.contains_key(labels) {
-            if self.rows.len() == promql::MAX_SERIES {
+        let at_capacity = self.rows.len() == promql::MAX_SERIES;
+        let entry = self.rows.entry(labels);
+        if let RowEntry::Vacant(slot) = &entry {
+            if at_capacity {
                 return Err(ApiError::execution("cached range exceeds series limit"));
             }
+            let labels = slot.key();
             let label_bytes = labels
                 .iter()
                 .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len())
@@ -269,17 +272,21 @@ impl Matrix {
         if self.points > promql::MAX_OUTPUT_SAMPLES || self.output_bytes > OUTPUT_BYTES {
             return Err(ApiError::execution("cached range exceeds output limit"));
         }
-        if let Some(previous) = self.rows.get_mut(labels) {
-            if previous
-                .last()
-                .zip(points.first())
-                .is_some_and(|(a, b)| a.timestamp_ms >= b.timestamp_ms)
-            {
-                return Err(ApiError::execution("overlapping PromQL cached samples"));
+        match entry {
+            RowEntry::Vacant(slot) => {
+                slot.insert(points);
             }
-            previous.extend_from_slice(points);
-        } else {
-            self.rows.insert(labels.clone(), points.to_vec());
+            RowEntry::Occupied(mut slot) => {
+                let previous = slot.get_mut();
+                if previous
+                    .last()
+                    .zip(points.first())
+                    .is_some_and(|(a, b)| a.timestamp_ms >= b.timestamp_ms)
+                {
+                    return Err(ApiError::execution("overlapping PromQL cached samples"));
+                }
+                previous.extend(points);
+            }
         }
         Ok(())
     }
@@ -328,6 +335,30 @@ mod tests {
                 .collect(),
             histograms: vec![],
         }])
+    }
+
+    #[test]
+    fn fresh_buffers_move_to_output_but_spare_capacity_stays_out_of_cache() {
+        let stream = stream();
+        let times = [1000, 2000];
+        let promql::QueryValue::Matrix(mut fresh) = data(&times) else {
+            panic!()
+        };
+        fresh[0].samples.reserve(4096);
+        let buffer = fresh[0].samples.as_ptr();
+        let result = range(&stream, "a", 1000, 2000, 1000)
+            .finish(Some(promql::QueryValue::Matrix(fresh)))
+            .unwrap();
+        let promql::QueryValue::Matrix(mut rows) = result else {
+            panic!()
+        };
+        assert_eq!(rows[0].samples.as_ptr(), buffer);
+        rows[0].samples[0].value = -1.;
+
+        let hit = range(&stream, "a", 1000, 2000, 1000);
+        let (_, cached) = hit.prefix.as_ref().unwrap();
+        assert_eq!(cached[0].samples.capacity(), times.len());
+        assert_eq!(hit.finish(None).unwrap(), data(&times));
     }
 
     #[test]
@@ -411,7 +442,7 @@ mod tests {
             end: 1,
             born,
             expires: born + MAX_TTL,
-            rows: Arc::new(vec![]),
+            rows: Arc::from([]),
             bytes,
         };
         let mut entries = VecDeque::new();

@@ -4,7 +4,7 @@
 //! group sums, either on one node or after merging all of its series shards.
 //! Input windows may overlap. Output timestamps must never overlap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use serde::{Deserialize, Serialize};
 
@@ -226,11 +226,22 @@ impl Collector<'_> {
         if bytes.len() > MAX_REPLY_BYTES {
             return Err(invalid());
         }
-        let reply: ScanReply = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if reply.receipt.matched > reply.receipt.scanned {
+        let ScanReply { receipt, rows } = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        // A worker must send each key exactly once, in canonical label order.
+        if receipt.matched > receipt.scanned || rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(invalid());
         }
-        self.accept_reply(part, reply)
+        let rows = rows.into_iter().map(|(labels, points)| {
+            let samples = points
+                .into_iter()
+                .map(|(timestamp_ms, bits)| Sample {
+                    timestamp_ms,
+                    value: f64::from_bits(bits),
+                })
+                .collect();
+            (labels, samples)
+        });
+        self.accept_rows(part, receipt, rows)
     }
 
     /// Rank only after all shards of this time partition have been validated.
@@ -247,29 +258,34 @@ impl Collector<'_> {
         let part = self.pending(index)?;
         // A stored histogram can expand to more matched samples than scanned
         // rows. The shard merge independently bounds and verifies both totals.
-        let (data, scanned, matched) =
-            shard::merge_with_counts(plan, part, count, replies, &mut ExecutionBudget::default())?;
-        self.accept_reply(part, ScanReply::new(part, scanned, matched, data)?)
+        let (rows, receipt) =
+            shard::merge_partition(plan, part, count, replies, &mut ExecutionBudget::default())?;
+        // The merge emits float samples in BTreeMap key order. Keep the
+        // sample buffers intact instead of converting to wire tuples and back.
+        self.accept_rows(
+            part,
+            receipt,
+            rows.into_iter().map(|r| (r.labels, r.samples)),
+        )
     }
 
-    fn accept_reply(mut self, expected: Partition, reply: ScanReply) -> Result<Self, PromqlError> {
+    fn accept_rows(
+        mut self,
+        expected: Partition,
+        receipt: Receipt,
+        rows: impl ExactSizeIterator<Item = (Labels, Vec<Sample>)>,
+    ) -> Result<Self, PromqlError> {
         let invalid = || evaluation("invalid or duplicate scan partition");
-        let ScanReply { receipt, rows } = reply;
         if receipt.partition != expected
             || receipt.scanned > MAX_ROLLING_SAMPLES
             || receipt.output_series != rows.len()
-            || (receipt.matched < 2 && !rows.is_empty())
+            || (receipt.matched < 2 && rows.len() != 0)
         {
             return Err(invalid());
         }
         let steps = ((expected.end_ms - expected.start_ms) / expected.step_ms + 1) as usize;
         let mut widths = vec![0usize; steps];
         let before = self.points;
-        // Rolling sums are emitted in canonical label order, even when the
-        // storage batches arrived in reverse order. Reject repeated keys.
-        if rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err(invalid());
-        }
         for (labels, samples) in rows {
             if samples.is_empty() || labels.contains_key("__name__") {
                 return Err(invalid());
@@ -278,15 +294,17 @@ impl Collector<'_> {
             if self.points > MAX_OUTPUT_SAMPLES {
                 return Err(limit("partitioned output sample limit exceeded"));
             }
-            let fresh = !self.rows.contains_key(&labels);
-            if fresh && self.rows.len() >= MAX_SERIES {
+            let at_capacity = self.rows.len() >= MAX_SERIES;
+            let entry = self.rows.entry(labels);
+            let fresh = matches!(entry, Entry::Vacant(_));
+            if fresh && at_capacity {
                 return Err(limit("partitioned output series limit exceeded"));
             }
             self.budget
-                .output(fresh.then_some(&labels), samples.len())?;
-            let row = self.rows.entry(labels).or_default();
+                .output(fresh.then_some(entry.key()), samples.len())?;
             let mut previous = None;
-            for (time, value) in samples {
+            for sample in &samples {
+                let time = sample.timestamp_ms;
                 if time < expected.start_ms
                     || time > expected.end_ms
                     || previous.is_some_and(|last| last >= time)
@@ -299,11 +317,13 @@ impl Collector<'_> {
                 if widths[i] > self.plan.k {
                     return Err(invalid());
                 }
-                row.push(Sample {
-                    timestamp_ms: time,
-                    value: f64::from_bits(value),
-                });
                 previous = Some(time);
+            }
+            match entry {
+                Entry::Vacant(row) => {
+                    row.insert(samples);
+                }
+                Entry::Occupied(mut row) => row.get_mut().extend(samples),
             }
         }
         if self.points - before != receipt.output_samples {

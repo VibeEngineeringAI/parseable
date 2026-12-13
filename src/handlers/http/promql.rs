@@ -1526,9 +1526,19 @@ impl ScanLimits {
     }
 }
 
+fn byte_view_live_data<T: ByteViewType>(arr: &GenericByteViewArray<T>) -> usize {
+    // Without backing buffers every value is inline. A slice can retain
+    // buffers from its parent, so count referenced bytes whenever any exist.
+    if arr.data_buffers().is_empty() {
+        0
+    } else {
+        arr.total_buffer_bytes_used()
+    }
+}
+
 fn byte_view_logical_memory_size<T: ByteViewType>(arr: &GenericByteViewArray<T>) -> usize {
     let live_views = arr.len().saturating_mul(std::mem::size_of::<u128>());
-    let live_data = arr.total_buffer_bytes_used();
+    let live_data = byte_view_live_data(arr);
     let live_nulls = if arr.nulls().is_some() {
         arr.len().div_ceil(8)
     } else {
@@ -1567,7 +1577,7 @@ fn compact_byte_view_array<T: ByteViewType>(
     let backing_capacity: usize = arr.data_buffers().iter().map(Buffer::capacity).sum();
     let views_capacity = arr.views().inner().capacity();
     let nulls_capacity = arr.nulls().map_or(0, |n| n.buffer().capacity());
-    let live_data = arr.total_buffer_bytes_used();
+    let live_data = byte_view_live_data(arr);
     let live_views = arr.len().saturating_mul(std::mem::size_of::<u128>());
     let live_nulls = if arr.nulls().is_some() {
         arr.len().div_ceil(8)
@@ -3054,6 +3064,47 @@ mod tests {
     }
 
     #[test]
+    fn histogram_visits_only_requested_suffixes_and_keeps_stale_sums() {
+        let batch = histogram_batch(2, vec![1.], vec![25, 75]);
+        let visit = |batch: &RecordBatch, query: &str, stale| {
+            let plan = QueryPlan::parse(query).unwrap();
+            let mut names = Vec::new();
+            histogram::Histogram::new(batch, Some(&plan))
+                .visit(0, "duration", stale, |name, _, _| {
+                    names.push(name.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            names
+        };
+        assert_eq!(visit(&batch, "duration_count", false), ["duration_count"]);
+        assert_eq!(visit(&batch, "duration_sum", false), ["duration_sum"]);
+        assert_eq!(
+            visit(&batch, "duration_bucket", false),
+            ["duration_bucket", "duration_bucket"]
+        );
+        assert_eq!(
+            visit(&batch, "duration_sum / duration_count", false),
+            ["duration_count", "duration_sum"]
+        );
+        assert_eq!(
+            visit(&batch, r#"{__name__=~"duration_.+"}"#, false),
+            [
+                "duration_count",
+                "duration_sum",
+                "duration_bucket",
+                "duration_bucket"
+            ]
+        );
+
+        let count_only = batch
+            .project(&[batch.schema_ref().index_of("data_point_count").unwrap()])
+            .unwrap();
+        assert!(visit(&count_only, "duration_sum", false).is_empty());
+        assert_eq!(visit(&count_only, "duration_sum", true), ["duration_sum"]);
+    }
+
+    #[test]
     fn histograms_reject_collisions_delta_and_malformed_buckets() {
         let count = QueryPlan::parse("duration_count").unwrap();
         let buckets = QueryPlan::parse("duration_bucket").unwrap();
@@ -3643,6 +3694,33 @@ mod tests {
             limits.admit(batch)?;
         }
         Ok(batches)
+    }
+
+    #[test]
+    fn inline_views_bill_metadata_and_slices_can_retain_external_data() {
+        let inline = StringViewArray::from(vec![Some("0123456789ab"), None, Some("")]);
+        assert!(inline.data_buffers().is_empty());
+        assert_eq!(
+            byte_view_logical_memory_size(&inline),
+            size_of::<StringViewArray>() + 3 * size_of::<u128>() + 1
+        );
+        let binary = BinaryViewArray::from(vec![b"short".as_slice(), b""]);
+        assert!(binary.data_buffers().is_empty());
+        assert_eq!(
+            byte_view_logical_memory_size(&binary),
+            size_of::<BinaryViewArray>() + 2 * size_of::<u128>()
+        );
+
+        let long = "x".repeat(8192);
+        let mixed = StringViewArray::from(vec!["short", &long]);
+        assert_eq!(byte_view_live_data(&mixed), long.len());
+        let slice = mixed.slice(0, 1);
+        assert!(!slice.data_buffers().is_empty());
+        assert_eq!(byte_view_live_data(&slice), 0);
+        let compact = compact_byte_view_array(&slice).unwrap().unwrap();
+        let compact = compact.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(compact.value(0), "short");
+        assert!(compact.data_buffers().is_empty());
     }
 
     #[test]

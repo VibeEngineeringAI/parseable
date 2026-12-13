@@ -186,7 +186,13 @@ impl Session<'_> {
             .into());
         }
         let mut response = response;
-        let mut body = Vec::new();
+        // Content-Length is only a bounded allocation hint. Enforce the
+        // actual byte limit on every chunk, including for streaming replies.
+        let capacity = response
+            .content_length()
+            .filter(|&n| n <= MAX_REPLY_BYTES as u64)
+            .unwrap_or(0) as usize;
+        let mut body = Vec::with_capacity(capacity);
         while let Some(chunk) = response.chunk().await? {
             if chunk.len() > MAX_REPLY_BYTES - body.len() {
                 return Err("oversized partition reply".into());
@@ -262,10 +268,14 @@ where
     let mut resident = MAX_SCAN_BYTES;
     while let Some((task, result)) = pending.next().await {
         let bytes = result?;
+        let encoded = bytes.len();
         remaining = remaining
-            .checked_sub(bytes.len())
+            .checked_sub(encoded)
             .ok_or("aggregate shard replies exceed 64 MiB")?;
         let reply = ShardReply::decode(&bytes)?;
+        // Keep the encoded charge until the slice completes, but release
+        // the buffer before allocating any merge state.
+        drop(bytes);
         let decoded = reply.resident_bytes();
         resident = resident
             .checked_sub(decoded)
@@ -278,7 +288,7 @@ where
             "scanned":reply.scanned, "matched":reply.matched
         });
         let slice = &mut slices[task.part.index];
-        slice.encoded += bytes.len();
+        slice.encoded += encoded;
         slice.decoded += decoded;
         slice.replies.push(reply);
         if slice.replies.len() == count {
