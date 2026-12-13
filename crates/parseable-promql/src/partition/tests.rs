@@ -128,6 +128,11 @@ proptest! {
 #[test]
 fn validates_request_before_scheduling() {
     let plan = QueryPlan::parse(QUERY).unwrap();
+    let grid = ScanPlan::new(&plan, 0, 1000, 1, 2).unwrap();
+    assert_eq!(grid.task_count(64).unwrap(), MAX_PARTITIONS);
+    for shards in [0, 65, usize::MAX] {
+        assert!(grid.task_count(shards).is_err());
+    }
     for (start, end, step, count) in [
         (0, 10, 0, 1),
         (0, 10, 1, 0),

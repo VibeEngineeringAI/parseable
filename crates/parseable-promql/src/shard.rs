@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Series-sharded rolling rates. Each owner reads the complete time window.
+//! Series-sharded rolling rates. Each owner reads its partition's full history.
 //! Only sparse compensated group sums and series identity receipts cross the wire.
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -163,9 +163,19 @@ pub fn merge(
     plan: &QueryPlan,
     partition: Partition,
     count: usize,
-    mut replies: Vec<ShardReply>,
+    replies: Vec<ShardReply>,
     budget: &mut ExecutionBudget,
 ) -> Result<QueryValue, PromqlError> {
+    merge_with_counts(plan, partition, count, replies, budget).map(|(data, _, _)| data)
+}
+
+pub(crate) fn merge_with_counts(
+    plan: &QueryPlan,
+    partition: Partition,
+    count: usize,
+    mut replies: Vec<ShardReply>,
+    budget: &mut ExecutionBudget,
+) -> Result<(QueryValue, usize, usize), PromqlError> {
     SeriesShard::new(0, count)?;
     let invalid = || evaluation("missing, duplicate or invalid series shard reply");
     if replies.len() != count {
@@ -302,7 +312,7 @@ pub fn merge(
         }
     }
     rows.retain(|r| !r.samples.is_empty());
-    Ok(QueryValue::Matrix(rows))
+    Ok((QueryValue::Matrix(rows), scanned, matched))
 }
 
 #[cfg(test)]

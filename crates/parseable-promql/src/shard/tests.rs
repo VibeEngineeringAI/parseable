@@ -41,10 +41,13 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 96, rng_seed: RngSeed::Fixed(0x51a2de26), ..ProptestConfig::default() })]
     #[test]
     fn sparse_series_delivery_simulation(events in prop::collection::vec(any::<u8>(), 1..128),
-        schedule in crate::delivery_test::schedule(9)) {
-        let plan = QueryPlan::parse(QUERY).unwrap();
-        let grid = ScanPlan::new(&plan, 8000, 63001, 2000, 1).unwrap();
-        let part = grid.partitions()[0];
+        schedule in crate::delivery_test::schedule(9),
+        times in 1..=5usize,
+        step in prop_oneof![Just(2000i64), Just(8000), Just(12000)],
+        offset in prop_oneof![Just(""), Just(" offset 4s"), Just(" offset -4s")],
+    ) {
+        let plan = QueryPlan::parse(&QUERY.replace("[8s]", &format!("[8s]{offset}"))).unwrap();
+        let grid = ScanPlan::new(&plan, 8000, 63001, step, times).unwrap();
         let mut data = vec![];
         for id in 0..16 {
             let mut samples = vec![];
@@ -59,19 +62,26 @@ proptest! {
             data.push(Series{labels, samples,histograms: vec![]});
         }
         let count = schedule.nodes();
-        let packets: Vec<_> = (0..count).map(|i| node(&plan, part, SeriesShard::new(i,count).unwrap(), &data).unwrap()).collect();
+        let packets: Vec<Vec<_>> = grid.partitions().iter().map(|&part| {
+            (0..count).map(|i| node(&plan, part, SeriesShard::new(i,count).unwrap(), &data).unwrap()).collect()
+        }).collect();
         let deliver = |inject| -> Result<_,PromqlError> {
-            let mut replies = vec![];
-            for (index,bytes) in schedule.deliveries(&packets,inject) {
-                let reply = ShardReply::decode(bytes)?;
-                if reply.shard != SeriesShard::new(index,count)? {
-                    return Err(evaluation("misrouted series shard"));
+            let mut collector = grid.collector();
+            // A fault in the final delivery must invalidate earlier slices too.
+            for (time, packets) in packets.iter().enumerate().rev() {
+                let mut replies = vec![];
+                for (index,bytes) in schedule.deliveries(packets,inject && time == 0) {
+                    let reply = ShardReply::decode(bytes)?;
+                    if reply.shard != SeriesShard::new(index,count)? {
+                        return Err(evaluation("misrouted series shard"));
+                    }
+                    replies.push(reply);
                 }
-                replies.push(reply);
+                collector = collector.accept_shards(&plan, time, count, replies)?;
             }
-            merge(&plan,part,count,replies,&mut ExecutionBudget::default())
+            Ok(collector.finish()?.0)
         };
-        prop_assert_eq!(deliver(false).unwrap(),evaluate_range(&plan,&data,8000,63001,2000).unwrap());
+        prop_assert_eq!(deliver(false).unwrap(),evaluate_range(&plan,&data,8000,63001,step).unwrap());
         prop_assert!(deliver(true).is_err());
     }
 }
@@ -158,14 +168,16 @@ fn left_open_windows_need_two_live_samples_and_preserve_absent_steps() {
                 ShardReply::decode(&node(&plan, part, shard, &data).unwrap()).unwrap()
             })
             .collect();
-        let matrix = merge(&plan, part, 3, replies, &mut ExecutionBudget::default()).unwrap();
-        let bytes = crate::partition::ScanReply::new(part, 5, 5, matrix)
-            .unwrap()
-            .encode()
+        collector = collector
+            .accept_shards(&plan, part.index, 3, replies)
             .unwrap();
-        collector = collector.accept(part.index, &bytes).unwrap();
     }
-    let actual = collector.finish().unwrap().0;
+    let (actual, receipts) = collector.finish().unwrap();
+    // The sample at 12s is read in both partitions.
+    assert_eq!(
+        receipts.iter().map(|r| r.scanned).collect::<Vec<_>>(),
+        [3, 2]
+    );
     assert_eq!(
         actual,
         evaluate_range(&plan, &data, 8000, 20000, 4000).unwrap()
@@ -180,9 +192,8 @@ fn left_open_windows_need_two_live_samples_and_preserve_absent_steps() {
 #[test]
 fn rejects_invalid_receipt_counts_bounds_and_partial_ordinals() {
     let plan = QueryPlan::parse(QUERY).unwrap();
-    let part = ScanPlan::new(&plan, 8000, 12000, 2000, 1)
-        .unwrap()
-        .partitions()[0];
+    let grid = ScanPlan::new(&plan, 8000, 12000, 2000, 1).unwrap();
+    let part = grid.partitions()[0];
     let shard = SeriesShard::new(0, 1).unwrap();
     let create = |part, scanned, matched| {
         let labels = Labels::from([("__name__".into(), "c".into())]);
@@ -222,7 +233,15 @@ fn rejects_invalid_receipt_counts_bounds_and_partial_ordinals() {
         )
         .is_err()
     );
-    let mut reply = create(part, 1, 2).unwrap(); // One stored histogram can expand to several samples.
+    // One stored histogram can expand to several samples.
+    let (_, receipts) = grid
+        .collector()
+        .accept_shards(&plan, 0, 1, vec![create(part, 1, 2).unwrap()])
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!((receipts[0].scanned, receipts[0].matched), (1, 2));
+    let mut reply = create(part, 1, 2).unwrap();
     reply.rows[0].0.insert("host".into(), "unexpected".into());
     assert!(merge(&plan, part, 1, vec![reply], &mut ExecutionBudget::default()).is_err());
     let mut reply = create(part, 1, 2).unwrap();
