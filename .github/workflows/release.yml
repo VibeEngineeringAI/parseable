@@ -43,8 +43,6 @@ concurrency:
 env:
   NEXT_ASSETS_PATH: ${{ github.workspace }}/frontend/dist
   RELEASE_PROFILE: ${{ inputs.build-profile || 'release-lto' }}
-  FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
-  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
 
 jobs:
   build-frontend:
@@ -186,10 +184,13 @@ jobs:
           components: ${{ inputs.pgo && 'llvm-tools-preview' || '' }}
 
       - name: Install pinned VibeSWE/forge and lld
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
           sudo apt-get update && sudo apt-get install -y lld
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 
@@ -348,9 +349,12 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install pinned VibeSWE/forge
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 
@@ -472,10 +476,13 @@ jobs:
           components: ${{ inputs.pgo && 'llvm-tools-preview' || '' }}
 
       - name: Install pinned VibeSWE/forge and lld
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
           sudo apt-get install -y lld
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 
@@ -590,9 +597,12 @@ jobs:
           targets: aarch64-apple-darwin
 
       - name: Install pinned VibeSWE/forge
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 

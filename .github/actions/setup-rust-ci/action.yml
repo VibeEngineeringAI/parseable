@@ -32,6 +32,14 @@ inputs:
     description: Install pinned VibeSWE/forge and restore its content-addressed build store.
     required: false
     default: 'false'
+  forge-source:
+    description: Forge release source ('fork' for VibeSWE/forge or 'upstream' for rustc-forge).
+    required: false
+    default: 'fork'
+  forge-version:
+    description: Optional pinned Forge release tag override.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -65,11 +73,19 @@ runs:
       if: inputs.use-forge == 'true' && runner.os != 'Windows'
       shell: bash
       env:
-        FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
-        FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
+        FORGE_SOURCE: ${{ inputs.forge-source }}
+        FORGE_VERSION: ${{ inputs.forge-version }}
       run: |
+        forge_source="${FORGE_SOURCE:-fork}"
+        if [ -n "${FORGE_VERSION:-}" ]; then
+          forge_version="$FORGE_VERSION"
+        elif [ "$forge_source" = "fork" ]; then
+          forge_version="v0.2.3-rk2"
+        else
+          forge_version="v0.2.3"
+        fi
         host=$(rustc -vV | sed -n 's/^host: //p')
-        FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+        FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$forge_version" "$host" "$forge_source"
         echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
         echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
         echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
