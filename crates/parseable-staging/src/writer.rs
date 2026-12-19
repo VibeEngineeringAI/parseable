@@ -425,7 +425,7 @@ impl Drop for DeferredDrop {
         }
         if let Some(thread) = DROP_THREAD.as_ref()
             && DEFERRED_DROP_BYTES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
                     queued
                         .checked_add(self.bytes)
                         .filter(|&total| total <= MAX_DEFERRED_DROP_BYTES)

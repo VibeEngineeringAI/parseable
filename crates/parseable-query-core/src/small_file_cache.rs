@@ -303,7 +303,7 @@ impl CachedBody {
         let mut delta = 0usize;
         let _ = self
             .metadata_charged
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
                 if total_meta > prev {
                     delta = total_meta - prev;
                     Some(total_meta)
@@ -2241,7 +2241,7 @@ impl ViewCapacity {
     /// Takes `bytes` if they fit under the limit, and nothing otherwise.
     fn try_reserve(&self, bytes: usize) -> bool {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|total| *total <= self.limit)
             })
             .is_ok()
@@ -2254,6 +2254,8 @@ impl ViewCapacity {
 
 /// Gives a view's reservation back when dropped, also while unwinding.
 struct Reserved(&'static ViewCapacity, usize);
+const _: () = assert!(std::mem::size_of::<Reserved>() <= 16);
+const _: () = assert!(std::mem::size_of::<ViewCapacity>() <= 16);
 impl Drop for Reserved {
     fn drop(&mut self) {
         self.0.release(self.1);

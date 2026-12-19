@@ -22,19 +22,31 @@ COPY frontend/ ./
 RUN npm run build
 
 # build stage
-FROM rust:1.96.0-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 LABEL org.opencontainers.image.title="Parseable"
 LABEL maintainer="Parseable Team <hi@parseable.io>"
 LABEL org.opencontainers.image.vendor="Parseable Inc"
 LABEL org.opencontainers.image.licenses="AGPL-3.0"
 
+RUN apt-get update && \
+    apt-get install --no-install-recommends -y lld && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /parseable
 COPY . .
 COPY --from=frontend /frontend/dist /parseable/frontend/dist
 ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
 ARG PARSEABLE_TARGET_CPU=portable
+ARG PARSEABLE_BUILD_TOOL=forge
+ARG FORGE_SOURCE=fork
+ARG FORGE_VERSION=v0.2.3-rk2
 ARG VERGEN_GIT_SHA
+RUN if [ "$PARSEABLE_BUILD_TOOL" = "forge" ]; then \
+        host=$(rustc --print host-tuple); \
+        FORGE_HOME=/opt/forge ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"; \
+    fi
+ENV FORGE_HOME=/opt/forge
 RUN ./scripts/build-release.sh
 
 # final stage

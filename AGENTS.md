@@ -1,25 +1,29 @@
-# Parseable Engineering Rules
+# Parseable Engineering Rules (CI-enforced via `scripts/ci/{dep,perf,doc}_lint.py`)
 
-## Guardrails
-- **Hot modules** (dirs and root `.rs` files): `crates/parseable-otel/src/`, `crates/parseable-json/src/`, `crates/parseable-staging/src/`, `crates/parseable-event-format/src/`, `crates/parseable-connectors/src/kafka/`, `crates/parseable-query-core/src/`, `src/event/`, `src/parseable/streams/`, `src/query/`, `src/storage/`, `src/metastore/`, `src/connectors/kafka/` (plus `src/parseable/streams.rs`, etc.).
-- **Lint suppressions**: `// PERF-ALLOW(<rule>): <non-empty reason>` on the finding line or immediately preceding line (`scripts/ci/perf_lint.py`).
-- **Perf PR reporting**: always report all 4 together: `p50`, `p99`, peak RSS (`VmHWM`), and alloc bytes.
-- **No markdown sprawl**: do not add or edit `.md` files other than root `AGENTS.md` and `README.md` (enforced by `scripts/ci/doc_lint.py`).
-- **Review discipline**: after any fixup commit touching P0/P1 storage, staging, metastore, auth, or parser logic, perform a final full-diff re-check.
+## 1. Guardrails & Boundaries
+- **No markdown sprawl (`doc_lint.py`)**: only root `AGENTS.md` (`<= 80` lines) and root `README.md` may be added or edited; express contracts in Rust types, `const` asserts, tests, and `///` doc-comments.
+- **Hot crates (`opt-level = 3`)**: `parseable`, `parseable-event-format`, `parseable-json`, `parseable-otel`, `parseable-promql`, `parseable-query-core`, `parseable-staging`. All other workspace crates and cold deps default to `opt-level = "z"` in `[profile.release]` (`dep_lint.py` enforces 3-way parity with `Cargo.toml`). Keep `panic = "unwind"` (`catch_unwind` is used in worker/metastore paths).
+- **Tier DAG (`dep_lint.py`)**: Tier-0 (`parseable-common`) has zero async/Arrow/JSON deps; Tier-1A (`parseable-{json,otel,event-format,staging,promql}`) stays zero-Tokio/zero-DataFusion/zero-tonic (`opentelemetry-proto` uses `gen-tonic-messages`, `parquet` stays optional in `parseable-staging`); `parseable-connectors` stays opt-in (`kafka` feature); `parseable-test-util` stays dev-only; every workspace crate inherits `[lints] workspace = true`.
+- **Lint suppressions**: `// PERF-ALLOW(<rule>): <non-empty reason>` (or `// BCE: <reason>` for `clippy::indexing_slicing`) on the finding or immediately preceding line (`perf_lint.py` ratchets regressions via `scripts/ci/perf_lint_baseline.json`).
+- **Build toolchain**: use `./dev` (`VibeSWE/forge v0.2.3-rk2`, Rust `1.100.1`, `--no-llvm-fallback`) for local builds/tests and `./dev release [mixed|z]` for Forge native PGO; `PARSEABLE_DEV_TOOL=cargo` selects LLVM control builds.
+- **Perf PR reporting**: always report `p50`, `p99`, peak RSS (`VmHWM`), alloc bytes, and stripped binary size together. Re-check full diff after fixups touching storage, staging, metastore, auth, or parser logic.
 
-## Templates *(illustrative placeholder types; real repo helpers noted in backticks)*
+## 2. Performance Templates *(real helpers noted in backticks)*
 
-### 1. Hoisted Bounds / `chunks_exact` (SIMD-friendly, zero inner bounds checks)
+### (1) Hoisted-Bounds `as_chunks` / `chunks_exact` (0 inner BCE, single LE load)
 ```rust
-pub fn sum_masked(dst: &mut [u64], src: &[u64]) {
-    let n = dst.len().min(src.len());
-    let (mut dc, sc) = (dst[..n].chunks_exact_mut(4), src[..n].chunks_exact(4));
-    for (d, s) in (&mut dc).zip(sc.clone()) { for i in 0..4 { d[i] = d[i].wrapping_add(s[i]); } }
-    for (d, s) in dc.into_remainder().iter_mut().zip(sc.remainder()) { *d = d.wrapping_add(*s); }
+pub fn scan_u64_le(buf: &[u8]) -> Option<usize> {
+    let (chunks, rem) = buf.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk); // single movq in Forge & LLVM, 0 BCE
+        let m = ((w.wrapping_sub(0x2020_2020_2020_2020)) & !w) & 0x8080_8080_8080_8080;
+        if m != 0 { return Some(idx * 8 + (m.trailing_zeros() >> 3) as usize); }
+    }
+    rem.iter().position(|&b| b < 0x20).map(|k| chunks.len() * 8 + k)
 }
 ```
 
-### 2. Cold Error Constructor + Boxed Error (small `Result` across `.await`)
+### (2) `#[cold] #[inline(never)]` + Boxed Error + Compile-Time `size_of` Guards
 ```rust
 #[derive(Debug)] pub struct RichError { pub code: u16, pub msg: String, pub ctx: String }
 #[derive(Debug)] pub enum ParseErr { Rich(Box<RichError>) }
@@ -27,15 +31,11 @@ pub fn sum_masked(dst: &mut [u64], src: &[u64]) {
 pub fn err_invalid(code: u16, msg: impl Into<String>, ctx: impl Into<String>) -> ParseErr {
     ParseErr::Rich(Box::new(RichError { code, msg: msg.into(), ctx: ctx.into() }))
 }
-```
-
-### 3. Compile-Time Size Ceiling (hot structs, cache entries, errors)
-```rust
 const _: () = assert!(std::mem::size_of::<ParseErr>() <= 16);
 const _: () = assert!(std::mem::size_of::<CacheEntry>() <= 64);
 ```
 
-### 4. Capacity-Capped `ScratchBuf` + Detached `Bytes`
+### (3) Capacity-Capped `ScratchBuf` & Detached `Bytes`
 ```rust
 const MAX_SCRATCH: usize = 64 * 1024;
 pub struct ScratchBuf(Vec<u8>);
@@ -49,7 +49,7 @@ pub fn detach_slice(buf: &bytes::Bytes, r: std::ops::Range<usize>) -> bytes::Byt
 }
 ```
 
-### 5. Offload Blocking/CPU Work Off Tokio (`crate::utils::cpu_pool`)
+### (4) Offload Blocking/CPU Work Off Tokio (`crate::utils::cpu_pool`)
 ```rust
 pub async fn parse_off_worker(raw: bytes::Bytes) -> Result<Parsed, IngestErr> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -59,19 +59,13 @@ pub async fn parse_off_worker(raw: bytes::Bytes) -> Result<Parsed, IngestErr> {
 }
 ```
 
-### 6. Deterministic Perf & Safety Tests
+### (5) Deterministic Alloc, Scaling, and Untrusted-Parser Tests (`parseable-test-util`)
 ```rust
 #[test]
 fn hot_path_alloc_and_scaling() {
     let (_, a) = crate::test_alloc::measure(|| run_hot_op(&input));
     assert!(a.peak <= 4096 && a.retained == 0, "alloc regression: {a:?}");
-    let (c_small, c_large) = (count_ops(100), count_ops(2000)); // catch O(N^2) (20x => <60x, not 400x)
+    let (c_small, c_large) = (count_ops(100), count_ops(2000));
     assert!(c_large <= c_small * 60, "quadratic scaling: {c_small} -> {c_large}");
-    assert!(cache.resident_bytes() <= cache.budget_bytes(), "cache byte budget exceeded");
-}
-proptest::proptest! {
-    #[test] fn untrusted_parser_never_panics(raw in proptest::collection::vec(0u8..=255, 0..4096)) {
-        let _ = parse_untrusted(&raw);
-    }
 }
 ```

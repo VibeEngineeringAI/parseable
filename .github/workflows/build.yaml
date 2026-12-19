@@ -95,11 +95,23 @@ jobs:
         with:
           tool: mold
 
-      - name: Install GCC 11 on Linux
+      - name: Install pinned VibeSWE/forge
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+        run: |
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
+
+      - name: Install GCC 11 and lld on Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-11 g++-11
+          sudo apt-get install -y gcc-11 g++-11 lld
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -203,6 +215,17 @@ jobs:
         with:
           tool: mold
 
+      - name: Install pinned VibeSWE/forge
+        shell: bash
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+        run: |
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
@@ -290,6 +313,17 @@ jobs:
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
+      - name: Install pinned VibeSWE/forge
+        shell: bash
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+        run: |
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2

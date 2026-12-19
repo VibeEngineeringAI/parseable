@@ -369,10 +369,11 @@ pub fn insert_attributes(map: &mut Map<String, Value>, attributes: &[KeyValue]) 
 }
 
 pub fn convert_epoch_nano_to_timestamp(epoch_ns: i64) -> String {
-    if epoch_ns == 0 {
-        return chrono::Utc::now().format(TIMESTAMP_FORMAT).to_string();
-    }
-    let timestamp = DateTime::from_timestamp_nanos(epoch_ns).naive_utc();
+    let timestamp = if epoch_ns == 0 {
+        chrono::Utc::now().naive_utc()
+    } else {
+        DateTime::from_timestamp_nanos(epoch_ns).naive_utc()
+    };
     // The strftime machinery costs about 200 ns per call; writing the same
     // fields of the already-converted timestamp costs a couple of ns. `%Y`
     // needs a sign outside 0..=9999 (which an i64 of nanoseconds cannot reach),

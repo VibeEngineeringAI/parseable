@@ -23,10 +23,11 @@ exclude = [
 version = "3.2.5"
 authors = ["Parseable Team <hi@parseable.com>"]
 edition = "2024"
-rust-version = "1.94.0"
+rust-version = "1.100.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
 
 # Thresholds and disallowed methods are in clippy.toml. `needless_collect` is
 # left off: most of its hits here are false positives (collecting into a
@@ -35,6 +36,7 @@ unsafe_op_in_unsafe_fn = "deny"
 perf = { level = "deny", priority = -1 }
 large_futures = "deny"
 large_stack_arrays = "deny"
+await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 mutex_atomic = "deny"
 mutex_integer = "deny"
@@ -51,6 +53,10 @@ redundant_allocation = "deny"
 zero_sized_map_values = "deny"
 format_push_string = "deny"
 format_collect = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+vec_init_then_push = "deny"
+let_underscore_future = "deny"
 dbg_macro = "deny"
 todo = "deny"
 large_types_passed_by_value = "deny"
@@ -207,7 +213,6 @@ chrono = "0.4"
 chrono-tz = "0.10"
 chrono-humanize = "0.2"
 humantime = "2.1.0"
-humantime-serde = "1.1"
 
 # File System and I/O
 fs_extra = "1.3"
@@ -367,15 +372,203 @@ opt-level = 2
 [profile.dev.package.regex-automata]
 opt-level = 2
 
-[profile.release-lto]
-inherits = "release"
+# Compact `opt-level = "z"` default for cold crates and cold dependencies, with
+# explicit `opt-level = 3` overrides for hot data-plane crates and CPU-hot
+# third-party engines. Keeps `panic = "unwind"` because Parseable relies on
+# `std::panic::catch_unwind` in worker pools, storage, and metastore code.
+# Parity with `scripts/ci/dep_lint.py` and `AGENTS.md` is CI-enforced.
+[profile.release]
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
+strip = "symbols"
 
-# Experimental faster release build; release-lto stays the production profile.
+# Hot workspace crates (`dep_lint.py` enforces parity with `AGENTS.md`).
+[profile.release.package.parseable]
+opt-level = 3
+
+[profile.release.package.parseable-json]
+opt-level = 3
+
+[profile.release.package.parseable-otel]
+opt-level = 3
+
+[profile.release.package.parseable-event-format]
+opt-level = 3
+
+[profile.release.package.parseable-staging]
+opt-level = 3
+
+[profile.release.package.parseable-query-core]
+opt-level = 3
+
+[profile.release.package.parseable-promql]
+opt-level = 3
+
+# CPU-hot third-party Arrow / Parquet / DataFusion physical execution engines.
+[profile.release.package.arrow-array]
+opt-level = 3
+
+[profile.release.package.arrow-buffer]
+opt-level = 3
+
+[profile.release.package.arrow-cast]
+opt-level = 3
+
+[profile.release.package.arrow-data]
+opt-level = 3
+
+[profile.release.package.arrow-ipc]
+opt-level = 3
+
+[profile.release.package.arrow-json]
+opt-level = 3
+
+[profile.release.package.arrow-ord]
+opt-level = 3
+
+[profile.release.package.arrow-row]
+opt-level = 3
+
+[profile.release.package.arrow-schema]
+opt-level = 3
+
+[profile.release.package.arrow-select]
+opt-level = 3
+
+[profile.release.package.arrow-string]
+opt-level = 3
+
+[profile.release.package.parquet]
+opt-level = 3
+
+[profile.release.package.datafusion-physical-expr]
+opt-level = 3
+
+[profile.release.package.datafusion-physical-expr-common]
+opt-level = 3
+
+[profile.release.package.datafusion-physical-plan]
+opt-level = 3
+
+[profile.release.package.datafusion-functions]
+opt-level = 3
+
+[profile.release.package.datafusion-functions-aggregate]
+opt-level = 3
+
+[profile.release.package.datafusion-functions-aggregate-common]
+opt-level = 3
+
+# CPU-hot third-party compression, hashing, JSON/protobuf, SIMD, TLS, and HTTP.
+[profile.release.package.zstd]
+opt-level = 3
+
+[profile.release.package.zstd-safe]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.lz4_flex]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.brotli]
+opt-level = 3
+
+[profile.release.package.brotli-decompressor]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simdutf8]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.xxhash-rust]
+opt-level = 3
+
+[profile.release.package.rustc-hash]
+opt-level = 3
+
+[profile.release.package.hashbrown]
+opt-level = 3
+
+[profile.release.package.indexmap]
+opt-level = 3
+
+[profile.release.package.zmij]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.prost]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.h2]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
+[profile.release.package.httparse]
+opt-level = 3
+
+[profile.release.package.actix-http]
+opt-level = 3
+
+[profile.release.package.actix-web]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.chrono]
+opt-level = 3
+
+# Production release profile (inherits `[profile.release]` fat LTO + hot/cold split).
+[profile.release-lto]
+inherits = "release"
+
+# Faster thin-LTO release profile for intermediate gates and rapid benchmarks.
 [profile.release-thin-lto]
 inherits = "release"
 lto = "thin"
+codegen-units = 16
+
+# PGO build profile: keeps symbols during link so LLVM/Forge PGO and post-link
+# tools can inspect them before stripping.
+[profile.release-pgo]
+inherits = "release"
+strip = false
 
 [[example]]
 name = "otlp_stage"

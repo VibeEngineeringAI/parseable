@@ -1554,10 +1554,7 @@ impl AsciiNeedle {
             }
             pos += 8;
         }
-        if pos < n_starts && check_chunk(n_starts - 8) {
-            return true;
-        }
-        false
+        pos < n_starts && check_chunk(n_starts - 8)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1606,10 +1603,7 @@ impl AsciiNeedle {
             }
             pos += 16;
         }
-        if pos < n_starts && check_chunk(n_starts - 16) {
-            return true;
-        }
-        false
+        pos < n_starts && check_chunk(n_starts - 16)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1664,10 +1658,7 @@ impl AsciiNeedle {
             }
             pos += 32;
         }
-        if pos < n_starts && check_chunk(n_starts - 32) {
-            return true;
-        }
-        false
+        pos < n_starts && check_chunk(n_starts - 32)
     }
 }
 
@@ -1782,10 +1773,7 @@ fn contains_single_byte_swar(haystack: &[u8], mask: u8, target: u8) -> bool {
         }
         pos += 8;
     }
-    if pos < len && check_chunk(len - 8) {
-        return true;
-    }
-    false
+    pos < len && check_chunk(len - 8)
 }
 
 #[cfg(target_arch = "x86_64")]

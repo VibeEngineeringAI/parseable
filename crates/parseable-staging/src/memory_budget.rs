@@ -100,7 +100,7 @@ impl StagingMemoryBudget {
         }
         let _ = self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 Some(used.saturating_add(bytes))
             });
     }
@@ -112,7 +112,7 @@ impl StagingMemoryBudget {
         }
         let _ = self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 Some(used.saturating_sub(bytes))
             });
     }
@@ -133,7 +133,7 @@ impl StagingMemoryBudget {
         let resume = limit / 100 * RESUME_PERCENT + limit % 100 * RESUME_PERCENT / 100;
         let reserved = self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 let after = used.checked_add(incoming)?;
                 if after > limit {
                     return None;

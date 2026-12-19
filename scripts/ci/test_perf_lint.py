@@ -610,7 +610,7 @@ class TestPerfLintInfrastructure(unittest.TestCase):
                 rc = perf_lint.main(["--list-rules", "--json"])
             self.assertEqual(rc, 0)
             rules_json = json.loads(buf_out.getvalue())
-            self.assertEqual(len(rules_json), 14)
+            self.assertEqual(len(rules_json), len(perf_lint.RULES))
             self.assertCountEqual([r["id"] for r in rules_json], perf_lint.RULES.keys())
             sync = next(r for r in rules_json if r["id"] == "ignored-durable-write")
             self.assertEqual((sync["severity"], sync["scope"]), ("WARN", "all-prod"))
@@ -792,6 +792,59 @@ class TestPerfLintInfrastructure(unittest.TestCase):
                 ("vec-front-shift", 37),
             ],
         )
+
+    def test_rustkube_ported_rules_and_ratchet(self) -> None:
+        src = """
+        #[allow(clippy::indexing_slicing)]
+        pub fn bad_index(a: &[u8], b: &[u8]) -> u8 {
+            let mut s = 0u8;
+            for i in 0..a.len() {
+                s = s.wrapping_add(a[i]).wrapping_add(b[i]);
+            }
+            s
+        }
+
+        // BCE: checked length above
+        #[allow(clippy::indexing_slicing)]
+        pub fn ok_index(a: &[u8]) -> u8 {
+            a[0]
+        }
+
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
+        }
+
+        #[allow(clippy::large_enum_variant)]
+        pub enum BigEnum {
+            Small(u8),
+            Big([u8; 256]),
+        }
+
+        pub fn hot_dyn_and_arc(items: &[&dyn std::fmt::Display], shared: &std::sync::Arc<u8>, f: &std::fs::File) {
+            for item in items {
+                let _d: &dyn std::fmt::Display = *item;
+                let _c = std::sync::Arc::clone(shared);
+                let _ = f.sync_data();
+            }
+        }
+        """
+        findings = perf_lint.lint_source("crates/parseable-json/src/sample.rs", src)
+        rules = [f.rule for f in findings]
+        self.assertIn("unjustified-indexing-allow", rules)
+        self.assertIn("unhoisted-multi-index-loop", rules)
+        self.assertIn("unbounded-tls-scratch", rules)
+        self.assertIn("large-enum-allow-without-size-assert", rules)
+        self.assertIn("dyn-in-hot-loop", rules)
+        self.assertIn("arc-clone-in-loop", rules)
+        self.assertIn("durable-write-in-loop", rules)
+        self.assertEqual(rules.count("unjustified-indexing-allow"), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = root / "baseline.json"
+            baseline.write_text(json.dumps({"warn_baseline": {"parseable-json": {"dyn-in-hot-loop": 0}}}), encoding="utf-8")
+            regs, _ = perf_lint.check_ratchet_baseline(findings, baseline)
+            self.assertTrue(any("dyn-in-hot-loop" in r for r in regs))
 
 
 if __name__ == "__main__":

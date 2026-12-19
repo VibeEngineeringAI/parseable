@@ -227,6 +227,8 @@ pub enum PromqlError {
     Evaluation(String),
 }
 
+const _: () = assert!(std::mem::size_of::<PromqlError>() <= 32);
+
 #[derive(Debug)]
 pub struct QueryPlan {
     // The AST stays at a stable address when the plan moves into a worker.

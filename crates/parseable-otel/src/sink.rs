@@ -730,6 +730,9 @@ pub enum MetricChunkRow {
     Json(Value),
 }
 
+// Compile-time ceiling for large_enum_variant allowance.
+const _: () = assert!(std::mem::size_of::<MetricChunkRow>() <= 512);
+
 #[allow(dead_code)]
 impl MetricChunkRow {
     pub fn into_json(self) -> Value {
@@ -925,6 +928,9 @@ pub enum TraceRow {
     Link(ScalarSpanLink),
     Json(Value),
 }
+
+// Compile-time ceiling for large_enum_variant allowance.
+const _: () = assert!(std::mem::size_of::<TraceRow>() <= 512);
 
 #[allow(dead_code)]
 impl TraceRow {
@@ -1551,6 +1557,7 @@ impl<'a> Columns<'a> {
 
     /// Resolves `key` strictly against the known stream schema (never dynamically
     /// creating columns for unseen keys) and pads sparse gaps with nulls.
+    #[inline]
     fn at(&mut self, key: &'a str, row: usize) -> Option<(&mut ColumnBuilder, u64)> {
         use std::collections::hash_map::Entry;
         let (_, column, key_len) = match self.columns.entry(key) {

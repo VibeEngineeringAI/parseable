@@ -73,8 +73,12 @@ def _normalize_repo_path(path: str) -> str:
     return p
 
 
+MAX_AGENTS_MD_LINES: int = 80
+
+
 def _is_markdown_path(path: str) -> bool:
-    return path.lower().endswith(".md")
+    lower = path.lower()
+    return lower.endswith(".md") or lower.endswith(".markdown")
 
 
 def _parse_name_status_z(raw: bytes) -> List[Tuple[str, str]]:
@@ -182,6 +186,16 @@ def check_repo(
             violations_by_path.setdefault(path, "??")
 
     violations = sorted((status, path) for path, status in violations_by_path.items())
+    agents_path = repo / "AGENTS.md"
+    if agents_path.is_file():
+        line_count = len(agents_path.read_text(encoding="utf-8", errors="replace").splitlines())
+        if line_count > MAX_AGENTS_MD_LINES:
+            violations.append(
+                (
+                    "LEN",
+                    f"AGENTS.md ({line_count} lines > {MAX_AGENTS_MD_LINES} line budget)",
+                )
+            )
     return resolved_base, violations
 
 
