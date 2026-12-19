@@ -194,6 +194,10 @@ pub enum JsonFlattenError {
     BytesPerRequestLimitExceeded(usize),
 }
 
+// Compile-time size ceiling so error-type growth is caught immediately.
+const _: () = assert!(std::mem::size_of::<JsonFlattenError>() <= 64);
+const _: () = assert!(std::mem::size_of::<FlattenLimits>() <= 32);
+
 impl JsonFlattenError {
     /// True for the errors of an event or request that generic flattening would expand
     /// beyond the configured `FlattenLimits`
@@ -1343,6 +1347,7 @@ fn object_cost<const STRUCTURAL: bool>(
 const NULL_JSON_LEN: usize = "null".len();
 
 // Length of a scalar serialized as compact JSON
+#[inline]
 fn scalar_json_len(value: &Value) -> Option<usize> {
     match value {
         Value::Null => Some(NULL_JSON_LEN),
@@ -1356,6 +1361,7 @@ fn scalar_json_len(value: &Value) -> Option<usize> {
 
 // Length of a number serialized as compact JSON. Integers are written as plain decimal
 // digits; floats are counted by formatting them the way serde_json does
+#[inline]
 fn number_json_len(number: &serde_json::Number) -> usize {
     let digits = |n: u64| n.checked_ilog10().map_or(1, |log| log as usize + 1);
     if let Some(n) = number.as_u64() {

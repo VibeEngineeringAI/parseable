@@ -73,6 +73,8 @@ pub enum StagingError {
     Overloaded(String),
 }
 
+const _: () = assert!(std::mem::size_of::<StagingError>() <= 96);
+
 impl StagingError {
     pub fn is_overloaded(&self) -> bool {
         match self {

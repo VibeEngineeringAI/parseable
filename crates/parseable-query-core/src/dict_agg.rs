@@ -2513,7 +2513,8 @@ fn unpack_groups<const W: usize>(data: &[u8], start: usize, out: &mut [u32]) {
         return;
     }
     let data = &data[start..start + (groups - 1) * W + 8];
-    for (group, slots) in out.chunks_exact_mut(8).enumerate() {
+    let (out_chunks, _) = out.as_chunks_mut::<8>();
+    for (group, slots) in out_chunks.iter_mut().enumerate() {
         let at = group * W;
         let word = u64::from_le_bytes(data[at..at + 8].try_into().expect("8 bytes"));
         for (k, slot) in slots.iter_mut().enumerate() {
@@ -2818,15 +2819,15 @@ fn process_row_group(
                     }
                     let (lane1, rest) = rest.split_at_mut(lane_len);
                     let (lane2, lane3) = rest.split_at_mut(lane_len);
-                    let mut codes4 = codes.chunks_exact(4);
-                    let mut mask4 = mask.chunks_exact(4);
-                    for (c, m) in (&mut codes4).zip(&mut mask4) {
+                    let (codes4, codes_rem) = codes.as_chunks::<4>();
+                    let (mask4, mask_rem) = mask.as_chunks::<4>();
+                    for (c, m) in codes4.iter().zip(mask4.iter()) {
                         lane0[c[0] as usize & lane_mask] += u64::from(m[0]);
                         lane1[c[1] as usize & lane_mask] += u64::from(m[1]);
                         lane2[c[2] as usize & lane_mask] += u64::from(m[2]);
                         lane3[c[3] as usize & lane_mask] += u64::from(m[3]);
                     }
-                    for (&code, &pass) in codes4.remainder().iter().zip(mask4.remainder()) {
+                    for (&code, &pass) in codes_rem.iter().zip(mask_rem.iter()) {
                         lane0[code as usize & lane_mask] += u64::from(pass);
                     }
                 }

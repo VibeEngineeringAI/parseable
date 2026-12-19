@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# Parseable development, lint, and Forge build driver. Use ./dev setup on a fresh host.
+#
+#   ./dev [cargo-command ...]   VibeSWE/forge (v0.2.3-rk2 by default) for build, check, test, clippy
+#   ./dev lint                  run dep_lint, perf_lint, doc_lint, and lint unit tests
+#   ./dev release [z|mixed]     Forge native whole-program PGO binary (tools/forge-pgo/forge_pgo.py)
+#   ./dev setup [--offline]     prepare Rust 1.100.1, Clippy, rustfmt, and pinned VibeSWE/forge
+#   ./dev --print-dev-tool      show selected builder (forge or cargo)
+#   ./dev --print-forge-source  show Forge source (fork or upstream)
+#   ./dev --print-forge-version show pinned Forge release tag
+#
+# Set PARSEABLE_DEV_TOOL=cargo to run Cargo/LLVM control builds.
+# Set PARSEABLE_FORGE_HOME (or FORGE_HOME) to test a local VibeSWE/forge checkout build.
+set -euo pipefail
+script_root=$(cd "$(dirname "$0")" && pwd)
+if [[ -f "$PWD/Cargo.toml" ]]; then
+    root="$PWD"
+else
+    root="$script_root"
+    cd "$root"
+fi
+
+forge_source=${PARSEABLE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}
+case "$forge_source" in
+    fork)     forge_version=v0.2.3-rk2 ;;
+    upstream) forge_version=v0.2.3 ;;
+    *) echo "./dev: PARSEABLE_FORGE_SOURCE must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
+esac
+toolchains=(1.100.1 1.99.1)
+
+die() { echo "./dev: $*" >&2; exit 2; }
+note() { echo "./dev: $*" >&2; }
+
+if (( $# == 0 )); then
+    set -- build --locked --bin parseable
+fi
+
+case "$1" in
+    -h|--help|help)
+        sed -n '2,/^set -/ { /^#/s/^# \{0,1\}//p; }' "$0"
+        exit 0 ;;
+    lint)
+        python3 -B -m unittest scripts/ci/test_dep_lint.py scripts/ci/test_doc_lint.py scripts/ci/test_perf_lint.py
+        python3 -B scripts/ci/dep_lint.py
+        python3 -B scripts/ci/perf_lint.py
+        python3 -B scripts/ci/doc_lint.py
+        exit 0 ;;
+esac
+
+# Prefer rustup's ~/.cargo/bin if an unconfigured shim precedes it on PATH.
+cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
+if [[ -x "$cargo_bin/rustup" && $(command -v cargo || true) != "$cargo_bin/cargo" ]] \
+    && ! cargo --version >/dev/null 2>&1; then
+    export PATH="$cargo_bin:$PATH"
+fi
+
+tool=${PARSEABLE_DEV_TOOL:-forge}
+case "$tool" in
+    cargo|forge) ;;
+    *) die "PARSEABLE_DEV_TOOL must be forge or cargo" ;;
+esac
+
+case "$1" in
+    --print-dev-tool)      printf '%s\n' "$tool"; exit 0 ;;
+    --print-forge-source)  printf '%s\n' "$forge_source"; exit 0 ;;
+    --print-forge-version) printf '%s\n' "$forge_version"; exit 0 ;;
+esac
+
+setup=0
+if [[ $1 == setup ]]; then
+    shift
+    for arg in "$@"; do
+        case "$arg" in
+            --offline) export CARGO_NET_OFFLINE=true ;;
+            *) die "usage: ./dev setup [--offline]" ;;
+        esac
+    done
+    if [[ $tool == cargo ]]; then
+        note "Cargo/LLVM is explicitly selected (PARSEABLE_DEV_TOOL=cargo): nothing to set up"
+        exit 0
+    fi
+    setup=1
+    set -- setup
+fi
+
+installed() { RUSTUP_AUTO_INSTALL=0 rustup which --toolchain "$1" "${2:-rustc}" >/dev/null 2>&1; }
+offline() { [[ ${CARGO_NET_OFFLINE:-} == true || ${CARGO_NET_OFFLINE:-} == 1 ]]; }
+
+is_non_debug_profile() {
+    local subcmd='' i=1 argc=$#
+    local args=("$@")
+    while (( i <= argc )); do
+        local arg="${args[$((i - 1))]}"
+        [[ "$arg" == "--" ]] && break
+        if [[ -z "$subcmd" && "$arg" != -* && "$arg" != +* ]]; then
+            subcmd="$arg"; ((i++)); continue
+        fi
+        case "$arg" in
+            -r|--release) return 0 ;;
+            --profile=*|--cargo-profile=*)
+                local val="${arg#*=}"
+                [[ "$val" != "dev" && "$val" != "test" ]] && return 0 ;;
+            --profile|--cargo-profile)
+                ((i++))
+                if (( i <= argc )); then
+                    local val="${args[$((i - 1))]}"
+                    [[ "$val" != "dev" && "$val" != "test" ]] && return 0
+                fi ;;
+        esac
+        ((i++))
+    done
+    return 1
+}
+
+# For debug/check/test/clippy invocations without NEXT_ASSETS_PATH, auto-set P_BUILD_NO_UI=1.
+if [[ $setup == 0 && $1 != release ]]; then
+    if ! is_non_debug_profile "$@" && [[ -z "${NEXT_ASSETS_PATH:-}" && -z "${P_BUILD_NO_UI+x}" ]]; then
+        export P_BUILD_NO_UI=1
+    fi
+fi
+
+if [[ $1 == release && $tool == cargo ]]; then
+    shift
+    note "building Cargo/LLVM release control via scripts/build-release.sh"
+    exec env PARSEABLE_BUILD_TOOL=cargo "$root/scripts/build-release.sh" "$@"
+elif [[ $tool == cargo ]]; then
+    exec cargo "$@"
+elif [[ $setup == 0 && $1 != release ]]; then
+    case "$1" in
+        store|doctor|du|size|bloat|timings|audit|unused|outdated|watch) ;;
+        build|b|run|r|check|c|test|t|bench|clippy|nextest|doc|d|rustdoc|rustc|fix)
+            for arg in "$@"; do
+                case "$arg" in
+                    --) break ;;
+                    --offline|--frozen) export CARGO_NET_OFFLINE=true ;;
+                esac
+            done ;;
+        *) exec cargo "$@" ;;
+    esac
+fi
+
+export RUSTUP_AUTO_INSTALL=0
+case "${FORGE_OFFLINE:-}" in
+    ''|0|false|off|no) ;;
+    *) export CARGO_NET_OFFLINE=true ;;
+esac
+
+rustup_install() {
+    local toolchain=$1
+    shift
+    if offline; then
+        die "Rust $toolchain is not installed and offline mode was requested. Run ./dev setup online."
+    fi
+    note "installing Rust $toolchain with rustup"
+    rustup toolchain install "$toolchain" --profile minimal --no-self-update "$@" >&2
+}
+
+if [[ -n ${RUSTUP_TOOLCHAIN:-} ]]; then
+    case " ${toolchains[*]} " in
+        *" ${RUSTUP_TOOLCHAIN%%-*} "*) ;;
+        *) die "Forge $forge_version supports Rust ${toolchains[*]}, not RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN. Use PARSEABLE_DEV_TOOL=cargo." ;;
+    esac
+elif rustup --version >/dev/null 2>&1; then
+    for candidate in "${toolchains[@]}"; do
+        if installed "$candidate"; then
+            export RUSTUP_TOOLCHAIN=$candidate
+            break
+        fi
+    done
+    if [[ -z ${RUSTUP_TOOLCHAIN:-} && $setup == 1 ]]; then
+        rustup_install "${toolchains[0]}" --component clippy,rustfmt
+        export RUSTUP_TOOLCHAIN=${toolchains[0]}
+    fi
+    [[ -n ${RUSTUP_TOOLCHAIN:-} ]] || die "Forge needs Rust ${toolchains[*]}. Run ./dev setup, or use PARSEABLE_DEV_TOOL=cargo."
+fi
+
+if [[ $setup == 1 ]] && rustup --version >/dev/null 2>&1; then
+    if [[ -n ${RUSTUP_TOOLCHAIN:-} ]] && ! installed "$RUSTUP_TOOLCHAIN"; then
+        rustup_install "$RUSTUP_TOOLCHAIN" --component clippy,rustfmt
+    fi
+    if ! installed "$RUSTUP_TOOLCHAIN" cargo-clippy || ! installed "$RUSTUP_TOOLCHAIN" rustfmt; then
+        offline && die "Rust $RUSTUP_TOOLCHAIN lacks clippy or rustfmt and offline mode was requested"
+        rustup component add --toolchain "$RUSTUP_TOOLCHAIN" clippy rustfmt >&2
+    fi
+fi
+
+compiler=$(rustc -vV)
+release=$(sed -n 's/^release: //p' <<<"$compiler")
+host=$(sed -n 's/^host: //p' <<<"$compiler")
+case " ${toolchains[*]} " in
+    *" $release "*) ;;
+    *) die "rustc $release has no Forge $forge_version backend. Select Rust ${toolchains[*]}, or use PARSEABLE_DEV_TOOL=cargo." ;;
+esac
+case "$host" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+    aarch64-apple-darwin)
+        [[ $forge_source == fork ]] && forge_version=v0.2.3-rk1 ;;
+    *) die "Forge $forge_version has no pinned build for $host. Use PARSEABLE_DEV_TOOL=cargo." ;;
+esac
+
+pinned() {
+    [[ -x $1/bin/forge ]] || return 1
+    grep -Fxq "$forge_version" "$1/.parseable-forge" 2>/dev/null \
+        || grep -Fxq "$forge_version" "$1/.rustkube-forge" 2>/dev/null \
+        || grep -Eq "\"version\": *\"$forge_version\"" "$1/manifest.json" 2>/dev/null
+}
+
+# Allow explicit local Forge builds via PARSEABLE_FORGE_HOME or FORGE_HOME,
+# then reuse an already-cached pinned install, else download verified archive.
+if [[ -n ${PARSEABLE_FORGE_HOME:-} ]]; then
+    forge_home=$PARSEABLE_FORGE_HOME
+    [[ -x $forge_home/bin/forge ]] || die "PARSEABLE_FORGE_HOME=$forge_home has no bin/forge"
+elif [[ -n ${FORGE_HOME:-} ]] && [[ -x $FORGE_HOME/bin/forge ]]; then
+    forge_home=$FORGE_HOME
+else
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}
+    [[ $cache == /* ]] || cache=$HOME/.cache
+    forge_home="$cache/parseable/forge/$forge_source/$forge_version/$host"
+    alt_home="$cache/rustkube/forge/$forge_source/$forge_version/$host"
+    if ! pinned "$forge_home" && pinned "$alt_home"; then
+        forge_home="$alt_home"
+    elif ! pinned "$forge_home"; then
+        if offline; then
+            die "Forge $forge_version is not cached and offline mode was requested. Run ./dev setup online, or use PARSEABLE_DEV_TOOL=cargo."
+        fi
+        needs=(curl tar)
+        [[ $forge_source == upstream ]] && needs+=(ssh-keygen)
+        for need in "${needs[@]}"; do
+            command -v "$need" >/dev/null 2>&1 || die "installing Forge needs $need on PATH"
+        done
+        FORGE_HOME="$forge_home" bash "$script_root/scripts/install-forge.sh" "$forge_version" "$host" "$forge_source"
+    fi
+fi
+
+forge=$forge_home/bin/forge
+ext=so
+[[ $host == *-darwin ]] && ext=dylib
+plugin=librustc_codegen_forge.$ext
+backend=$forge_home/backend/$release/$plugin
+if [[ ! -f $backend && $release == "${toolchains[0]}" ]]; then
+    backend=$forge_home/backend/$plugin
+fi
+[[ -f $backend ]] || die "Forge in $forge_home has no backend for Rust $release"
+
+if [[ $setup == 1 ]]; then
+    note "ready: Forge $forge_version ($forge_source) in $forge_home for Rust $release on $host"
+    note "next: ./dev lint, ./dev check --workspace --locked, ./dev release [z|mixed]"
+    rustc -V
+    exit 0
+fi
+
+unset FORGE_ALLOW_UNTRUSTED_BACKEND FORGE_LLVM FORGE_PGO_GEN FORGE_PGO_GEN_OUT \
+    FORGE_PGO_ATOMIC FORGE_PGO_USE FORGE_OPT
+export FORGE_HOME="$forge_home" FORGE_BACKEND="$backend"
+export FORGE_OFFLINE="${FORGE_OFFLINE:-1}"
+export FORGE_NO_LLVM_FALLBACK=1
+export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}"
+sysroot=$(rustc --print sysroot)
+export FORGE_CARGO="$sysroot/bin/cargo" FORGE_RUSTC="$sysroot/bin/rustc"
+
+if [[ $1 == release ]]; then
+    shift
+    export PARSEABLE_FORGE_SOURCE="$forge_source" PARSEABLE_FORGE_VERSION="$forge_version"
+    exec python3 -B "$script_root/tools/forge-pgo/forge_pgo.py" --forge "$forge" "$@"
+fi
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/forge}"
+if [[ $1 == nextest ]]; then
+    export CARGO="$forge"
+    if [[ -x "$cargo_bin/cargo-nextest" ]]; then exec "$cargo_bin/cargo-nextest" "$@"; fi
+    command -v cargo-nextest >/dev/null 2>&1 || die "Forge needs cargo-nextest on PATH. Use PARSEABLE_DEV_TOOL=cargo otherwise."
+    exec cargo-nextest "$@"
+fi
+exec "$forge" "$@"

@@ -28,6 +28,10 @@ inputs:
     description: Install and enable mold on Linux runners for faster linking.
     required: false
     default: 'true'
+  use-forge:
+    description: Install pinned VibeSWE/forge and restore its content-addressed build store.
+    required: false
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -57,6 +61,28 @@ runs:
       with:
         toolchain: ${{ steps.toolchain.outputs.channel }}
         components: ${{ inputs.components }}
+    - name: Install pinned VibeSWE/forge
+      if: inputs.use-forge == 'true' && runner.os != 'Windows'
+      shell: bash
+      env:
+        FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+        FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
+      run: |
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+        echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+        echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+        echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
+    - name: Restore Forge store
+      if: inputs.use-forge == 'true' && runner.os != 'Windows'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.forge/store
+          ~/.forge/native-cache
+        key: forge-store-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+        restore-keys: |
+          forge-store-${{ inputs.cache-key }}-${{ runner.os }}-${{ runner.arch }}-
     - name: Set up sccache
       if: inputs.use-sccache == 'true'
       uses: mozilla-actions/sccache-action@v0.0.11

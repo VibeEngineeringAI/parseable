@@ -1,7 +1,24 @@
 #!/usr/bin/env bash
-# Build the server for the target platform. BuildKit runs the Rust stage on
-# TARGETPLATFORM, so its rustc host triple also identifies the image architecture.
+# Build the Parseable server for the target platform.
+# Defaults to VibeSWE/forge (via ./dev with --no-llvm-fallback) on supported
+# native hosts (Linux x86_64/aarch64, macOS aarch64), and Cargo/LLVM for
+# Windows MSVC, cross-targets, LLVM PGO passes, or PARSEABLE_BUILD_TOOL=cargo.
 set -euo pipefail
+
+script_root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ -f "$PWD/Cargo.toml" ]]; then
+    repo_root="$PWD"
+else
+    repo_root="$script_root"
+fi
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}"
+
+# Prefer rustup's ~/.cargo/bin if an unconfigured shim precedes it on PATH.
+cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
+if [[ -x "$cargo_bin/rustup" && $(command -v rustc || true) != "$cargo_bin/rustc" ]] \
+    && ! rustc --version >/dev/null 2>&1; then
+    export PATH="$cargo_bin:$PATH"
+fi
 
 host=$(rustc --print host-tuple)
 target=${CARGO_BUILD_TARGET:-$host}
@@ -54,10 +71,6 @@ append_env_flag() {
 }
 
 if [[ -n "$cflag" ]]; then
-    # With an explicit --target Cargo compiles Rust build scripts and proc
-    # macros for the host. cc-rs and cmake-rs read target-qualified C/C++ flags,
-    # while autotools-based vendored deps (e.g. jemalloc, cyrus-sasl) read plain
-    # CFLAGS/CXXFLAGS during native host builds.
     append_rustflag "-Ctarget-cpu=$cpu"
     for flags in CFLAGS CXXFLAGS; do
         key="${flags}_${target//-/_}"
@@ -68,10 +81,6 @@ if [[ -n "$cflag" ]]; then
     done
 fi
 
-# Resolve the actual linker driver Cargo will invoke for `$target`.
-# Cargo reads CARGO_TARGET_<TRIPLE>_LINKER; when unset on a native build it
-# defaults to `cc`. For cross-compiles with an unknown linker driver we return
-# empty so `auto` does not probe host `cc` and inject an incompatible flag.
 resolve_target_linker_driver() {
     local target_upper driver_var driver
     target_upper=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')
@@ -84,7 +93,6 @@ resolve_target_linker_driver() {
     fi
 }
 
-# Probe whether the resolved target linker driver accepts -fuse-ld=<name>.
 cc_supports_linker() {
     local name=$1
     local driver
@@ -95,14 +103,39 @@ cc_supports_linker() {
         | "$driver" -fuse-ld="$name" -x c - -o /dev/null >/dev/null 2>&1
 }
 
+# Select build tool: default to Forge on supported native hosts (unless LLVM PGO
+# flags are explicitly requested).
+build_tool=${PARSEABLE_BUILD_TOOL:-}
+if [[ -z "$build_tool" ]]; then
+    if [[ -n "$pgo_generate" || -n "$pgo_use" || "$target" != "$host" ]]; then
+        build_tool=cargo
+    else
+        case "$host" in
+            x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)
+                build_tool=forge ;;
+            *)
+                build_tool=cargo ;;
+        esac
+    fi
+fi
+case "$build_tool" in
+    forge|cargo) ;;
+    *) echo "Unsupported PARSEABLE_BUILD_TOOL: $build_tool (expected forge or cargo)" >&2; exit 1 ;;
+esac
+
 linker=${PARSEABLE_LINKER:-}
 if [[ -z "$linker" && "${PARSEABLE_USE_LLD:-0}" == "1" ]]; then
     linker=lld
+elif [[ -z "$linker" && "$target" == *-unknown-linux-gnu ]]; then
+    # Default to lld when available on Linux GNU for safe ICF + hot/cold text prefixing.
+    if command -v ld.lld >/dev/null 2>&1 && cc_supports_linker lld; then
+        linker=lld
+    fi
 fi
 
+using_lld=0
 case "$linker" in
-    '') ;;
-    default) ;;
+    ''|default) ;;
     mold)
         if ! command -v mold >/dev/null 2>&1; then
             echo "PARSEABLE_LINKER=mold requested, but mold was not found on PATH" >&2
@@ -116,13 +149,15 @@ case "$linker" in
         ;;
     lld)
         append_rustflag "-Clink-arg=-fuse-ld=lld"
+        using_lld=1
         ;;
     auto)
         if [[ "$target" == *-unknown-linux-* ]]; then
-            if command -v mold >/dev/null 2>&1 && cc_supports_linker mold; then
-                append_rustflag "-Clink-arg=-fuse-ld=mold"
-            elif command -v ld.lld >/dev/null 2>&1 && cc_supports_linker lld; then
+            if command -v ld.lld >/dev/null 2>&1 && cc_supports_linker lld; then
                 append_rustflag "-Clink-arg=-fuse-ld=lld"
+                using_lld=1
+            elif command -v mold >/dev/null 2>&1 && cc_supports_linker mold; then
+                append_rustflag "-Clink-arg=-fuse-ld=mold"
             fi
         fi
         ;;
@@ -131,6 +166,19 @@ case "$linker" in
         exit 1
         ;;
 esac
+
+# Linux GNU ELF linker hygiene: section GC, safe ICF, optional RELR, and
+# hot/cold .text prefix preservation for smaller RssFile working sets.
+if [[ "$target" == *-unknown-linux-gnu ]]; then
+    append_rustflag "-Clink-arg=-Wl,--gc-sections"
+    if [[ "$using_lld" == "1" ]]; then
+        append_rustflag "-Clink-arg=-Wl,--icf=safe"
+        append_rustflag "-Clink-arg=-Wl,-z,keep-text-section-prefix"
+        if [[ "${PARSEABLE_USE_RELR:-0}" == "1" ]]; then
+            append_rustflag "-Clink-arg=-Wl,-z,pack-relative-relocs"
+        fi
+    fi
+fi
 
 if [[ "${PARSEABLE_EMIT_RELOCS:-0}" == "1" ]]; then
     append_rustflag "-Clink-arg=-Wl,--emit-relocs"
@@ -142,6 +190,16 @@ if [[ -n "$pgo_generate" ]]; then
 elif [[ -n "$pgo_use" ]]; then
     append_rustflag "-Cprofile-use=$pgo_use"
     append_rustflag "-Cllvm-args=-pgo-warn-missing-function"
+    if [[ "$target" == *-linux-* && "$using_lld" == "1" ]]; then
+        append_rustflag "-Clink-arg=-Wl,--call-graph-profile-sort=cdsort"
+    fi
 fi
 
-exec cargo build --locked --bin parseable --target "$target" --profile "${RELEASE_PROFILE:-release-lto}" "$@"
+profile="${RELEASE_PROFILE:-release-lto}"
+if [[ "$build_tool" == "forge" ]]; then
+    # Use VibeSWE/forge via ./dev with strict --no-llvm-fallback.
+    export PARSEABLE_DEV_TOOL=forge
+    exec "$script_root/dev" build --locked --bin parseable --target "$target" --profile "$profile" --no-llvm-fallback "$@"
+fi
+
+exec cargo build --locked --bin parseable --target "$target" --profile "$profile" "$@"

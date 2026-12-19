@@ -53,6 +53,8 @@ pub struct Event {
     pub tenant_id: Option<String>,
 }
 
+const _: () = assert!(std::mem::size_of::<Event>() <= 256);
+
 /// Key of the staging writer, and so of the Arrow file, a batch is appended to.
 ///
 /// An Arrow IPC file declares one schema, so the key covers field names *and*

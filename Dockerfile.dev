@@ -22,7 +22,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # build stage
-FROM rust:1.96.0-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 LABEL org.opencontainers.image.title="Parseable"
 LABEL maintainer="Parseable Team <hi@parseable.io>"

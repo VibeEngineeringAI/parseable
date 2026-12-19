@@ -1,0 +1,65 @@
+{
+  "warn_baseline": {
+    "parseable": {
+      "arc-clone-in-loop": 7,
+      "dyn-in-hot-loop": 1,
+      "fast-polling-timer": 2,
+      "hot-debug-log-bloat": 4,
+      "hot-loop-alloc": 117,
+      "ignored-durable-write": 1,
+      "inline-error-format": 66,
+      "layout-niche-or-repr-c": 23,
+      "spawn-in-loop": 6,
+      "std-hashmap-hot": 23,
+      "tokio-sync-lock": 18,
+      "unbounded-os-thread-stack": 7
+    },
+    "parseable-connectors": {
+      "hot-loop-alloc": 1,
+      "inline-error-format": 4,
+      "layout-niche-or-repr-c": 2,
+      "std-hashmap-hot": 1,
+      "tokio-sync-lock": 3,
+      "unbounded-os-thread-stack": 1
+    },
+    "parseable-event-format": {
+      "hot-loop-alloc": 18,
+      "std-hashmap-hot": 1
+    },
+    "parseable-json": {
+      "hot-loop-alloc": 17,
+      "inline-error-format": 1
+    },
+    "parseable-otel": {
+      "arc-clone-in-loop": 5,
+      "bytes-slice-retention": 1,
+      "hot-loop-alloc": 16,
+      "layout-niche-or-repr-c": 2,
+      "std-hashmap-hot": 1
+    },
+    "parseable-promql": {
+      "arc-clone-in-loop": 1,
+      "hot-loop-alloc": 8,
+      "inline-error-format": 6,
+      "layout-niche-or-repr-c": 4
+    },
+    "parseable-query-core": {
+      "arc-clone-in-loop": 28,
+      "bytes-slice-retention": 7,
+      "dyn-in-hot-loop": 1,
+      "hot-debug-log-bloat": 1,
+      "hot-loop-alloc": 25,
+      "inline-error-format": 19,
+      "layout-niche-or-repr-c": 11,
+      "std-hashmap-hot": 1
+    },
+    "parseable-staging": {
+      "arc-clone-in-loop": 8,
+      "hot-debug-log-bloat": 3,
+      "hot-loop-alloc": 28,
+      "inline-error-format": 59,
+      "layout-niche-or-repr-c": 4,
+      "std-hashmap-hot": 1
+    }
+  }
+}

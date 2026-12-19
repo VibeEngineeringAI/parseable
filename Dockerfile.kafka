@@ -22,7 +22,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # build stage
-FROM rust:1.96.0-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 LABEL org.opencontainers.image.title="Parseable"
 LABEL maintainer="Parseable Team <hi@parseable.io>"
@@ -33,6 +33,7 @@ RUN apt-get update && \
     apt-get install --no-install-recommends -y \
     cmake \
     clang \
+    lld \
     librdkafka-dev \
     ca-certificates \
     build-essential \
@@ -54,12 +55,21 @@ COPY crates/parseable-hottier/Cargo.toml ./crates/parseable-hottier/
 COPY crates/parseable-event-format/Cargo.toml ./crates/parseable-event-format/
 COPY crates/parseable-connectors/Cargo.toml ./crates/parseable-connectors/
 COPY crates/parseable-query-core/Cargo.toml ./crates/parseable-query-core/
-COPY scripts/build-release.sh ./scripts/
+COPY dev ./
+COPY scripts/build-release.sh scripts/install-forge.sh ./scripts/
 
 # The build script requires native assets, including during dependency warmup.
 COPY --from=frontend /frontend/dist /parseable/frontend/dist
 ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
 ARG PARSEABLE_TARGET_CPU=portable
+ARG PARSEABLE_BUILD_TOOL=forge
+ARG FORGE_SOURCE=fork
+ARG FORGE_VERSION=v0.2.3-rk2
+RUN if [ "$PARSEABLE_BUILD_TOOL" = "forge" ]; then \
+        host=$(rustc --print host-tuple); \
+        FORGE_HOME=/opt/forge ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"; \
+    fi
+ENV FORGE_HOME=/opt/forge
 
 # Fix librdkafka CMakeLists.txt before building
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs && \

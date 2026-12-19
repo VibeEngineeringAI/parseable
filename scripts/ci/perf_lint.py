@@ -26,7 +26,20 @@ HOT_MODULE_PREFIXES: Tuple[str, ...] = (
     "crates/parseable-event-format/src/",
     "crates/parseable-connectors/src/kafka/",
     "crates/parseable-query-core/src/",
+    "crates/parseable-promql/src/",
 )
+
+HOT_WORKSPACE_CRATES: Tuple[str, ...] = (
+    "parseable-event-format",
+    "parseable-json",
+    "parseable-otel",
+    "parseable-promql",
+    "parseable-query-core",
+    "parseable-staging",
+)
+
+MAX_INTEGRATION_TEST_BINARIES: int = 2
+DEFAULT_BASELINE_REL: str = "scripts/ci/perf_lint_baseline.json"
 
 HOT_MODULE_ROOT_FILES: Set[str] = {
     prefix.rstrip("/") + ".rs" for prefix in HOT_MODULE_PREFIXES
@@ -78,6 +91,30 @@ RULES: Dict[str, RuleSpec] = {
             "ERROR",
             False,
             "O(N) front shift via .remove(0) or .insert(0, ...) in production code",
+        ),
+        RuleSpec(
+            "unjustified-indexing-allow",
+            "ERROR",
+            False,
+            "#[allow|expect(clippy::indexing_slicing)] without // BCE: <reason> or PERF-ALLOW",
+        ),
+        RuleSpec(
+            "unbounded-tls-scratch",
+            "ERROR",
+            False,
+            "thread_local! RefCell<Vec<...>> scratch buffer without capacity cap/shrink guard",
+        ),
+        RuleSpec(
+            "notify-waiters-without-enable",
+            "ERROR",
+            False,
+            "Notify::notified() awaited after a branch without .enable() in a file calling notify_waiters()",
+        ),
+        RuleSpec(
+            "integration-test-binary-budget",
+            "ERROR",
+            False,
+            "Crate has more than 2 top-level tests/*.rs integration test binaries",
         ),
         RuleSpec(
             "hot-loop-alloc",
@@ -145,6 +182,42 @@ RULES: Dict[str, RuleSpec] = {
             True,
             "Option<int> without NonZero, >=3 bool fields, or misordered #[repr(C)] fields in hot struct",
         ),
+        RuleSpec(
+            "unhoisted-multi-index-loop",
+            "WARN",
+            True,
+            "for i in 0.. loop indexing >=2 slices without hoisted .min(...) bound",
+        ),
+        RuleSpec(
+            "large-enum-allow-without-size-assert",
+            "WARN",
+            False,
+            "#[allow|expect(clippy::large_enum_variant)] without compile-time const size_of guard",
+        ),
+        RuleSpec(
+            "hot-crate-missing-size-guard",
+            "WARN",
+            True,
+            "Hot opt-level=3 workspace crate has zero compile-time const size_of assertions",
+        ),
+        RuleSpec(
+            "dyn-in-hot-loop",
+            "WARN",
+            True,
+            "Dynamic dispatch (&dyn / Box<dyn>) inside hot-module loop body",
+        ),
+        RuleSpec(
+            "arc-clone-in-loop",
+            "WARN",
+            True,
+            "Arc::clone(...) inside hot-module loop body",
+        ),
+        RuleSpec(
+            "durable-write-in-loop",
+            "WARN",
+            False,
+            ".sync_all() or .sync_data() called inside a loop body",
+        ),
     )
 }
 
@@ -174,6 +247,7 @@ PERF_ALLOW_RE = re.compile(
     r"PERF-ALLOW\(\s*([a-z0-9-]+)\s*\)\s*:(.*?)"
     r"(?=(?://\s*)?PERF-ALLOW\s*\(|$)"
 )
+BCE_ALLOW_RE = re.compile(r"^\s*BCE\s*:\s*(\S.*)$")
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -192,7 +266,12 @@ class LexedFile:
 
 
 def _record_suppressions(comment: str, line: int, suppressions: Dict[int, Set[str]]) -> None:
-    if not comment.lstrip().startswith("PERF-ALLOW("):
+    stripped = comment.lstrip()
+    if stripped.startswith("BCE:"):
+        if BCE_ALLOW_RE.match(stripped):
+            suppressions.setdefault(line, set()).add("unjustified-indexing-allow")
+        return
+    if not stripped.startswith("PERF-ALLOW("):
         return
     for match in PERF_ALLOW_RE.finditer(comment):
         rule_id, reason = match.groups()
@@ -2073,6 +2152,284 @@ def check_layout_niche_or_repr_c(
     return hits
 
 
+INDEXING_ALLOW_RE = re.compile(r"#!?\s*\[\s*(?:allow|expect)\s*\([^]]*\bclippy::indexing_slicing\b[^]]*\)\s*\]")
+TLS_BLOCK_RE = re.compile(r"\bthread_local!\s*\{")
+TLS_REFCELL_VEC_RE = re.compile(r"\bRefCell\s*<\s*Vec\s*<")
+TLS_CAP_GUARD_RE = re.compile(
+    r"\b(?:shrink_to|shrink_to_fit|MAX_[A-Z0-9_]+|65536)\b|64\s*\*\s*1024|\.capacity\(\)\s*[>>=]"
+)
+NOTIFY_WAITERS_RE = re.compile(r"\.\s*notify_waiters\s*\(")
+NOTIFIED_BIND_RE = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;]*?\.\s*notified\s*\(\s*\)\s*;")
+LARGE_ENUM_ALLOW_RE = re.compile(r"#\s*\[\s*(?:allow|expect)\s*\([^]]*\bclippy::large_enum_variant\b[^]]*\)\s*\]")
+CONST_SIZE_OF_RE = re.compile(r"\bconst\b[^;]*\bsize_of\s*::\s*<")
+FOR_ZERO_RANGE_RE = re.compile(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+0\s*\.\.\s*=?\s*([^{]+)\{")
+DYN_TRAIT_RE = re.compile(r"(?:&\s*(?:mut\s+)?dyn\b|\bBox\s*<\s*dyn\b)")
+ARC_CLONE_RE = re.compile(r"\bArc\s*::\s*clone\s*\(")
+DURABLE_SYNC_RE = re.compile(r"\.\s*(?:sync_all|sync_data)\s*\(")
+
+
+def check_unjustified_indexing_allow(
+    code: str, line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    for m in INDEXING_ALLOW_RE.finditer(code):
+        hits.append(
+            (
+                offset_to_line(line_starts, m.start()),
+                "indexing_slicing allow/expect requires a `// BCE: <reason>` proof comment",
+            )
+        )
+    return hits
+
+
+def check_unbounded_tls_scratch(
+    code: str, delim: Dict[int, int], line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    if TLS_CAP_GUARD_RE.search(code):
+        return hits
+    for m in TLS_BLOCK_RE.finditer(code):
+        brace = m.end() - 1
+        end = delim.get(brace)
+        if end is None:
+            continue
+        body = code[brace:end + 1]
+        for vm in TLS_REFCELL_VEC_RE.finditer(body):
+            hits.append(
+                (
+                    offset_to_line(line_starts, brace + vm.start()),
+                    "thread_local! RefCell<Vec<...>> scratch buffer has no capacity cap/shrink guard",
+                )
+            )
+    return hits
+
+
+def check_notify_waiters_without_enable(
+    code: str, line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    if not NOTIFY_WAITERS_RE.search(code):
+        return hits
+    for m in NOTIFIED_BIND_RE.finditer(code):
+        var = m.group(1)
+        tail = code[m.end():m.end() + 1200]
+        await_m = re.search(rf"\b{re.escape(var)}\s*\.\s*await\b", tail)
+        if not await_m:
+            continue
+        between = tail[:await_m.start()]
+        if re.search(r"\b(?:if|match|while)\b", between) and not re.search(
+            rf"\b{re.escape(var)}\b[^;]*\.\s*enable\s*\(", between
+        ):
+            hits.append(
+                (
+                    offset_to_line(line_starts, m.start()),
+                    f"`{var} = ...notified()` branches before `.await` without `.enable()` in a `notify_waiters()` file",
+                )
+            )
+    return hits
+
+
+def check_large_enum_allow_without_size_assert(
+    code: str, line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    for m in LARGE_ENUM_ALLOW_RE.finditer(code):
+        after = code[m.end():m.end() + 200]
+        enum_m = re.search(r"\benum\s+([A-Za-z_][A-Za-z0-9_]*)", after)
+        if enum_m:
+            enum_name = enum_m.group(1)
+            if re.search(rf"\bconst\b[^;]*\bsize_of\s*::\s*<\s*{re.escape(enum_name)}\b", code):
+                continue
+            label = f"`{enum_name}`"
+        else:
+            if CONST_SIZE_OF_RE.search(code):
+                continue
+            label = "enum"
+        hits.append(
+            (
+                offset_to_line(line_starts, m.start()),
+                f"#[allow(clippy::large_enum_variant)] on {label} lacks a compile-time `const` `size_of` guard",
+            )
+        )
+    return hits
+
+
+def check_unhoisted_multi_index_loop(
+    code: str, delim: Dict[int, int], line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    for m in FOR_ZERO_RANGE_RE.finditer(code):
+        var = m.group(1)
+        bound = m.group(2)
+        brace = m.end() - 1
+        end = delim.get(brace)
+        if end is None:
+            continue
+        if ".min(" in bound:
+            continue
+        preceding = code[max(0, m.start() - 300):m.start()]
+        if ".min(" in preceding:
+            continue
+        body = code[brace + 1:end]
+        indexed = set(
+            re.findall(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*{re.escape(var)}\s*\]", body)
+        )
+        if len(indexed) >= 2:
+            hits.append(
+                (
+                    offset_to_line(line_starts, m.start()),
+                    f"`for {var} in 0..` indexes {len(indexed)} slices ({', '.join(sorted(indexed)[:3])}) without hoisted `.min(` bound",
+                )
+            )
+    return hits
+
+
+def check_dyn_in_hot_loop(
+    code: str, loop_spans: Sequence[Tuple[int, int]], line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    seen: Set[int] = set()
+    for start, end in loop_spans:
+        for m in DYN_TRAIT_RE.finditer(code, start, end):
+            ln = offset_to_line(line_starts, m.start())
+            if ln not in seen:
+                seen.add(ln)
+                hits.append((ln, "dynamic dispatch (`&dyn`/`Box<dyn>`) inside hot loop; prefer static enum/slice dispatch"))
+    return hits
+
+
+def check_arc_clone_in_loop(
+    code: str, loop_spans: Sequence[Tuple[int, int]], line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    seen: Set[int] = set()
+    for start, end in loop_spans:
+        for m in ARC_CLONE_RE.finditer(code, start, end):
+            ln = offset_to_line(line_starts, m.start())
+            if ln not in seen:
+                seen.add(ln)
+                hits.append((ln, "`Arc::clone(...)` inside hot loop; hoist clone or pass `&T`"))
+    return hits
+
+
+def check_durable_write_in_loop(
+    code: str, loop_spans: Sequence[Tuple[int, int]], line_starts: List[int]
+) -> List[Tuple[int, str]]:
+    hits: List[Tuple[int, str]] = []
+    seen: Set[int] = set()
+    for start, end in loop_spans:
+        for m in DURABLE_SYNC_RE.finditer(code, start, end):
+            ln = offset_to_line(line_starts, m.start())
+            if ln not in seen:
+                seen.add(ln)
+                hits.append((ln, "`.sync_all()`/`.sync_data()` inside loop body; batch writes before syncing"))
+    return hits
+
+
+def _check_workspace_structural_rules(root: Path) -> List[Finding]:
+    """Run workspace-wide crate-level structural rules (hot size guards, integration test binaries)."""
+    findings: List[Finding] = []
+    # 1. Integration test binary budget (<= 2 top-level tests/*.rs per crate).
+    crate_dirs: List[Tuple[str, Path]] = [("parseable", root)]
+    crates_root = root / "crates"
+    if crates_root.is_dir():
+        for entry in sorted(crates_root.iterdir()):
+            if entry.is_dir() and (entry / "Cargo.toml").is_file():
+                crate_dirs.append((entry.name, entry))
+    for crate_name, cdir in crate_dirs:
+        tests_dir = cdir / "tests"
+        if tests_dir.is_dir():
+            bins = sorted(p for p in tests_dir.glob("*.rs") if p.is_file())
+            if len(bins) > MAX_INTEGRATION_TEST_BINARIES:
+                rel = tests_dir.relative_to(root).as_posix()
+                findings.append(
+                    Finding(
+                        path=rel,
+                        line=1,
+                        severity="ERROR",
+                        rule="integration-test-binary-budget",
+                        message=f"crate `{crate_name}` has {len(bins)} tests/*.rs binaries (budget <= {MAX_INTEGRATION_TEST_BINARIES})",
+                    )
+                )
+
+    # 2. Hot workspace crates must have at least one compile-time const size_of guard.
+    for hot_crate in HOT_WORKSPACE_CRATES:
+        src_dir = root / "crates" / hot_crate / "src"
+        if not src_dir.is_dir():
+            continue
+        has_guard = False
+        for rs_path in sorted(src_dir.rglob("*.rs")):
+            rel = rs_path.relative_to(root).as_posix()
+            if is_skipped_file(rel):
+                continue
+            src = rs_path.read_text(encoding="utf-8", errors="replace")
+            prod = mask_test_items(lex_rust_source(src).code)
+            if CONST_SIZE_OF_RE.search(prod):
+                has_guard = True
+                break
+        if not has_guard:
+            findings.append(
+                Finding(
+                    path=f"crates/{hot_crate}/src/lib.rs",
+                    line=1,
+                    severity="WARN",
+                    rule="hot-crate-missing-size-guard",
+                    message=f"hot crate `{hot_crate}` has zero compile-time `const` `size_of` assertions in production src/",
+                )
+            )
+    return findings
+
+
+def _crate_bucket(rel_posix: str) -> str:
+    if rel_posix.startswith("crates/"):
+        parts = rel_posix.split("/")
+        if len(parts) >= 2:
+            return parts[1]
+    return "parseable"
+
+
+def compute_warn_counts(findings: Sequence[Finding]) -> Dict[str, Dict[str, int]]:
+    counts: Dict[str, Dict[str, int]] = {}
+    for f in findings:
+        if f.severity != "WARN":
+            continue
+        bucket = _crate_bucket(f.path)
+        by_rule = counts.setdefault(bucket, {})
+        by_rule[f.rule] = by_rule.get(f.rule, 0) + 1
+    return {
+        bucket: dict(sorted(by_rule.items()))
+        for bucket, by_rule in sorted(counts.items())
+    }
+
+
+def check_ratchet_baseline(
+    findings: Sequence[Finding], baseline_path: Path
+) -> Tuple[List[str], List[str]]:
+    """Return (regressions, tighten_notes) comparing WARN counts against baseline JSON."""
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    allowed: Dict[str, Dict[str, int]] = data.get("warn_baseline", {})
+    actual = compute_warn_counts(findings)
+    regressions: List[str] = []
+    tighten: List[str] = []
+
+    all_buckets = sorted(set(allowed.keys()) | set(actual.keys()))
+    for bucket in all_buckets:
+        a_rules = allowed.get(bucket, {})
+        c_rules = actual.get(bucket, {})
+        for rule in sorted(set(a_rules.keys()) | set(c_rules.keys())):
+            max_ok = int(a_rules.get(rule, 0))
+            cur = int(c_rules.get(rule, 0))
+            if cur > max_ok:
+                regressions.append(
+                    f"RATCHET REGRESSION [{bucket} / {rule}]: {cur} WARN(s) > baseline {max_ok}"
+                )
+            elif cur < max_ok:
+                tighten.append(
+                    f"ratchet note [{bucket} / {rule}]: improved {max_ok} -> {cur} (run --write-baseline to tighten)"
+                )
+    return regressions, tighten
+
+
 def lint_source(rel_posix: str, src: str) -> List[Finding]:
     if is_skipped_file(rel_posix):
         return []
@@ -2094,6 +2451,9 @@ def lint_source(rel_posix: str, src: str) -> List[Finding]:
     add("tokio-builder-uncapped", check_tokio_builder_uncapped(prod_code, delim, lexed.line_starts))
     add("blocking-io-in-async", check_blocking_io_in_async(prod_code, delim, fns, lexed.line_starts))
     add("vec-front-shift", check_vec_front_shift(prod_code, fns, lexed.line_starts))
+    add("unjustified-indexing-allow", check_unjustified_indexing_allow(prod_code, lexed.line_starts))
+    add("unbounded-tls-scratch", check_unbounded_tls_scratch(prod_code, delim, lexed.line_starts))
+    add("notify-waiters-without-enable", check_notify_waiters_without_enable(prod_code, lexed.line_starts))
 
     # WARN rules (all prod)
     add("ignored-durable-write", check_ignored_durable_write(prod_code, lexed.line_starts))
@@ -2101,6 +2461,11 @@ def lint_source(rel_posix: str, src: str) -> List[Finding]:
     add("spawn-in-loop", check_spawn_in_loop(prod_code, loop_spans, lexed.line_starts))
     add("unbounded-os-thread-stack", check_unbounded_os_thread_stack(prod_code, lexed.line_starts))
     add("fast-polling-timer", check_fast_polling_timer(prod_code, delim, lexed.line_starts))
+    add(
+        "large-enum-allow-without-size-assert",
+        check_large_enum_allow_without_size_assert(prod_code, lexed.line_starts),
+    )
+    add("durable-write-in-loop", check_durable_write_in_loop(prod_code, loop_spans, lexed.line_starts))
 
     # WARN rules (hot modules only)
     if hot:
@@ -2113,6 +2478,12 @@ def lint_source(rel_posix: str, src: str) -> List[Finding]:
         )
         add("std-hashmap-hot", check_std_hashmap_hot(prod_code, lexed.line_starts))
         add("layout-niche-or-repr-c", check_layout_niche_or_repr_c(prod_code, delim, lexed.line_starts))
+        add(
+            "unhoisted-multi-index-loop",
+            check_unhoisted_multi_index_loop(prod_code, delim, lexed.line_starts),
+        )
+        add("dyn-in-hot-loop", check_dyn_in_hot_loop(prod_code, loop_spans, lexed.line_starts))
+        add("arc-clone-in-loop", check_arc_clone_in_loop(prod_code, loop_spans, lexed.line_starts))
 
     findings: List[Finding] = []
     for rule_id, ln, msg in raw_hits:
@@ -2189,6 +2560,8 @@ def lint_paths(root: Path, paths: Optional[Sequence[str]] = None) -> List[Findin
         except OSError as exc:
             raise RuntimeError(f"unable to read {fpath}: {exc}") from exc
         all_findings.extend(lint_source(rel_posix, src))
+    if paths is None:
+        all_findings.extend(_check_workspace_structural_rules(root))
     all_findings.sort(key=lambda f: (f.path, f.line, 0 if f.severity == "ERROR" else 1, f.rule))
     return all_findings
 
@@ -2212,6 +2585,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--strict",
         action="store_true",
         help="Fail (exit 1) on WARN findings as well as ERROR findings",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help=f"Path to ratchet baseline JSON (default: <root>/{DEFAULT_BASELINE_REL} when present)",
+    )
+    parser.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help="Write current per-crate WARN counts to the ratchet baseline JSON and exit 0",
+    )
+    parser.add_argument(
+        "--no-ratchet",
+        action="store_true",
+        help="Skip WARN ratchet baseline comparison",
     )
     parser.add_argument(
         "--json",
@@ -2244,7 +2632,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             for r in RULES.values():
                 scope = "hot" if r.hot_only else "all"
-                print(f"{r.severity:5s}  {r.rule_id:26s}  [{scope:3s}]  {r.summary}")
+                print(f"{r.severity:5s}  {r.rule_id:38s}  [{scope:3s}]  {r.summary}")
         return 0
 
     root = Path(args.root).resolve()
@@ -2256,6 +2644,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     errors = [f for f in findings if f.severity == "ERROR"]
     warns = [f for f in findings if f.severity == "WARN"]
 
+    baseline_path: Optional[Path] = None
+    if args.baseline:
+        baseline_path = Path(args.baseline)
+        if not baseline_path.is_absolute():
+            baseline_path = root / baseline_path
+    elif args.paths is None:
+        candidate = root / DEFAULT_BASELINE_REL
+        if candidate.is_file() or args.write_baseline:
+            baseline_path = candidate
+
+    if args.write_baseline:
+        if baseline_path is None:
+            baseline_path = root / DEFAULT_BASELINE_REL
+        payload = {
+            "warn_baseline": compute_warn_counts(findings),
+        }
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        baseline_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"perf_lint: wrote ratchet baseline to {baseline_path}")
+        return 0
+
+    regressions: List[str] = []
+    tighten_notes: List[str] = []
+    if not args.no_ratchet and args.paths is None and baseline_path is not None and baseline_path.is_file():
+        regressions, tighten_notes = check_ratchet_baseline(findings, baseline_path)
+
     if args.json:
         counts: Dict[str, int] = {}
         for f in findings:
@@ -2263,6 +2677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         payload = {
             "error_count": len(errors),
             "warn_count": len(warns),
+            "ratchet_regressions": regressions,
             "counts_by_rule": dict(sorted(counts.items())),
             "findings": [f.to_dict() for f in findings],
         }
@@ -2270,12 +2685,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         for f in findings:
             print(f.format_text())
+        for note in tighten_notes:
+            print(note)
+        for reg in regressions:
+            print(reg, file=sys.stderr)
         print(
-            f"perf_lint summary: {len(errors)} ERROR(s), {len(warns)} WARN(s)",
-            file=sys.stderr if errors or (args.strict and warns) else sys.stdout,
+            f"perf_lint summary: {len(errors)} ERROR(s), {len(warns)} WARN(s), {len(regressions)} ratchet regression(s)",
+            file=sys.stderr if errors or regressions or (args.strict and warns) else sys.stdout,
         )
 
-    if errors or (args.strict and warns):
+    if errors or regressions or (args.strict and warns):
         return 1
     return 0
 

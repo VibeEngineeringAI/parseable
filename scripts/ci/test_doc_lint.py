@@ -175,6 +175,21 @@ class TestDocLint(unittest.TestCase):
             self.assertEqual(rc2, 2)
             self.assertIn("GITHUB_BASE_REF", err2)
 
+    def test_markdown_extension_and_agents_line_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "notes.markdown").write_text("# Blocked\n", encoding="utf-8")
+            rc, _, err = _run_doc_lint(["--repo", str(repo)])
+            self.assertEqual(rc, 1)
+            self.assertIn("notes.markdown", err)
+            (repo / "notes.markdown").unlink()
+
+            (repo / "AGENTS.md").write_text("line\n" * 81, encoding="utf-8")
+            rc2, _, err2 = _run_doc_lint(["--repo", str(repo)])
+            self.assertEqual(rc2, 1)
+            self.assertIn("AGENTS.md", err2)
+
 
 if __name__ == "__main__":
     unittest.main()

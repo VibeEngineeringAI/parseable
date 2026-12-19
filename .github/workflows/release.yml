@@ -43,6 +43,8 @@ concurrency:
 env:
   NEXT_ASSETS_PATH: ${{ github.workspace }}/frontend/dist
   RELEASE_PROFILE: ${{ inputs.build-profile || 'release-lto' }}
+  FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
 
 jobs:
   build-frontend:
@@ -134,9 +136,12 @@ jobs:
           ref: ${{ github.sha }}
           path: .release-tools
           sparse-checkout: |
+            /dev
+            /scripts/install-forge.sh
             /scripts/build-release.sh
             /scripts/pgo-train.sh
             /scripts/ingest-performance
+            /tools/forge-pgo
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -179,6 +184,14 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
           components: ${{ inputs.pgo && 'llvm-tools-preview' || '' }}
+
+      - name: Install pinned VibeSWE/forge and lld
+        run: |
+          sudo apt-get update && sudo apt-get install -y lld
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -334,6 +347,13 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
 
+      - name: Install pinned VibeSWE/forge
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
@@ -451,6 +471,14 @@ jobs:
           targets: x86_64-unknown-linux-gnu
           components: ${{ inputs.pgo && 'llvm-tools-preview' || '' }}
 
+      - name: Install pinned VibeSWE/forge and lld
+        run: |
+          sudo apt-get install -y lld
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
@@ -560,6 +588,13 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: aarch64-apple-darwin
+
+      - name: Install pinned VibeSWE/forge
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
