@@ -63,6 +63,7 @@ use super::{
     CONNECT_TIMEOUT_SECS, DEFAULT_MAX_OBJECT_STORE_REQUESTS, ObjectStorage, ObjectStorageError,
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
     STREAM_METADATA_FILE_NAME,
+    listed_bodies::{self, StoreScope},
     metrics_layer::MetricLayer,
     object_storage::{max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix},
     partial_path,
@@ -176,6 +177,7 @@ impl ObjectStorageProvider for GcsConfig {
             client: Arc::new(gcs),
             bucket: self.bucket_name.clone(),
             root: StorePath::from(""),
+            scope: StoreScope::unique(),
         })
     }
 
@@ -196,6 +198,7 @@ pub struct Gcs {
     client: Arc<MetricLayer<LimitStore<GoogleCloudStorage>>>,
     bucket: String,
     root: StorePath,
+    scope: StoreScope,
 }
 
 impl Gcs {
@@ -305,21 +308,23 @@ impl Gcs {
         Ok(())
     }
 
+    /// The body of an object with the ETag it was served under.
     #[tracing::instrument(
         name = "gcs.get_object",
         skip(self),
         fields(path = %path, tenant = ?tenant_id, bytes = tracing::field::Empty)
     )]
-    async fn _get_object(
+    async fn _get_object_tagged(
         &self,
         path: &RelativePath,
         tenant_id: &Option<String>,
-    ) -> Result<Bytes, ObjectStorageError> {
+    ) -> Result<(Option<String>, Bytes), ObjectStorageError> {
         let resp = self.client.get(&to_object_store_path(path)).await;
         let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         increment_object_store_calls_by_date("GET", &Utc::now().date_naive().to_string(), tenant);
         match resp {
             Ok(resp) => {
+                let e_tag = resp.meta.e_tag.clone();
                 let body: Bytes = resp.bytes().await?;
                 tracing::Span::current().record("bytes", body.len());
                 increment_files_scanned_in_object_store_calls_by_date(
@@ -334,10 +339,19 @@ impl Gcs {
                     &Utc::now().date_naive().to_string(),
                     tenant,
                 );
-                Ok(body)
+                Ok((e_tag, body))
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    async fn _get_object(
+        &self,
+        path: &RelativePath,
+        tenant_id: &Option<String>,
+    ) -> Result<Bytes, ObjectStorageError> {
+        let (_, body) = self._get_object_tagged(path, tenant_id).await?;
+        Ok(body)
     }
 
     #[tracing::instrument(
@@ -731,6 +745,16 @@ impl ObjectStorage for Gcs {
         Ok(body)
     }
 
+    async fn get_listed_object(
+        &self,
+        object: &ObjectMeta,
+        tenant_id: &Option<String>,
+    ) -> Result<Bytes, ObjectStorageError> {
+        let path = RelativePath::new(object.location.as_ref());
+        listed_bodies::get_or_fetch(self.scope, object, self._get_object_tagged(path, tenant_id))
+            .await
+    }
+
     async fn get_objects(
         &self,
         base_path: Option<&RelativePath>,
@@ -745,7 +769,7 @@ impl ObjectStorage for Gcs {
         let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let mut list_stream = self.client.list(Some(&prefix));
 
-        let mut paths = vec![];
+        let mut objects = vec![];
         let mut files_scanned = 0;
 
         // Drain the listing first, then fetch. Awaiting each GET inside the
@@ -766,17 +790,13 @@ impl ObjectStorage for Gcs {
                 continue;
             }
 
-            paths.push(
-                RelativePath::from_path(meta.location.as_ref())
-                    .map_err(ObjectStorageError::PathError)?
-                    .to_relative_path_buf(),
-            );
+            objects.push(meta);
         }
 
         // `buffered` rather than `buffer_unordered`: callers of this generic
         // helper may rely on results following listing order.
-        let res: Vec<Bytes> = futures::stream::iter(paths)
-            .map(|path| async move { self.get_object(&path, tenant_id).await })
+        let res: Vec<Bytes> = futures::stream::iter(objects)
+            .map(|object| async move { self.get_listed_object(&object, tenant_id).await })
             .buffered(GET_OBJECTS_CONCURRENCY)
             .try_collect()
             .await?;

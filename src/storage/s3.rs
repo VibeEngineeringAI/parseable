@@ -68,6 +68,7 @@ use super::{
     CONNECT_TIMEOUT_SECS, DEFAULT_MAX_OBJECT_STORE_REQUESTS, ObjectStorage, ObjectStorageError,
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
     STREAM_METADATA_FILE_NAME,
+    listed_bodies::{self, StoreScope},
     metrics_layer::MetricLayer,
     object_storage::{max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix},
     partial_path, to_object_store_path,
@@ -381,6 +382,7 @@ impl ObjectStorageProvider for S3Config {
             client: Arc::new(s3),
             bucket: self.bucket_name.clone(),
             root: StorePath::from(""),
+            scope: StoreScope::unique(),
         })
     }
 
@@ -394,6 +396,7 @@ pub struct S3 {
     client: Arc<MetricLayer<LimitStore<AmazonS3>>>,
     bucket: String,
     root: StorePath,
+    scope: StoreScope,
 }
 
 impl S3 {
@@ -504,16 +507,17 @@ impl S3 {
         Ok(())
     }
 
+    /// The body of an object with the ETag it was served under.
     #[tracing::instrument(
         name = "s3.get_object",
         skip(self),
         fields(path = %path, tenant = ?tenant_id, bytes = tracing::field::Empty)
     )]
-    async fn _get_object(
+    async fn _get_object_tagged(
         &self,
         path: &RelativePath,
         tenant_id: &Option<String>,
-    ) -> Result<Bytes, ObjectStorageError> {
+    ) -> Result<(Option<String>, Bytes), ObjectStorageError> {
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let resp = self.client.get(&to_object_store_path(path)).await;
         increment_object_store_calls_by_date(
@@ -524,6 +528,7 @@ impl S3 {
 
         match resp {
             Ok(resp) => {
+                let e_tag = resp.meta.e_tag.clone();
                 let body = resp.bytes().await?;
                 tracing::Span::current().record("bytes", body.len());
                 increment_files_scanned_in_object_store_calls_by_date(
@@ -538,10 +543,19 @@ impl S3 {
                     &Utc::now().date_naive().to_string(),
                     tenant_str,
                 );
-                Ok(body)
+                Ok((e_tag, body))
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    async fn _get_object(
+        &self,
+        path: &RelativePath,
+        tenant_id: &Option<String>,
+    ) -> Result<Bytes, ObjectStorageError> {
+        let (_, body) = self._get_object_tagged(path, tenant_id).await?;
+        Ok(body)
     }
 
     #[tracing::instrument(
@@ -962,6 +976,16 @@ impl ObjectStorage for S3 {
         Ok(body)
     }
 
+    async fn get_listed_object(
+        &self,
+        object: &ObjectMeta,
+        tenant_id: &Option<String>,
+    ) -> Result<Bytes, ObjectStorageError> {
+        let path = RelativePath::new(object.location.as_ref());
+        listed_bodies::get_or_fetch(self.scope, object, self._get_object_tagged(path, tenant_id))
+            .await
+    }
+
     async fn get_objects(
         &self,
         base_path: Option<&RelativePath>,
@@ -977,7 +1001,7 @@ impl ObjectStorage for S3 {
 
         let mut list_stream = self.client.list(Some(&prefix));
 
-        let mut paths = vec![];
+        let mut objects = vec![];
         let mut files_scanned = 0;
 
         // Drain the listing first, then fetch. Awaiting each GET inside the
@@ -998,17 +1022,13 @@ impl ObjectStorage for S3 {
                 continue;
             }
 
-            paths.push(
-                RelativePath::from_path(meta.location.as_ref())
-                    .map_err(ObjectStorageError::PathError)?
-                    .to_relative_path_buf(),
-            );
+            objects.push(meta);
         }
 
         // `buffered` rather than `buffer_unordered`: callers of this generic
         // helper may rely on results following listing order.
-        let res: Vec<Bytes> = futures::stream::iter(paths)
-            .map(|path| async move { self.get_object(&path, tenant_id).await })
+        let res: Vec<Bytes> = futures::stream::iter(objects)
+            .map(|object| async move { self.get_listed_object(&object, tenant_id).await })
             .buffered(GET_OBJECTS_CONCURRENCY)
             .try_collect()
             .await?;
@@ -2523,5 +2543,123 @@ mod single_put_read_tests {
                 other => panic!("unexpected result {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use clap::{Args, FromArgMatches};
+
+    use super::S3Config;
+    use crate::{storage::ObjectStorageProvider, test_http::serve_keep_alive};
+
+    fn config(endpoint: &str) -> S3Config {
+        let matches = S3Config::augment_args(clap::Command::new("s3")).get_matches_from([
+            "s3",
+            "--endpoint-url",
+            endpoint.trim_end_matches('/'),
+            "--access-key-id",
+            "key",
+            "--secret-key",
+            "secret",
+            "--region",
+            "us-east-1",
+            "--bucket-name",
+            "bucket",
+        ]);
+        S3Config::from_arg_matches(&matches).unwrap()
+    }
+
+    /// A query on another node's stream lists `.stream/` every time, but reads
+    /// only what the listing shows to have changed since the last query.
+    #[tokio::test]
+    async fn unchanged_stream_metadata_is_listed_but_not_read_again() {
+        let objects = Arc::new(Mutex::new(vec![
+            (".schema", 1, "canonical"),
+            (".ingestor.a.schema", 1, "a"),
+            (".stream.json", 1, "{}"),
+        ]));
+        let (lists, gets) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let server = {
+            let (objects, lists, gets) = (objects.clone(), lists.clone(), gets.clone());
+            serve_keep_alive(move |request| {
+                let objects = objects.lock().unwrap();
+                if let Some(name) = request.path.strip_prefix("/bucket/logs/.stream/") {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    let (_, version, body) = objects.iter().find(|(n, ..)| *n == name).unwrap();
+                    return (200, format!("etag: \"{version}\"\r\n"), body.to_string());
+                }
+                lists.fetch_add(1, Ordering::SeqCst);
+                let contents = objects
+                    .iter()
+                    .map(|(name, version, body)| {
+                        format!(
+                            "<Contents><Key>logs/.stream/{name}</Key>\
+                             <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                             <ETag>&quot;{version}&quot;</ETag><Size>{}</Size></Contents>",
+                            body.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .concat();
+                let listing = format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                );
+                (200, String::new(), listing)
+            })
+            .await
+        };
+        let storage = config(&server.base_url).construct_client();
+        let read = || async {
+            let mut read = storage
+                .schema_objects("logs", &None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(_, body)| body)
+                .collect::<Vec<_>>();
+            read.extend(
+                storage
+                    .get_objects(
+                        Some(relative_path::RelativePath::new("logs/.stream")),
+                        Box::new(|name| name.ends_with("stream.json")),
+                        &None,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let requests = (
+                lists.swap(0, Ordering::SeqCst),
+                gets.swap(0, Ordering::SeqCst),
+            );
+            (read, requests)
+        };
+        assert_eq!(
+            read().await,
+            (vec!["canonical".into(), "a".into(), "{}".into()], (2, 3))
+        );
+        assert_eq!(
+            read().await,
+            (vec!["canonical".into(), "a".into(), "{}".into()], (2, 0))
+        );
+        // Another node rewrites its schema and one more node appears.
+        objects.lock().unwrap()[1] = (".ingestor.a.schema", 2, "b");
+        objects.lock().unwrap().push((".ingestor.c.schema", 1, "c"));
+        assert_eq!(
+            read().await,
+            (
+                vec!["canonical".into(), "b".into(), "c".into(), "{}".into()],
+                (2, 2)
+            )
+        );
+        // The same paths in another configured store are not shared.
+        let other = config(&server.base_url).construct_client();
+        other.schema_objects("logs", &None).await.unwrap();
+        assert_eq!(gets.load(Ordering::SeqCst), 3);
     }
 }

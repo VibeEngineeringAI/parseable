@@ -1309,8 +1309,8 @@ fn partitioned_scan_files<T: ScanFile>(
                 }
             }
 
-            let mut pf = PartitionedFile::new(file_path, file_size)
-                .with_metadata_size_hint(tail_hint);
+            let mut pf =
+                PartitionedFile::new(file_path, file_size).with_metadata_size_hint(tail_hint);
             if let Some(file_stats) = file_stats {
                 pf = pf.with_statistics(Arc::new(file_stats));
             }

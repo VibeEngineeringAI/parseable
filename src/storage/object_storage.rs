@@ -1025,6 +1025,17 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
         path: &RelativePath,
         tenant_id: &Option<String>,
     ) -> Result<Bytes, ObjectStorageError>;
+    /// Read an object that a listing made by the same caller just reported.
+    /// Stores that list ETags may answer from the body they last read under
+    /// that ETag; the result is as fresh as the listing either way.
+    async fn get_listed_object(
+        &self,
+        object: &ObjectMeta,
+        tenant_id: &Option<String>,
+    ) -> Result<Bytes, ObjectStorageError> {
+        self.get_object(RelativePath::new(object.location.as_ref()), tenant_id)
+            .await
+    }
     // TODO: make the filter function optional as we may want to get all objects
     async fn get_objects(
         &self,
@@ -1061,8 +1072,7 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
                 return None;
             }
             Some(async move {
-                let path = RelativePathBuf::from(object.location.as_ref());
-                self.get_object(&path, tenant_id)
+                self.get_listed_object(&object, tenant_id)
                     .await
                     .map(|bytes| (name, bytes))
             })
