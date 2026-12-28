@@ -166,6 +166,8 @@ pub enum JsonFlattenError {
     FieldIsArray(String),
     #[error("Ingestion failed as field {0} contains a period in the value")]
     FieldContainsPeriod(String),
+    #[error("Ingestion failed as field {0} contains an unsafe character in the value")]
+    FieldContainsUnsafeCharacter(String),
     #[error("Ingestion failed as field {0} is not a string")]
     FieldNotString(String),
     #[error("Field {0} is not in the correct datetime format")]
@@ -273,7 +275,6 @@ fn flatten_inner<const CHARGE_STRUCTURAL: bool>(
         Value::Object(nested_dict) => {
             if validation_required {
                 validate_time_partition(nested_dict, time_partition, time_partition_limit)?;
-                validate_custom_partition(nested_dict, custom_partition)?;
             }
             let prior = budget.used();
             if CHARGE_STRUCTURAL {
@@ -281,15 +282,20 @@ fn flatten_inner<const CHARGE_STRUCTURAL: bool>(
             }
             // Rebuilding a map without nested objects or arrays of objects re-inserts every
             // key unchanged and in the same order, so skip it.
-            if !object_needs_flattening(nested_dict) {
-                return Ok(());
+            if object_needs_flattening(nested_dict) {
+                let original = std::mem::take(nested_dict);
+                let mut map = Map::with_capacity(original.len());
+                // Array padding can fail after the base row and earlier arrays were charged.
+                flatten_object(&mut map, None, original, separator, budget)
+                    .inspect_err(|_| budget.used = prior)?;
+                *nested_dict = map;
             }
-            let original = std::mem::take(nested_dict);
-            let mut map = Map::with_capacity(original.len());
-            // Array padding can fail after the base row and earlier arrays were charged.
-            flatten_object(&mut map, None, original, separator, budget)
-                .inspect_err(|_| budget.used = prior)?;
-            *nested_dict = map;
+            // Only the flattened row holds the values that name staging files: a nested
+            // `{"user": {"id": ..}}` overwrites a top level `user_id`.
+            if validation_required {
+                validate_custom_partition(nested_dict, custom_partition)
+                    .inspect_err(|_| budget.used = prior)?;
+            }
         }
         Value::Array(arr) => {
             for nested_value in arr {
@@ -443,8 +449,23 @@ fn charge_structural_object(
     })
 }
 
+/// True if `value` holds a path separator or a control character. Custom partition values
+/// become part of staging file names, so such a value could name a file in another directory.
+pub fn is_unsafe_in_file_name(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| matches!(c, '/' | '\\') || c.is_control())
+}
+
+#[cold]
+#[inline(never)]
+pub fn err_unsafe_character(field: &str) -> JsonFlattenError {
+    JsonFlattenError::FieldContainsUnsafeCharacter(field.to_owned())
+}
+
 // Validates the presence and content of custom partition fields, that it is
-// not null, empty, an object , an array, or contain a `.` when serialized
+// not null, empty, an object, an array, or contain a `.`, a path separator or a
+// control character when serialized
 pub fn validate_custom_partition(
     value: &Map<String, Value>,
     custom_partition: Option<&String>,
@@ -462,7 +483,8 @@ pub fn validate_custom_partition(
             ));
         };
 
-        // The field should not be null, empty, an object, an array or contain a `.` in the value
+        // The field should not be null, empty, an object, an array or contain a `.` or an
+        // unsafe character in the value
         match field_value {
             Value::Null => {
                 return Err(JsonFlattenError::FieldEmptyOrNull(trimmed_field.to_owned()));
@@ -480,6 +502,9 @@ pub fn validate_custom_partition(
                 return Err(JsonFlattenError::FieldContainsPeriod(
                     trimmed_field.to_owned(),
                 ));
+            }
+            Value::String(s) if is_unsafe_in_file_name(s) => {
+                return Err(err_unsafe_character(trimmed_field));
             }
             Value::Number(n) if n.is_f64() => {
                 return Err(JsonFlattenError::FieldContainsPeriod(
@@ -1591,8 +1616,8 @@ pub const GENEROUS_LIMITS: FlattenLimits = FlattenLimits {
     max_bytes_per_request: 1 << 30,
 };
 
-/// Verbatim copies of the flattening functions before the no-op fast paths, kept as a
-/// differential oracle for tests.
+/// Copies of the flattening functions before the no-op fast paths, kept as a differential
+/// oracle for tests. Custom partitions are validated after flattening, as in `flatten`.
 #[cfg(any(test, feature = "test-support"))]
 pub mod legacy {
     use std::collections::BTreeMap;
@@ -1611,13 +1636,13 @@ pub mod legacy {
     ) -> Result<(), JsonFlattenError> {
         match nested_value {
             Value::Object(nested_dict) => {
-                if validation_required {
-                    validate_custom_partition(nested_dict, custom_partition)?;
-                }
                 let original = std::mem::take(nested_dict);
                 let mut map = Map::with_capacity(original.len());
                 flatten_object(&mut map, None, original, separator)?;
                 *nested_dict = map;
+                if validation_required {
+                    validate_custom_partition(nested_dict, custom_partition)?;
+                }
             }
             Value::Array(arr) => {
                 for nested_value in arr {
@@ -2840,6 +2865,63 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    fn flatten_partitioned_by_user_id(
+        value: &mut Value,
+        budget: &mut FlattenBudget,
+    ) -> Result<(), JsonFlattenError> {
+        let partition = "user_id".to_owned();
+        flatten(value, "_", None, None, Some(&partition), true, budget)
+    }
+
+    #[test]
+    fn custom_partition_is_validated_after_nested_keys_overwrite_it() {
+        for (nested, expected) in [
+            (json!({"id": "../../x"}), "contains a period in the value"),
+            (
+                json!({"id": "a/b"}),
+                "contains an unsafe character in the value",
+            ),
+            (json!({"id": null}), "is empty or 'null'"),
+            (json!([{"id": "x"}]), "is an array"),
+        ] {
+            let mut budget = FlattenBudget::new(GENEROUS_LIMITS);
+            let mut value = json!({"user_id": "safe", "user": nested});
+            let err = flatten_partitioned_by_user_id(&mut value, &mut budget).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Ingestion failed as field user_id {expected}")
+            );
+            assert_eq!(budget.used(), FlattenCost::default());
+        }
+    }
+
+    #[test]
+    fn custom_partition_can_come_from_a_nested_key() {
+        let mut budget = FlattenBudget::new(GENEROUS_LIMITS);
+        let mut value = json!({"user": {"id": "x"}});
+        flatten_partitioned_by_user_id(&mut value, &mut budget).unwrap();
+        assert_eq!(value, json!({"user_id": "x"}));
+    }
+
+    #[test]
+    fn custom_partition_rejects_unsafe_characters() {
+        for unsafe_value in ["a/b", "/a", "a\\b", "a\nb", "a\0", "a\u{85}"] {
+            let mut budget = FlattenBudget::new(GENEROUS_LIMITS);
+            let mut value = json!({"user_id": unsafe_value});
+            let err = flatten_partitioned_by_user_id(&mut value, &mut budget).unwrap_err();
+            assert!(
+                matches!(&err, JsonFlattenError::FieldContainsUnsafeCharacter(f) if f == "user_id"),
+                "{unsafe_value:?}: {err}"
+            );
+            assert_eq!(budget.used(), FlattenCost::default());
+        }
+        for safe_value in ["alice", "a b", "a-b_c=d", "élan", "日本"] {
+            let mut budget = FlattenBudget::new(GENEROUS_LIMITS);
+            let mut value = json!({"user_id": safe_value});
+            flatten_partitioned_by_user_id(&mut value, &mut budget).unwrap();
+        }
     }
 
     #[test]

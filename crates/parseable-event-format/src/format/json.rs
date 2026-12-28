@@ -49,7 +49,9 @@ use super::EventFormat;
 use super::{detect_schema_conflicts, rename_conflicting_fields_in_json};
 use parseable_common::{SchemaVersion, StreamType, TelemetryType};
 use parseable_json::{
-    flatten::{FlattenBudget, FlattenCost, string_json_len},
+    flatten::{
+        FlattenBudget, FlattenCost, err_unsafe_character, is_unsafe_in_file_name, string_json_len,
+    },
     strict::{FlatRowSink, parse_flat_rows},
 };
 
@@ -1423,6 +1425,9 @@ fn is_known_scalar_type(data_type: &DataType) -> bool {
 
 /// Extracts custom partition values from provided JSON object
 /// e.g. `json: {"status": 400, "msg": "Hello, World!"}, custom_partition_list: ["status"]` returns `{"status" => 400}`
+///
+/// The values name staging files, so one that could name another directory is an error here
+/// too, whether or not the caller validated the row.
 pub fn extract_custom_partition_values(
     json: &Value,
     custom_partition_list: &[&str],
@@ -1443,6 +1448,9 @@ pub fn extract_custom_partition_values(
             .to_owned();
         let custom_partition_value = match custom_partition_value {
             e @ Value::Number(_) | e @ Value::Bool(_) => e.to_string(),
+            Value::String(s) if is_unsafe_in_file_name(&s) => {
+                return Err(err_unsafe_character(custom_partition_field.trim()).into());
+            }
             Value::String(s) => s,
             _ => "".to_string(),
         };
@@ -1792,6 +1800,19 @@ mod tests {
             err.to_string(),
             "Missing field for custom partition in json: region"
         );
+    }
+
+    #[test]
+    fn custom_partition_unsafe_in_file_name_returns_error() {
+        for region in ["../../x", "a/b", "a\\b", "a\nb"] {
+            let value = json!({"region": region});
+            let err = extract_custom_partition_values(&value, &[" region "]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Ingestion failed as field region contains an unsafe character in the value"
+            );
+            assert!(custom_partition_event(value).is_err());
+        }
     }
 
     #[test]
