@@ -157,6 +157,9 @@ impl<T> Drop for AbortQueryOnDrop<T> {
     }
 }
 
+/// Bytes read from the end of a Parquet file whose metadata size is unknown.
+pub(crate) const PARQUET_METADATA_SIZE_HINT: usize = 2 * 1024 * 1024;
+
 pub static QUERY_SESSION: Lazy<InMemorySessionContext> = Lazy::new(|| {
     let ctx = Query::create_session_context(PARSEABLE.storage());
     InMemorySessionContext {
@@ -853,7 +856,10 @@ impl Query {
         // parquet footers in the 1-2 MiB range; sizing the hint above
         // the actual footer collapses the two-read fallback into a
         // single GET per file, saving a round trip on every file open.
-        config.options_mut().execution.parquet.metadata_size_hint = Some(2 * 1024 * 1024);
+        // Files listed in a manifest get their own, usually far smaller hint
+        // (`parquet_tail_hint`); this one serves the rest and caps theirs.
+        config.options_mut().execution.parquet.metadata_size_hint =
+            Some(PARQUET_METADATA_SIZE_HINT);
         config
             .options_mut()
             .execution
