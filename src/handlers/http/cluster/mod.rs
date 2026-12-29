@@ -38,7 +38,7 @@ use serde_json::error::Error as SerdeError;
 use serde_json::{Value as JsonValue, to_vec};
 use tracing::{error, warn};
 use url::Url;
-use utils::{IngestionStats, QueriedStats, StorageStats, check_liveness, to_url_string};
+use utils::{IngestionStats, NodeState, QueriedStats, StorageStats, check_liveness, to_url_string};
 
 use crate::INTRA_CLUSTER_CLIENT;
 use crate::handlers::http::middleware::{
@@ -1321,20 +1321,28 @@ pub async fn get_node_info<T: Metadata + DeserializeOwned>(
     Ok(metadata)
 }
 /// remove a node from the cluster
-/// check liveness of the node
-/// if the node is live, return an error
-/// if the node is not live, remove the node from the cluster
+/// only if nothing answers at its address, see [`utils::node_state`]
 /// remove the node metadata from the object store
 pub async fn remove_node(node_url: Path<String>) -> Result<impl Responder, PostError> {
-    let domain_name = utils::node_url(&to_url_string(node_url.into_inner()))
-        .ok_or_else(|| PostError::Invalid(anyhow::anyhow!("This is not the address of a node")))?
-        .to_string();
-
-    if check_liveness(&domain_name).await {
-        return Err(PostError::Invalid(anyhow::anyhow!(
-            "The node is currently live and cannot be removed"
-        )));
+    let node = utils::node_url(&to_url_string(node_url.into_inner()))
+        .ok_or_else(|| PostError::Invalid(anyhow::anyhow!("This is not the address of a node")))?;
+    match utils::node_state(&INTRA_CLUSTER_CLIENT, &node, Duration::from_secs(3)).await {
+        NodeState::Gone => {}
+        NodeState::Live => {
+            return Err(PostError::Invalid(anyhow::anyhow!(
+                "The node is currently live and cannot be removed"
+            )));
+        }
+        NodeState::Unclear(reason) => {
+            return Err(PostError::Invalid(anyhow::anyhow!(
+                "{node} may be running and was not removed. Asking it failed: {reason}. To remove \
+                 it, stop what answers there. If its certificate is refused, this node needs the \
+                 CA in P_TRUSTED_CA_CERTS_DIR and a restart, or that node a certificate for this \
+                 address. A node with https goes by its whole address, https://host:port/"
+            )));
+        }
     }
+    let domain_name = node.to_string();
 
     // Delete ingestor metadata
     let removed_ingestor = PARSEABLE
@@ -2361,6 +2369,30 @@ mod standalone_isolation_tests {
         let _ = store.delete_object(&path, &None).await;
         assert!(removed.is_ok(), "{:?}", removed.err());
         assert!(left.is_err());
+    }
+
+    /// This node may refuse the certificate of one that runs well.
+    #[tokio::test]
+    async fn nodes_that_may_be_running_are_not_removed() {
+        crate::parseable::install_default_test_parseable();
+        let node = crate::test_http::serve_tls().await;
+        let mut record = NodeMetadata {
+            domain_name: node.base_url.clone(),
+            node_id: format!("running{}", ulid::Ulid::new()).to_lowercase(),
+            ..NodeMetadata::default()
+        };
+        record.node_type = NodeType::Ingestor;
+        let metastore = &PARSEABLE.metastore;
+        metastore.put_node_metadata(&record).await.unwrap();
+
+        let answer = remove_node(Path::from(node.base_url.clone())).await;
+        let kept = metastore
+            .delete_node_metadata(&node.base_url, NodeType::Ingestor)
+            .await;
+        let refusal = answer.err().unwrap().to_string();
+        assert!(kept.unwrap(), "{refusal}");
+        assert!(refusal.contains("UnknownIssuer"), "{refusal}");
+        assert!(refusal.contains("P_TRUSTED_CA_CERTS_DIR"), "{refusal}");
     }
 
     #[tokio::test]
