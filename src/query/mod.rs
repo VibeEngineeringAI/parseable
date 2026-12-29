@@ -18,6 +18,7 @@
 
 mod latest_n;
 mod listing_table_builder;
+pub(crate) mod referenced_columns;
 pub mod stream_schema_provider;
 
 // Server-independent planner/executor pieces live in `parseable-query-core`;

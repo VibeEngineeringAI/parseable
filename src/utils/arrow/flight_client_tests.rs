@@ -18,14 +18,18 @@
 
 //! What the querier asks ingestors for, and how, against real sockets.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
     flight_service_server::{FlightService, FlightServiceServer},
 };
+use arrow_schema::{DataType, Field, Schema};
 use futures::stream::{self, BoxStream};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::Barrier};
 use tonic::{Request, Response, Status, Streaming, transport::Server};
@@ -38,6 +42,7 @@ use crate::handlers::http::modal::{IngestorMetadata, NodeType};
 struct Ingestor {
     value: i64,
     together: Arc<Barrier>,
+    asked: Arc<Mutex<Vec<Ticket>>>,
 }
 
 type Answer<T> = Result<Response<T>, Status>;
@@ -52,7 +57,12 @@ impl FlightService for Ingestor {
     type ListActionsStream = BoxStream<'static, Result<ActionType, Status>>;
     type DoExchangeStream = BoxStream<'static, Result<FlightData, Status>>;
 
-    async fn do_get(&self, _: Request<Ticket>) -> Answer<Self::DoGetStream> {
+    async fn do_get(&self, request: Request<Ticket>) -> Answer<Self::DoGetStream> {
+        let ticket = request.into_inner();
+        self.asked.lock().unwrap().push(ticket.clone());
+        if ticket.ticket == "unknown column" {
+            return Err(Status::internal("Failed to parse query"));
+        }
         self.together.wait().await;
         let value = Arc::new(Int64Array::from(vec![self.value])) as _;
         let batch = RecordBatch::try_from_iter([("value", value)]).unwrap();
@@ -181,19 +191,95 @@ async fn ingestors_are_asked_together_and_answer_in_order() {
     let together = Arc::new(Barrier::new(3));
     let mut nodes = Vec::new();
     for value in [3, 1, 2] {
-        let together = together.clone();
-        nodes.push(metadata(start(Ingestor { value, together }).await));
+        let ingestor = Ingestor {
+            value,
+            together: together.clone(),
+            asked: Arc::default(),
+        };
+        nodes.push(metadata(start(ingestor).await));
     }
     let unreachable = {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap().port()
     };
     nodes.insert(1, metadata(unreachable));
-    let answers = run_do_get_rpc_on_all(nodes, "{}");
+    let answers = run_do_get_rpc_on_all(nodes, "{}", None);
     let answers = tokio::time::timeout(Duration::from_secs(20), answers)
         .await
         .expect("ingestors were asked one after the other");
     assert!(answers[1].is_err());
     let rows: Vec<_> = answers.into_iter().flatten().flatten().collect();
     assert_eq!(values(&rows), [3, 1, 2]);
+}
+
+/// An ingestor answers for its own schema, which can lack a column that only
+/// others have received. Its rows must not go missing over that.
+#[tokio::test]
+async fn ingestor_that_lacks_a_column_is_asked_for_whole_rows() {
+    let asked = Arc::<Mutex<Vec<Ticket>>>::default();
+    let ingestor = Ingestor {
+        value: 5,
+        together: Arc::new(Barrier::new(1)),
+        asked: asked.clone(),
+    };
+    let ingestor = metadata(start(ingestor).await);
+    let ask =
+        |whole_rows| run_do_get_rpc_on_all(vec![ingestor.clone()], "unknown column", whole_rows);
+    assert!(ask(None).await[0].is_err());
+    let answers = ask(Some("{}")).await;
+    assert_eq!(values(answers[0].as_ref().unwrap()), [5]);
+    let asked: Vec<_> = asked.lock().unwrap().drain(..).map(|t| t.ticket).collect();
+    assert_eq!(asked, ["unknown column", "unknown column", "{}"]);
+}
+
+#[tokio::test]
+async fn ingestors_are_asked_for_the_columns_a_query_reads() {
+    use datafusion::{datasource::empty::EmptyTable, prelude::SessionContext};
+    let column = |name: &str| Field::new(name, DataType::Utf8, true);
+    let schema = Arc::new(Schema::new(vec![
+        column("p_timestamp"),
+        column("B \"q\" c.d"),
+        column("unused"),
+    ]));
+    let ctx = SessionContext::new();
+    ctx.register_table("logs", Arc::new(EmptyTable::new(schema.clone())))
+        .unwrap();
+    let tickets = async |sql: &str| {
+        let query = serde_json::json!({"query": sql, "startTime": "10m", "endTime": "now"});
+        let query = serde_json::from_value(query).unwrap();
+        let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+        let asked_for = |ticket: String| {
+            let ticket: serde_json::Value = serde_json::from_str(&ticket).unwrap();
+            assert_eq!(
+                (&ticket["startTime"], &ticket["endTime"]),
+                (&"10m".into(), &"now".into())
+            );
+            ticket["query"].as_str().unwrap().to_owned()
+        };
+        let (ticket, whole_rows) = super::recent_rows_tickets(&query, "logs", &plan, &schema, None);
+        (asked_for(ticket), whole_rows.map(asked_for))
+    };
+    let whole_rows = r#"select * from "logs""#.to_owned();
+    assert_eq!(
+        tickets(r#"select max("B ""q"" c.d") from logs"#).await,
+        (
+            r#"select "p_timestamp", "B ""q"" c.d" from "logs""#.to_owned(),
+            Some(whole_rows.clone())
+        )
+    );
+    assert_eq!(tickets("select * from logs").await, (whole_rows, None));
+}
+
+#[test]
+fn columns_an_ingestor_did_not_send_read_as_null() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("unused", DataType::Utf8View, true),
+        Field::new("value", DataType::Int64, true),
+    ]));
+    let answer = Arc::new(Int64Array::from(vec![4])) as _;
+    let answer = RecordBatch::try_from_iter([("value", answer)]).unwrap();
+    let rows = super::concat_ingestor_batches(&schema, vec![&answer]).unwrap();
+    assert_eq!(rows.schema(), schema);
+    assert_eq!(rows.column(0).null_count(), 1);
+    assert_eq!(values(&[rows.project(&[1]).unwrap()]), [4]);
 }
