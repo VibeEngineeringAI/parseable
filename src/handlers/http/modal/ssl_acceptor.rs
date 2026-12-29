@@ -42,6 +42,18 @@ pub fn trusted_ca_certs(dir: Option<&Path>) -> anyhow::Result<Vec<CertificateDer
     Ok(certs)
 }
 
+/// What a node with the certificate file `cert` presents to its clients: the
+/// certificates in there, and the trusted ones, which can be intermediate.
+pub fn server_certs(
+    cert: &Path,
+    trusted: Option<&Path>,
+) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let cert_file = &mut BufReader::new(File::open(cert)?);
+    let mut certs = rustls_pemfile::certs(cert_file).collect::<Result<Vec<_>, _>>()?;
+    certs.append(&mut trusted_ca_certs(trusted)?);
+    Ok(certs)
+}
+
 pub fn get_ssl_acceptor(
     tls_cert: &Option<PathBuf>,
     tls_key: &Option<PathBuf>,
@@ -54,11 +66,8 @@ pub fn get_ssl_acceptor(
                 .with_safe_default_protocol_versions()?
                 .with_no_client_auth();
 
-            let cert_file = &mut BufReader::new(File::open(cert)?);
+            let certs = server_certs(cert, other_certs.as_deref())?;
             let key_file = &mut BufReader::new(File::open(key)?);
-
-            let mut certs = rustls_pemfile::certs(cert_file).collect::<Result<Vec<_>, _>>()?;
-            certs.append(&mut trusted_ca_certs(other_certs.as_deref())?);
             let private_key = rustls_pemfile::private_key(key_file)?
                 .ok_or(anyhow::anyhow!("Could not parse private key."))?;
 

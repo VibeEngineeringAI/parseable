@@ -241,7 +241,7 @@ fn flight_has_its_own_port_on_the_host_of_the_node() {
 async fn https_ingestors_answer_over_tls() {
     let certs = flight_test_certs::write();
     let file = |name: &str| certs.path().join(name);
-    let server = server_builder(Some(&file("node.pem")), Some(&file("node.key")));
+    let server = server_builder(Some(&file("node.pem")), Some(&file("node.key")), None);
     let port = start_on(server.unwrap(), Ingestor::new(5)).await;
     let ask = async |host: &str, ca_certs: Option<&str>, skip_verify| {
         let ca_certs = ca_certs.map(&file);
@@ -265,6 +265,32 @@ async fn https_ingestors_answer_over_tls() {
                 assert_eq!(status.code(), Code::Unavailable);
                 let causes = super::causes(&status);
                 assert!(causes.contains(reason), "{causes}");
+            }
+        }
+    }
+}
+
+/// The HTTP server also presents the certificates of the trusted directory, so
+/// the intermediate one can be there instead of in the certificate file.
+#[tokio::test]
+async fn https_ingestors_present_their_intermediate_certificates() {
+    let certs = flight_test_certs::write();
+    let file = |name: &str| certs.path().join(name);
+    let (cert, key, trusted) = (file("leaf.pem"), file("node.key"), file("intermediate"));
+    let config = Arc::new(flight_tls::client_config(Some(&file("ca")), false).unwrap());
+    for (trusted, answers) in [(None, false), (Some(trusted.as_path()), true)] {
+        let server = server_builder(Some(&cert), Some(&key), trusted).unwrap();
+        let port = start_on(server, Ingestor::new(5)).await;
+        let url = format!("https://127.0.0.1:{port}").parse().unwrap();
+        match super::connect_to(url, Some(config.clone()), "token").await {
+            Ok(mut client) => {
+                assert!(answers);
+                let rows = super::do_get(&mut client, "{}").await.unwrap();
+                assert_eq!(values(&rows), [5]);
+            }
+            Err(status) => {
+                let causes = super::causes(&status);
+                assert!(!answers && causes.contains("UnknownIssuer"), "{causes}");
             }
         }
     }

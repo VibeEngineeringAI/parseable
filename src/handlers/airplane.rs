@@ -19,6 +19,7 @@
 use arrow_flight::PollInfo;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_schema::ArrowError;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Instant;
@@ -30,6 +31,7 @@ use futures_util::Future;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
 
+use crate::handlers::http::modal::ssl_acceptor::server_certs;
 use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
@@ -340,6 +342,7 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
     let server = server_builder(
         PARSEABLE.options.tls_cert_path.as_deref(),
         PARSEABLE.options.tls_key_path.as_deref(),
+        PARSEABLE.options.trusted_ca_certs_path.as_deref(),
     );
 
     async move {
@@ -365,12 +368,23 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
 }
 
 /// A server with TLS if the node has a certificate. If that cannot be used
-/// there is no server: clients of such a node do not expect plaintext.
-pub(crate) fn server_builder(cert: Option<&Path>, key: Option<&Path>) -> anyhow::Result<Server> {
+/// there is no server: clients of such a node do not expect plaintext. They get
+/// the same certificates as from the HTTP server.
+pub(crate) fn server_builder(
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    trusted: Option<&Path>,
+) -> anyhow::Result<Server> {
     let (Some(cert), Some(key)) = (cert, key) else {
         return Ok(Server::builder());
     };
-    let identity = Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
+    let mut chain = String::new();
+    for cert in server_certs(cert, trusted)? {
+        let cert = BASE64_STANDARD.encode(cert);
+        chain.extend(["-----BEGIN CERTIFICATE-----\n", &cert]);
+        chain.push_str("\n-----END CERTIFICATE-----\n");
+    }
+    let identity = Identity::from_pem(chain, std::fs::read(key)?);
     Ok(Server::builder().tls_config(ServerTlsConfig::new().identity(identity))?)
 }
 
@@ -413,18 +427,18 @@ mod flight_auth_tests {
     fn a_node_with_a_certificate_never_serves_plaintext() {
         let certs = crate::utils::arrow::flight_test_certs::write();
         let (cert, key) = (certs.path().join("node.pem"), certs.path().join("node.key"));
-        assert!(server_builder(None, None).is_ok());
-        assert!(server_builder(Some(&cert), Some(&key)).is_ok());
+        assert!(server_builder(None, None, None).is_ok());
+        assert!(server_builder(Some(&cert), Some(&key), None).is_ok());
         let missing = certs.path().join("missing");
-        assert!(server_builder(Some(&missing), Some(&key)).is_err());
-        assert!(server_builder(Some(&cert), Some(&missing)).is_err());
-        assert!(server_builder(Some(&cert), Some(&cert)).is_err());
+        assert!(server_builder(Some(&missing), Some(&key), None).is_err());
+        assert!(server_builder(Some(&cert), Some(&missing), None).is_err());
+        assert!(server_builder(Some(&cert), Some(&cert), None).is_err());
 
         // The HTTP server accepts comments in any encoding around it.
         let mut commented = b"Subject: CN = M\xfcller\n".to_vec();
         commented.extend(std::fs::read(&cert).unwrap());
         std::fs::write(&cert, commented).unwrap();
-        assert!(server_builder(Some(&cert), Some(&key)).is_ok());
+        assert!(server_builder(Some(&cert), Some(&key), None).is_ok());
     }
 
     fn session_cookie_request<T>(payload: T, session_id: Ulid) -> Request<T> {

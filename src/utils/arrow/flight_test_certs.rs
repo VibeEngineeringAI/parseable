@@ -16,10 +16,11 @@
  *
  */
 
-//! A certificate for 127.0.0.1 and the CA that signed it, made for tests and
-//! valid until 2126.
+//! Certificates for 127.0.0.1 made for tests and valid until 2125: one that a
+//! CA signed, and one that an intermediate CA below it signed.
 
-/// The files `ca/ca.pem`, `node.pem` and `node.key` in a new directory.
+/// The files `ca/ca.pem`, `node.pem` and `node.key` in a new directory, and
+/// `intermediate/ca.pem` and `leaf.pem`, which has the same key.
 ///
 /// Also picks the crypto of rustls as `main` does. Servers use the choice of
 /// the process, which rustls cannot make alone in builds with the `kafka`
@@ -27,11 +28,15 @@
 pub(crate) fn write() -> tempfile::TempDir {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("ca")).unwrap();
+    for ca in ["ca", "intermediate"] {
+        std::fs::create_dir(dir.path().join(ca)).unwrap();
+    }
     for (name, pem) in [
         ("ca/ca.pem", CA),
         ("node.pem", NODE),
         ("node.key", NODE_KEY),
+        ("intermediate/ca.pem", INTERMEDIATE),
+        ("leaf.pem", LEAF),
     ] {
         std::fs::write(dir.path().join(name), pem).unwrap();
     }
@@ -69,4 +74,29 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6xumVX5GaYbiuH4u
 CFE6Ts8EGtjMevtS6JYgzLfL+S2hRANCAAR2aJ02AfId6d6GT63TxsbZB+qh2U6a
 9aoE15PMrbKJQgsmiCqZofxznxYT7B2cAAOuKqY8obI5OOSiGcaSIkWK
 -----END PRIVATE KEY-----
+";
+
+const INTERMEDIATE: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBRTCB7KADAgECAgIbWTAKBggqhkjOPQQDAjASMRAwDgYDVQQDDAdUZXN0IENB
+MCAXDTI2MTIyOTE2NTA1OFoYDzIxMjUxMDMxMTY1MDU4WjAcMRowGAYDVQQDDBFU
+ZXN0IEludGVybWVkaWF0ZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABAVvKofN
+z+H9p5KC762KdXJ8ZcOkEyXxRWhIBGN/UDzOjKVpkZ4G6W8XTdlEBWMlvO+YAGT0
+q5i+c7hahM87PVWjJjAkMBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQD
+AgIEMAoGCCqGSM49BAMCA0gAMEUCIQDdFuY7a+IQ3LQh8EBzA67WIHH7LRdyv5pK
+FN9sQlaqPgIgMn3UL3/CconfhA/qeRc1q6LpFfWJbQNBgLY6HSP7kuw=
+-----END CERTIFICATE-----
+";
+
+const LEAF: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBUTCB+KADAgECAgIbWjAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFUZXN0IElu
+dGVybWVkaWF0ZTAgFw0yNjEyMjkxNjUwNThaGA8yMTI1MTAyMTE2NTA1OFowFDES
+MBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEdmid
+NgHyHenehk+t08bG2QfqodlOmvWqBNeTzK2yiUILJogqmaH8c58WE+wdnAADriqm
+PKGyOTjkohnGkiJFiqMwMC4wIQYDVR0RBBowGIcEfwAAAYcQAAAAAAAAAAAAAAAA
+AAAAATAJBgNVHRMEAjAAMAoGCCqGSM49BAMCA0gAMEUCIQCf3nofDDmOvAVHLAYr
+aY0Y2rG4dXTexaa5ok2al8+ehQIgZRRlqggEJ9CMwGwsU5H03KwTicroV2VtFEOv
+whVBESo=
+-----END CERTIFICATE-----
 ";
