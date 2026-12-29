@@ -241,7 +241,7 @@ async fn legacy_listing_scan_enforces_exact_filters() {
         .populate_via_listing(storage.clone(), &time_filters)
         .await
         .unwrap()
-        .build(schema, |prefixes| storage.query_prefixes(prefixes))
+        .build(schema, |prefixes| storage.query_prefixes(prefixes), None)
         .unwrap()
         .expect("the file is listed");
     check(table).await;

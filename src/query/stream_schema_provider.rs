@@ -19,7 +19,9 @@
 use std::{any::Any, cmp::Reverse, collections::HashMap, ops::Bound, sync::Arc};
 
 pub(crate) mod staging_parquet;
-use staging_parquet::{lease_staging_parquet, validate_staging_parquet_with_schema};
+use staging_parquet::{
+    lease_staging_parquet, lease_uncommitted_parquet, validate_staging_parquet_with_schema,
+};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -93,7 +95,10 @@ use crate::{
     utils::arrow::batch_adapter::BatchAdapter,
 };
 
-use super::listing_table_builder::ListingTableBuilder;
+use super::{
+    listing_table_builder::ListingTableBuilder,
+    staged_rows::{CoveredFiles, StagedCoverage},
+};
 
 // schema provider for stream based on global data
 #[derive(Debug)]
@@ -1016,6 +1021,47 @@ impl StandardTableProvider {
         .await
     }
 
+    /// The staged rows of this node, for a querier that reads what is in the
+    /// store by itself. The files that hold them are added to `request`.
+    async fn scan_own_rows(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        request: &crate::query::RequestScopedStaging,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        let capture_failed = |error: &dyn std::fmt::Display| {
+            DataFusionError::Execution(format!("Cannot capture staged rows: {error}"))
+        };
+        let (records, parquet, mut files, last) = PARSEABLE
+            .get_stream(&self.stream, &self.tenant_id)
+            .map_err(|error| capture_failed(&error))?
+            .capture_staged_rows(&self.storage_schema, lease_uncommitted_parquet)
+            .map_err(|error| capture_failed(&error))?;
+        let parquet = parquet?;
+        files.extend(
+            parquet
+                .iter()
+                .filter_map(|file| file.name())
+                .map(str::to_owned),
+        );
+        request.add_coverage(StagedCoverage { files, last });
+
+        let parquet = validate_staging_parquet_with_schema(parquet, Some(&self.schema))?;
+        let mut execution_plans = vec![];
+        self.get_staging_execution_plan(
+            &mut execution_plans,
+            projection,
+            filters,
+            limit,
+            state,
+            (records, staging_parquet::into_files(parquet)),
+        )
+        .await?;
+        self.final_plan(execution_plans, projection)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn legacy_listing_table(
         &self,
@@ -1026,6 +1072,7 @@ impl StandardTableProvider {
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
+        covered: Option<Arc<CoveredFiles>>,
     ) -> Result<(), DataFusionError> {
         ListingTableBuilder::new(self.stream.to_owned())
             .with_parquet_options(state.default_table_options().parquet)
@@ -1035,8 +1082,13 @@ impl StandardTableProvider {
                 Some(&METADATA_CACHE),
             )
             .and_then(|builder| async {
-                let table =
-                    builder.build(self.schema.clone(), |x| glob_storage.query_prefixes(x))?;
+                // Files that turn out to be covered must not count for the limit.
+                let limit = limit.filter(|_| covered.is_none());
+                let table = builder.build(
+                    self.schema.clone(),
+                    |x| glob_storage.query_prefixes(x),
+                    covered,
+                )?;
                 if let Some(table) = table {
                     let plan = scan_enforcing_exact_filters(
                         table.as_ref(),
@@ -1384,6 +1436,7 @@ pub async fn collect_from_snapshot(
         None,
         SharedManifestPolicy::Bypass,
         None,
+        None,
     )
     .await?
     .into_files())
@@ -1465,12 +1518,14 @@ impl SelectedManifestFiles {
 
     /// Selects files from `manifests` (snapshot order) newest first: the last
     /// file of the last manifest comes first. Files that any filter prunes are
-    /// dropped, then the list is truncated for `limit`.
-    fn select(
+    /// dropped, as are those that `covered` contains, then the list is
+    /// truncated for `limit`.
+    fn select_uncovered(
         manifests: Vec<Option<Arc<crate::catalog::manifest::Manifest>>>,
         filters: &[Expr],
         limit: Option<usize>,
         exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
+        covered: Option<&CoveredFiles>,
     ) -> Self {
         let manifests: Vec<Arc<crate::catalog::manifest::Manifest>> =
             manifests.into_iter().flatten().collect();
@@ -1505,6 +1560,10 @@ impl SelectedManifestFiles {
             }
         }
 
+        if let Some(covered) = covered {
+            selected.retain(|&index| !covered.contains(&file_at(index).file_path));
+        }
+
         if let Some(len) = limit_truncation_len(
             selected.iter().map(|&index| file_at(index)),
             limit,
@@ -1518,6 +1577,16 @@ impl SelectedManifestFiles {
             manifests,
             selected,
         }
+    }
+
+    #[cfg(test)]
+    fn select(
+        manifests: Vec<Option<Arc<crate::catalog::manifest::Manifest>>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
+    ) -> Self {
+        Self::select_uncovered(manifests, filters, limit, exact_filter_plan, None)
     }
 
     fn file(&self, (manifest, file): ManifestFileIndex) -> &File {
@@ -1695,6 +1764,7 @@ async fn collect_from_snapshot_cached(
     cache: Option<&PlanningCache>,
     manifest_cache_policy: SharedManifestPolicy,
     exact_filter_plan: Option<(&ExactTimeFilterPlan, &SchemaRef)>,
+    covered: Option<&CoveredFiles>,
 ) -> Result<SelectedManifestFiles, DataFusionError> {
     // Manifest fetches are one object store GET each and are pure round trip
     // latency, so run them concurrently instead of serially. `buffered` keeps
@@ -1814,11 +1884,12 @@ async fn collect_from_snapshot_cached(
 
     // Cached manifests are shared with other queries: select their files by
     // index instead of cloning them.
-    Ok(SelectedManifestFiles::select(
+    Ok(SelectedManifestFiles::select_uncovered(
         manifests,
         filters,
         limit,
         exact_filter_plan,
+        covered,
     ))
 }
 
@@ -1839,11 +1910,32 @@ impl TableProvider for StandardTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        let request_staging = state
+            .config()
+            .get_extension::<crate::query::RequestScopedStaging>();
+        if let Some(staging) = &request_staging
+            && staging.wants_own_rows()
+        {
+            return self
+                .scan_own_rows(state, projection, filters, limit, staging)
+                .await;
+        }
+        let received = request_staging
+            .as_ref()
+            .and_then(|staging| staging.received(&self.stream, &self.tenant_id));
+        let covered = received
+            .map(|rows| &rows.covered)
+            .filter(|covered| !covered.is_empty());
+
         let mut execution_plans = vec![];
         let glob_storage = PARSEABLE.storage.get_object_store();
 
+        // Of the request, so read after the ingestors answered.
         let cache = self.cache_for_filters(filters);
-        let shared = self.shares_metadata(filters);
+        // An ingestor that says which files it covers left out the rows of all
+        // that it had committed. They are in manifests read after its answer,
+        // but not in shared ones, however early the rows wanted are.
+        let shared = covered.is_none() && self.shares_metadata(filters);
         let load_format = || async {
             serde_json::from_slice::<ObjectStoreFormat>(
                 &PARSEABLE
@@ -1907,11 +1999,8 @@ impl TableProvider for StandardTableProvider {
             .await?;
         let (mut staged_records, staged_files) = captured.unwrap_or_default();
         let mut has_request_temp_batches = false;
-        if let Some(request_staging) = state
-            .config()
-            .get_extension::<crate::query::RequestScopedStaging>()
-        {
-            let temp_batches = request_staging.batches_for(&self.stream, &self.tenant_id);
+        if let Some(received) = received {
+            let temp_batches = &received.batches;
             if !temp_batches.is_empty() {
                 has_request_temp_batches = true;
                 let mut adapter = BatchAdapter::new(Arc::clone(&self.storage_schema));
@@ -1975,6 +2064,7 @@ impl TableProvider for StandardTableProvider {
                     projection,
                     filters,
                     limit,
+                    covered.cloned(),
                 )
                 .await?;
             }
@@ -1999,6 +2089,7 @@ impl TableProvider for StandardTableProvider {
             cache,
             manifest_cache_policy,
             Some((&exact_filter_plan, &self.schema)),
+            covered.map(AsRef::as_ref),
         )
         .await?;
         // Borrow the selected entries from the (usually shared) manifests.

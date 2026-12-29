@@ -23,8 +23,10 @@ use crate::handlers::http::ingest::push_logs_unchecked;
 use crate::handlers::http::query::Query as QueryJson;
 use crate::parseable::PARSEABLE;
 use crate::query::referenced_columns::referenced_columns;
+use crate::query::staged_rows::StagedCoverage;
 use crate::query::stream_schema_provider::{extract_primary_filter, is_within_staging_window};
 use crate::storage::PARSEABLE_ROOT_DIRECTORY;
+use crate::utils::time::TimeRange;
 use crate::{
     handlers::http::modal::{IngestorMetadata, NodeMetadata, NodeType},
     option::Mode,
@@ -41,11 +43,13 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use datafusion::common::Spans;
 use datafusion::logical_expr::{BinaryExpr, LogicalPlan};
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
+use serde::Deserialize;
 use serde_json::error::Category;
 
 use tonic::{Code, Request, Response, Status};
@@ -65,11 +69,29 @@ pub fn get_query_from_ticket(req: &Request<Ticket>) -> Result<QueryJson, Box<Sta
         .map_err(|err| Box::new(Status::internal(err.to_string())))
 }
 
+/// Set in a ticket from a querier that reads uploaded files by itself. It is
+/// the time range of the query, which the other times in the ticket only give
+/// by the clock of the node that reads them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StagedRowsTicket {
+    staged_rows: Option<(DateTime<Utc>, DateTime<Utc>)>,
+}
+
+/// The time range of a ticket that asks for staged rows only.
+pub fn staged_rows_range(ticket: &Ticket) -> Option<TimeRange> {
+    let ticket: StagedRowsTicket = serde_json::from_slice(&ticket.ticket).ok()?;
+    ticket
+        .staged_rows
+        .map(|(start, end)| TimeRange::new(start, end))
+}
+
 pub async fn run_do_get_rpc(
     im: IngestorMetadata,
     ticket: String,
 ) -> Result<Vec<RecordBatch>, Status> {
-    do_get(&mut connect(&im).await?, &ticket).await
+    let answer = do_get(&mut connect(&im).await?, &ticket).await?;
+    Ok(answer.batches)
 }
 
 /// Opens a connection to the Flight port of `im`.
@@ -131,7 +153,7 @@ async fn connect_to(
     Ok(client)
 }
 
-async fn do_get(client: &mut FlightClient, ticket: &str) -> Result<Vec<RecordBatch>, Status> {
+async fn do_get(client: &mut FlightClient, ticket: &str) -> Result<RecentRows, Status> {
     read_answer(ask(client, ticket).await?).await
 }
 
@@ -143,40 +165,82 @@ async fn ask(client: &mut FlightClient, ticket: &str) -> Result<FlightRecordBatc
     Ok(client.do_get(ticket).await?)
 }
 
-async fn read_answer(answer: FlightRecordBatchStream) -> Result<Vec<RecordBatch>, Status> {
-    Ok(answer.try_collect().await?)
+async fn read_answer(mut answer: FlightRecordBatchStream) -> Result<RecentRows, Status> {
+    let batches = (&mut answer).try_collect().await?;
+    let covered = match answer.schema() {
+        Some(schema) => StagedCoverage::of_answer(schema).map_err(|err| {
+            Status::internal(format!("Cannot tell which files the answer covers: {err}"))
+        })?,
+        None => None,
+    };
+    Ok(RecentRows {
+        batches,
+        covered: covered.into_iter().collect(),
+    })
 }
 
-/// Tickets that ask an ingestor for the recent rows of `stream_name`: one for
-/// the columns that `plan` reads, and one for whole rows in case the ingestor
-/// cannot answer that. If the plan needs whole rows, the first asks for them.
-pub fn recent_rows_tickets(
+/// Rows from ingestors.
+#[derive(Debug, Default)]
+pub struct RecentRows {
+    pub batches: Vec<RecordBatch>,
+    /// From each ingestor that sent its staged rows only. Others sent rows that
+    /// are uploaded as well.
+    pub covered: Vec<StagedCoverage>,
+}
+
+/// What to ask the ingestors for the recent rows of `stream`.
+#[derive(Debug)]
+pub struct RecentRowsRequest {
+    pub stream: String,
+    /// For the columns that a query reads.
+    pub ticket: String,
+    /// For whole rows, in case an ingestor cannot answer `ticket`. `None` if
+    /// that asks for them already.
+    pub whole_rows: Option<String>,
+}
+
+/// The rows of `stream_name` that `plan` reads and ingestors may still have.
+/// `range` is the time range of `query`.
+pub fn recent_rows_request(
     query: &QueryJson,
+    range: &TimeRange,
     stream_name: &str,
     plan: &LogicalPlan,
     schema: &Schema,
     time_partition: Option<&str>,
-) -> (String, Option<String>) {
+) -> RecentRowsRequest {
     let ticket = |columns: &str| {
         serde_json::json!({
             "query": format!("select {columns} from \"{stream_name}\""),
             "startTime": query.start_time,
-            "endTime": query.end_time
+            "endTime": query.end_time,
+            // Older ingestors ignore it.
+            "stagedRows": [range.start, range.end],
         })
         .to_string()
     };
+    let stream = stream_name.to_owned();
     let Some(columns) = referenced_columns(plan, schema, time_partition) else {
-        return (ticket("*"), None);
+        return RecentRowsRequest {
+            stream,
+            ticket: ticket("*"),
+            whole_rows: None,
+        };
     };
     let columns = columns
         .iter()
         .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(", ");
-    (ticket(&columns), Some(ticket("*")))
+    RecentRowsRequest {
+        stream,
+        ticket: ticket(&columns),
+        whole_rows: Some(ticket("*")),
+    }
 }
 
-/// The ingestors to ask for recent rows of `stream_name`.
+/// The ingestors to ask for recent rows of `stream_name`, which is what errors
+/// are about.
 ///
 /// Unlike [`get_node_info`](crate::handlers::http::cluster::get_node_info) it
 /// does not leave out one whose record cannot be read: that would leave out
@@ -230,54 +294,69 @@ fn read_ingestors(stream_name: &str, records: &[Bytes]) -> Result<Vec<NodeMetada
     Ok(ingestors)
 }
 
-/// Asks every ingestor at once for its recent rows of `stream_name`. The rows
-/// are in the order of `ingestors`.
+/// Asks every ingestor for its recent rows of every dataset in `requests`, all
+/// at once up to [`INGESTOR_FANOUT`]. The answer has the rows of each dataset,
+/// in the order of `ingestors`.
 ///
 /// An ingestor that does not answer may hold rows that are nowhere else, and
 /// nothing here can tell a dead one that was never removed from the cluster
 /// from a live one that is restarting. So one failure fails the whole call:
 /// the status names every ingestor that failed, and the causes are logged.
 pub async fn run_do_get_rpc_on_all(
-    ingestors: Vec<IngestorMetadata>,
-    stream_name: &str,
-    ticket: &str,
-    whole_rows: Option<&str>,
-) -> Result<Vec<RecordBatch>, Status> {
-    let answers: Vec<_> = stream::iter(ingestors)
-        .map(|im| async move {
-            let answer = recent_rows(&im, stream_name, ticket, whole_rows).await;
-            answer.map_err(|status| (im, status))
-        })
-        .buffered(INGESTOR_FANOUT)
-        .collect()
-        .await;
+    ingestors: &[IngestorMetadata],
+    requests: &[RecentRowsRequest],
+) -> Result<Vec<RecentRows>, Status> {
+    let mut questions = Vec::with_capacity(requests.len() * ingestors.len());
+    for request in requests {
+        questions.extend(ingestors.iter().map(|im| async move {
+            let answer = recent_rows(im, request).await;
+            answer.map_err(|status| (im.clone(), status))
+        }));
+    }
+    let mut answers = stream::iter(questions).buffered(INGESTOR_FANOUT);
 
-    let mut rows = Vec::new();
-    let mut failed = Vec::new();
-    for answer in answers {
-        match answer {
-            Ok(mut batches) => rows.append(&mut batches),
-            Err(failure) => failed.push(failure),
+    let mut rows = Vec::with_capacity(requests.len());
+    let mut failures: Vec<Status> = Vec::new();
+    for request in requests {
+        let mut of_stream = RecentRows::default();
+        let mut failed = Vec::new();
+        for _ in ingestors {
+            match answers.next().await.expect("an answer to every question") {
+                Ok(mut answer) => {
+                    of_stream.batches.append(&mut answer.batches);
+                    of_stream.covered.append(&mut answer.covered);
+                }
+                Err(failure) => failed.push(failure),
+            }
         }
+        if !failed.is_empty() {
+            failures.push(ingestors_failed(&request.stream, &failed));
+        }
+        rows.push(of_stream);
     }
-    if failed.is_empty() {
-        Ok(rows)
-    } else {
-        Err(ingestors_failed(stream_name, &failed))
-    }
+    let Some(first) = failures.first() else {
+        return Ok(rows);
+    };
+    // One that is not just unavailable needs a look, whichever dataset it is.
+    let code = failures
+        .iter()
+        .map(Status::code)
+        .find(|code| *code != Code::Unavailable)
+        .unwrap_or(first.code());
+    let messages: Vec<_> = failures.iter().map(Status::message).collect();
+    Err(Status::new(code, messages.join("; ")))
 }
 
-/// Asks one ingestor for `ticket`, and for `whole_rows` if it refuses that
-/// query itself, such as one that has not seen a requested column yet. One
-/// that is too busy or out of memory is not asked again, least of all for more.
+/// Asks one ingestor for the ticket of `request`, and for whole rows if it
+/// refuses that query itself, such as one that has not seen a requested column
+/// yet. One that is too busy or out of memory is not asked again, least of all
+/// for more.
 async fn recent_rows(
     im: &IngestorMetadata,
-    stream_name: &str,
-    ticket: &str,
-    whole_rows: Option<&str>,
-) -> Result<Vec<RecordBatch>, Status> {
+    request: &RecentRowsRequest,
+) -> Result<RecentRows, Status> {
     let mut client = connect(im).await?;
-    let refusal = match ask(&mut client, ticket).await {
+    let refusal = match ask(&mut client, &request.ticket).await {
         // An answer that breaks off had rows to send, whatever the schema says.
         Ok(answer) => return read_answer(answer).await,
         // What the ingestor itself says has no source, see `ingestors_failed`.
@@ -286,13 +365,15 @@ async fn recent_rows(
     };
     // An ingestor that never received the stream refuses too. Every row has a
     // timestamp, so without the stream, or without any column, it has no rows.
-    let stream = FlightDescriptor::new_path(vec![stream_name.to_owned()]);
+    let stream = FlightDescriptor::new_path(vec![request.stream.clone()]);
     match client.get_schema(stream).await.map_err(Status::from) {
-        Ok(schema) if schema.fields().is_empty() => return Ok(Vec::new()),
-        Err(status) if status.code() == Code::FailedPrecondition => return Ok(Vec::new()),
+        Ok(schema) if schema.fields().is_empty() => return Ok(RecentRows::default()),
+        Err(status) if status.code() == Code::FailedPrecondition => {
+            return Ok(RecentRows::default());
+        }
         _ => {}
     }
-    match whole_rows {
+    match &request.whole_rows {
         Some(whole_rows) if refuses_query(&refusal) => do_get(&mut client, whole_rows).await,
         _ => Err(refusal),
     }
@@ -510,11 +591,27 @@ pub fn into_flight_data_stream(
         )))
     });
 
-    encode_flight_batches(record_stream)
+    encode_flight_batches(record_stream, None)
 }
 
 pub fn into_flight_data(records: Vec<RecordBatch>) -> Result<Response<DoGetStream>, Box<Status>> {
-    encode_flight_batches(futures::stream::iter(records.into_iter().map(Ok)))
+    encode_flight_batches(futures::stream::iter(records.into_iter().map(Ok)), None)
+}
+
+/// Staged rows, for a querier that reads all files but those of `coverage`.
+pub fn into_staged_flight_data(
+    records: Vec<RecordBatch>,
+    coverage: &StagedCoverage,
+) -> Result<Response<DoGetStream>, Box<Status>> {
+    // It has to get there without any rows, too.
+    let schema = match records.first() {
+        Some(batch) => coverage.add_to(&materialized_flight_schema(batch.schema_ref())),
+        None => coverage.add_to(&Schema::empty()),
+    };
+    encode_flight_batches(
+        futures::stream::iter(records.into_iter().map(Ok)),
+        Some(schema),
+    )
 }
 
 fn flight_field(field: &FieldRef) -> FieldRef {
@@ -653,6 +750,7 @@ fn batch_with_flight_types(
 
 fn encode_flight_batches(
     input: impl Stream<Item = Result<RecordBatch, arrow_flight::error::FlightError>> + Send + 'static,
+    schema: Option<SchemaRef>,
 ) -> Result<Response<DoGetStream>, Box<Status>> {
     let write_options = IpcWriteOptions::default()
         .try_with_compression(Some(arrow_ipc::CompressionType(1)))
@@ -672,9 +770,13 @@ fn encode_flight_batches(
             &schemas.as_ref().unwrap().1,
         )?)
     });
-    let encoded = FlightDataEncoderBuilder::new()
+    let mut encoder = FlightDataEncoderBuilder::new()
         .with_max_flight_data_size(4 * 1024 * 1024)
-        .with_options(write_options)
+        .with_options(write_options);
+    if let Some(schema) = schema {
+        encoder = encoder.with_schema(schema);
+    }
+    let encoded = encoder
         .build(stream)
         .map_err(|err| Status::unknown(err.to_string()));
     Ok(Response::new(Box::pin(encoded)))

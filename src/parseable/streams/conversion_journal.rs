@@ -473,6 +473,9 @@ impl Stream {
                         .publication
                         .write()
                         .map_err(|e| StagingError::PoisonError(PoisonError::new(e.to_string())))?;
+                    lock_conversion_claims(&self.conversion_claims)
+                        .unpublished
+                        .remove(&output);
                     self.release_pending(&journal.sources(self));
                     drop(_publication);
                     self.conversion_phase(ConversionPhase::AfterPublish);

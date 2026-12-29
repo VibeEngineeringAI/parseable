@@ -19,6 +19,7 @@
 mod latest_n;
 mod listing_table_builder;
 pub(crate) mod referenced_columns;
+pub mod staged_rows;
 pub mod stream_schema_provider;
 
 // Server-independent planner/executor pieces live in `parseable-query-core`;
@@ -82,6 +83,7 @@ use tracing::Instrument;
 
 use self::error::ExecuteError;
 pub use self::read_only::ReadOnlySql;
+use self::staged_rows::{CoveredFiles, StagedCoverage};
 use self::stream_schema_provider::{
     GlobalSchemaProvider, HotTierStreamKey, MANIFEST_FETCH_CONCURRENCY,
     guarded_hot_tier_table_source as default_guarded_hot_tier_table_source,
@@ -221,33 +223,84 @@ fn get_schema_provider(
     }
 }
 
-/// Per-request temporary record batches (e.g., recent ingestor batches fetched
-/// by Flight `DoGet` on a query node). Attached to a request's `SessionConfig`
-/// so concurrent requests stay completely isolated from global stream staging
-/// and automatically clean up on drop (both on success and error).
+/// What a Flight request does with staged rows. Attached to a request's
+/// `SessionConfig` so concurrent requests stay completely isolated from global
+/// stream staging and automatically clean up on drop (both on success and error).
 #[derive(Debug, Default)]
 pub struct RequestScopedStaging {
-    batches: std::collections::HashMap<(String, Option<String>), Vec<RecordBatch>>,
+    received: std::collections::HashMap<(String, Option<String>), ReceivedRows>,
+    /// Set if a querier asks for the staged rows of this node and nothing else.
+    /// Every scan adds the files that it covers.
+    own_rows: Option<std::sync::Mutex<Vec<StagedCoverage>>>,
+}
+
+/// Rows that a query node got from the ingestors for one dataset.
+#[derive(Debug, Default)]
+pub(crate) struct ReceivedRows {
+    pub batches: Vec<RecordBatch>,
+    /// Files whose rows are in `batches`, so they must not be read.
+    pub covered: Arc<CoveredFiles>,
 }
 
 impl RequestScopedStaging {
     pub fn with_batch(stream_name: String, tenant_id: Option<String>, batch: RecordBatch) -> Self {
         let mut staging = Self::default();
-        if batch.num_rows() > 0 {
-            staging
-                .batches
-                .entry((stream_name, tenant_id))
-                .or_default()
-                .push(batch);
-        }
+        staging.receive(stream_name, tenant_id, batch, CoveredFiles::default());
         staging
     }
 
-    pub fn batches_for(&self, stream_name: &str, tenant_id: &Option<String>) -> &[RecordBatch] {
-        self.batches
+    /// Adds the rows received for a dataset. `covered` counts even without any:
+    /// the ingestors may have rows outside the time range.
+    pub fn receive(
+        &mut self,
+        stream_name: String,
+        tenant_id: Option<String>,
+        batch: RecordBatch,
+        covered: CoveredFiles,
+    ) {
+        let rows = ReceivedRows {
+            batches: (batch.num_rows() > 0)
+                .then_some(batch)
+                .into_iter()
+                .collect(),
+            covered: Arc::new(covered),
+        };
+        self.received.insert((stream_name, tenant_id), rows);
+    }
+
+    pub(crate) fn received(
+        &self,
+        stream_name: &str,
+        tenant_id: &Option<String>,
+    ) -> Option<&ReceivedRows> {
+        self.received
             .get(&(stream_name.to_owned(), tenant_id.clone()))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    }
+
+    /// For a request that wants the staged rows of this node only.
+    pub fn own_rows() -> Self {
+        Self {
+            own_rows: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn wants_own_rows(&self) -> bool {
+        self.own_rows.is_some()
+    }
+
+    pub(crate) fn add_coverage(&self, coverage: StagedCoverage) {
+        if let Some(own_rows) = &self.own_rows {
+            own_rows.lock().expect(crate::LOCK_EXPECT).push(coverage);
+        }
+    }
+
+    /// The files covered by the scan of a request with [`Self::own_rows`].
+    /// `None` unless there was exactly one: two do not see the same rows.
+    pub fn take_coverage(&self) -> Option<StagedCoverage> {
+        let mut scans = self.own_rows.as_ref()?.lock().expect(crate::LOCK_EXPECT);
+        let coverage = scans.pop();
+        coverage.filter(|_| scans.is_empty())
     }
 }
 

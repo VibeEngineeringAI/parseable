@@ -113,12 +113,15 @@ use super::{
 };
 
 mod conversion_journal;
+pub(crate) mod file_numbers;
 mod schema_quarantine;
 use conversion_journal::{ConversionJournal, has_journal, has_journal_for_part};
 mod log_clustering;
 mod log_streaming;
 mod push_queue;
 mod writeback;
+pub use file_numbers::FileNumber;
+use file_numbers::Rows;
 use log_clustering::LogClusterKey;
 
 static HOSTNAME: OnceCell<String> = OnceCell::new();
@@ -1412,6 +1415,9 @@ struct ConversionClaims {
     // invalid unrelated inventory cannot prevent collecting our empty dirs.
     fresh_dirs: HashMap<PathBuf, usize>,
     outputs: HashMap<PathBuf, u64>,
+    /// Outputs that are not published yet and have rows that queries read from
+    /// their sources. Those with a journal stay when their claim is released.
+    unpublished: HashSet<PathBuf>,
 }
 
 // A retained pre-journal failure must not encode forever on every sync cycle.
@@ -1496,6 +1502,10 @@ impl Drop for ConversionClaim {
         for output in &self.outputs {
             if registry.outputs.get(output) == Some(&self.id) {
                 registry.outputs.remove(output);
+                let output = output.with_extension("");
+                if registry.unpublished.contains(&output) && !has_journal(&output) {
+                    registry.unpublished.remove(&output);
+                }
             }
         }
     }
@@ -2562,18 +2572,26 @@ impl Stream {
         Ok(dir)
     }
 
-    /// Registers the temporary output of every group before it is created.
-    /// Output names embed a fresh ULID, so another claim never holds one; a
-    /// group whose output is somehow owned already is left for a later retry.
+    /// Names and registers the temporary output of every group before it is
+    /// created. Output names embed a fresh ULID, so another claim never holds
+    /// one; a group whose output is somehow owned already is left for a later
+    /// retry.
+    ///
+    /// A file gets its number under the registry lock that it is registered
+    /// under: [`Self::capture_staged_rows`] sees both or neither.
     fn claim_conversion_outputs(
         &self,
         claim: &mut ConversionClaim,
         groups: Vec<(PathBuf, Vec<PathBuf>)>,
     ) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let groups = self.split_by_visibility(groups);
         let mut registry = lock_conversion_claims(&self.conversion_claims);
         groups
             .into_iter()
-            .filter(|(parquet_path, _)| {
+            .map(|(parquet_path, sources, rows)| {
+                (self.numbered_output(parquet_path, rows), sources, rows)
+            })
+            .filter(|(parquet_path, _, rows)| {
                 let part_path = parquet_part_path(parquet_path);
                 if registry.outputs.contains_key(&part_path) {
                     error!(
@@ -2584,10 +2602,65 @@ impl Stream {
                     return false;
                 }
                 registry.outputs.insert(part_path.clone(), claim.id);
+                if *rows == Rows::Answered {
+                    registry.unpublished.insert(parquet_path.clone());
+                }
                 claim.outputs.push(part_path);
                 true
             })
+            .map(|(parquet_path, sources, _)| (parquet_path, sources))
             .collect()
+    }
+
+    /// `parquet_path` with the next file number in its ULID. Without a number
+    /// it is random: conversion must go on, and queriers are not told the last
+    /// number either then.
+    fn numbered_output(&self, parquet_path: PathBuf, rows: Rows) -> PathBuf {
+        let id = match file_numbers::next(&self.options.local_staging_path, rows) {
+            Ok(number) => number.into_id(),
+            Err(err) => {
+                debug!(
+                    "Cannot number a staged Parquet file of {}: {err}",
+                    self.stream_name
+                );
+                Ulid::new()
+            }
+        };
+        let numbered = parquet_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once(".data."))
+            .and_then(|(front, old)| {
+                let rest = old.get(ulid::ULID_LEN..)?;
+                Some(format!("{front}.data.{id}{rest}"))
+            });
+        match numbered {
+            Some(name) => parquet_path.with_file_name(name),
+            None => parquet_path,
+        }
+    }
+
+    /// Splits groups with files that queries read and others, which an earlier
+    /// run left and no query sees before they are published.
+    fn split_by_visibility(
+        &self,
+        groups: Vec<(PathBuf, Vec<PathBuf>)>,
+    ) -> Vec<(PathBuf, Vec<PathBuf>, Rows)> {
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_read = |path: &PathBuf| {
+            let staged = writer.mem.as_ref();
+            staged.is_some_and(|staged| staged.has_pending_path(path))
+        };
+        let mut split = Vec::with_capacity(groups.len());
+        for (output, sources) in groups {
+            let (read, unread): (Vec<_>, Vec<_>) = sources.into_iter().partition(is_read);
+            for (sources, rows) in [(read, Rows::Answered), (unread, Rows::Recovered)] {
+                if !sources.is_empty() {
+                    split.push((output.clone(), sources, rows));
+                }
+            }
+        }
+        split
     }
 
     /// Groups arrow files only from the specified inprocess folder
@@ -3049,6 +3122,33 @@ impl Stream {
         Ok((capture, capture_parquet(&self.data_path)))
     }
 
+    /// `capture_staging_sources` for a querier that reads the store by itself.
+    /// Also returns the files that rows of the capture may get into later: the
+    /// names of those that are not finished, and the number of the last one.
+    pub(crate) fn capture_staged_rows<T>(
+        &self,
+        schema: &Arc<Schema>,
+        capture_parquet: impl FnOnce(&Path) -> T,
+    ) -> Result<(StagingCapture, T, Vec<String>, FileNumber), StagingError> {
+        let (capture, (parquet, unfinished)) = self.capture_staging_sources(schema, |path| {
+            // Nothing is published meanwhile, so what is unfinished now has no
+            // rows in the Parquet files that `capture_parquet` finds.
+            (capture_parquet(path), self.unfinished_parquet_files())
+        })?;
+        let (unfinished, last) = unfinished?;
+        Ok((capture, parquet, unfinished, last))
+    }
+
+    fn unfinished_parquet_files(&self) -> std::io::Result<(Vec<String>, FileNumber)> {
+        let registry = lock_conversion_claims(&self.conversion_claims);
+        let names = registry.unpublished.iter().filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            Some(name.to_owned())
+        });
+        let last = file_numbers::last(&self.options.local_staging_path)?;
+        Ok((names.collect(), last))
+    }
+
     /// Moves pending memory to the new paths of its staging files. A poisoned
     /// writer is still updated: every capture already fails closed on it.
     fn rekey_pending<'a>(&self, moves: impl IntoIterator<Item = (&'a PathBuf, &'a PathBuf)>) {
@@ -3208,6 +3308,9 @@ impl Stream {
             error!("Couldn't rename part file: {part_path:?} -> {parquet_path:?}, error = {err}");
             return Err(err.into());
         }
+        lock_conversion_claims(&self.conversion_claims)
+            .unpublished
+            .remove(parquet_path);
         self.conversion_phase(ConversionPhase::Published);
         self.release_pending(sources);
         drop(_publication);
@@ -3224,6 +3327,16 @@ impl Stream {
         if let Some(hook) = hook {
             hook(phase);
         }
+    }
+
+    /// Calls `hook` when a Parquet file is complete and about to be published.
+    #[cfg(test)]
+    pub(crate) fn before_publication(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.conversion_hook.lock().unwrap() = Some(Arc::new(move |phase| {
+            if let ConversionPhase::BeforePublish(_) = phase {
+                hook();
+            }
+        }));
     }
 
     #[cfg(not(test))]

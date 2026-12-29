@@ -22,27 +22,30 @@ use arrow_schema::ArrowError;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tonic::codec::CompressionEncoding;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use futures_util::Future;
 
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
 
-use crate::handlers::http::modal::ssl_acceptor::server_certs;
-use crate::handlers::http::query::into_query;
+use crate::handlers::http::modal::{IngestorMetadata, ssl_acceptor::server_certs};
+use crate::handlers::http::query::{Query as TicketQuery, into_query};
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
-use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
+use crate::option::Mode;
+use crate::parseable::{DEFAULT_TENANT, PARSEABLE, file_numbers};
+use crate::query::staged_rows::CoveredFiles;
 use crate::query::{
-    QUERY_SESSION, ReadOnlySql, RequestScopedStaging, execute_with_temporary_staging,
+    QUERY_SESSION, Query, ReadOnlySql, RequestScopedStaging, execute_with_temporary_staging,
 };
 use crate::utils::arrow::flight::{
-    QUERY_REFUSED, advertised_flight_schema, get_query_from_ticket, into_flight_data,
-    prepare_temporary_batch, recent_rows_tickets, registered_ingestors, run_do_get_rpc_on_all,
-    send_to_ingester,
+    QUERY_REFUSED, RecentRowsRequest, advertised_flight_schema, get_query_from_ticket,
+    into_flight_data, into_staged_flight_data, prepare_temporary_batch, recent_rows_request,
+    registered_ingestors, run_do_get_rpc_on_all, send_to_ingester, staged_rows_range,
 };
 use crate::utils::time::TimeRange;
 use crate::utils::user_auth_for_datasets;
@@ -152,6 +155,7 @@ impl FlightService for AirServiceImpl {
             ));
         }
 
+        let staged_rows = staged_rows_range(req.get_ref());
         let ticket =
             get_query_from_ticket(&req).map_err(|e| Status::invalid_argument(e.to_string()))?;
         // Parsed once. A statement that is not a read is refused here, before
@@ -176,8 +180,18 @@ impl FlightService for AirServiceImpl {
         // get the query session_state
         let session_state = QUERY_SESSION.get_ctx().state();
 
-        let time_range = TimeRange::parse_query_time(&ticket.start_time, &ticket.end_time)
-            .map_err(|e| Status::internal(e.to_string()))?;
+        // A node without ingestors of its own can answer with its staged rows
+        // only. If it cannot say which files hold them, the querier gets all
+        // rows, as from an older version.
+        let staged_rows = match staged_rows {
+            Some(range) if can_answer_with_staged_rows().await => Some(range),
+            _ => None,
+        };
+        let time_range = match &staged_rows {
+            Some(range) => range.clone(),
+            None => TimeRange::parse_query_time(&ticket.start_time, &ticket.end_time)
+                .map_err(|e| Status::internal(e.to_string()))?,
+        };
         // create a visitor to extract the table name
 
         let stream_name = streams
@@ -190,35 +204,16 @@ impl FlightService for AirServiceImpl {
             .await
             .map_err(|_| Status::internal(QUERY_REFUSED))?;
 
-        let temporary_staging = if send_to_ingester(
+        let temporary_staging = if staged_rows.is_some() {
+            Some(Arc::new(RequestScopedStaging::own_rows()))
+        } else if send_to_ingester(
             query.time_range.start.timestamp_millis(),
             query.time_range.end.timestamp_millis(),
         ) {
-            let stream = PARSEABLE
-                .get_stream(&stream_name, &None)
-                .map_err(|err| Status::failed_precondition(err.to_string()))?;
-            let (out_ticket, whole_rows) = recent_rows_tickets(
-                &ticket,
-                &stream_name,
-                &query.raw_logical_plan,
-                &stream.get_schema(),
-                stream.get_time_partition().as_deref(),
-            );
-
-            let minute_result = run_do_get_rpc_on_all(
-                registered_ingestors(&stream_name).await?,
-                &stream_name,
-                &out_ticket,
-                whole_rows.as_deref(),
-            )
-            .await?;
-            let mr = minute_result.iter().collect::<Vec<_>>();
-            let rb = prepare_temporary_batch(&stream_name, mr)?;
-            Some(std::sync::Arc::new(RequestScopedStaging::with_batch(
-                stream_name.clone(),
-                None,
-                rb,
-            )))
+            let ingestors = registered_ingestors(&stream_name).await?;
+            let datasets = std::slice::from_ref(&stream_name);
+            let rows = rows_of_ingestors(&ingestors, &ticket, &query, datasets);
+            Some(Arc::new(rows.await?))
         } else {
             None
         };
@@ -248,9 +243,10 @@ impl FlightService for AirServiceImpl {
 
         let time = Instant::now();
 
-        let (records, _) = execute_with_temporary_staging(query, false, &None, temporary_staging)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?;
+        let (records, _) =
+            execute_with_temporary_staging(query, false, &None, temporary_staging.clone())
+                .await
+                .map_err(|err| Status::internal(err.to_string()))?;
 
         let records = match records {
             actix_web::Either::Left(rbs) => rbs,
@@ -273,7 +269,16 @@ impl FlightService for AirServiceImpl {
         let schema = Schema::try_merge(schemas).map_err(|err| Status::internal(err.to_string()))?;
          */
         // Taxi out airplane
-        let out = into_flight_data(records);
+        let out = if staged_rows.is_some() {
+            let coverage = temporary_staging
+                .and_then(|staging| staging.take_coverage())
+                .ok_or_else(|| {
+                    Status::invalid_argument("Staged rows can only be asked of one dataset")
+                })?;
+            into_staged_flight_data(records, &coverage)
+        } else {
+            into_flight_data(records)
+        };
 
         let time = time.elapsed().as_secs_f64();
         QUERY_EXECUTE_TIME
@@ -319,6 +324,53 @@ impl FlightService for AirServiceImpl {
             "do_exchange not implemented because we are only using flight for querying",
         ))
     }
+}
+
+async fn can_answer_with_staged_rows() -> bool {
+    if matches!(PARSEABLE.options.mode, Mode::Query | Mode::Prism) {
+        return false;
+    }
+    let numbers = || file_numbers::last(&PARSEABLE.options.local_staging_path);
+    let numbers = tokio::task::spawn_blocking(numbers).await;
+    numbers
+        .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+        .inspect_err(|err| warn!("Cannot number staged Parquet files: {err}"))
+        .is_ok()
+}
+
+/// The rows that `ingestors` still have of `datasets`.
+async fn rows_of_ingestors(
+    ingestors: &[IngestorMetadata],
+    ticket: &TicketQuery,
+    query: &Query,
+    datasets: &[String],
+) -> Result<RequestScopedStaging, Status> {
+    let mut requests: Vec<RecentRowsRequest> = Vec::with_capacity(datasets.len());
+    for dataset in datasets {
+        if requests.iter().any(|request| &request.stream == dataset) {
+            continue;
+        }
+        let stream = PARSEABLE
+            .get_stream(dataset, &None)
+            .map_err(|err| Status::failed_precondition(err.to_string()))?;
+        requests.push(recent_rows_request(
+            ticket,
+            &query.time_range,
+            dataset,
+            &query.raw_logical_plan,
+            &stream.get_schema(),
+            stream.get_time_partition().as_deref(),
+        ));
+    }
+    let answers = run_do_get_rpc_on_all(ingestors, &requests).await?;
+
+    let mut staging = RequestScopedStaging::default();
+    for (request, rows) in requests.into_iter().zip(answers) {
+        let batch = prepare_temporary_batch(&request.stream, rows.batches.iter().collect())?;
+        let covered = CoveredFiles::new(rows.covered);
+        staging.receive(request.stream, None, batch, covered);
+    }
+    Ok(staging)
 }
 
 pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + Send>>> + Send {
@@ -389,6 +441,10 @@ pub(crate) fn server_builder(
 }
 
 #[cfg(test)]
+#[path = "airplane_staged_rows_tests.rs"]
+mod staged_rows_tests;
+
+#[cfg(test)]
 mod flight_auth_tests {
     use super::*;
     use crate::cli::Options;
@@ -415,7 +471,7 @@ mod flight_auth_tests {
     use tonic::metadata::MetadataValue;
     use ulid::Ulid;
 
-    fn init_auth_maps() {
+    pub(super) fn init_auth_maps() {
         crate::parseable::install_default_test_parseable();
         USERS.get_or_init(|| RwLock::new(crate::rbac::map::Users::default()));
         SESSIONS.get_or_init(|| RwLock::new(Sessions::default()));
@@ -441,7 +497,7 @@ mod flight_auth_tests {
         assert!(server_builder(Some(&cert), Some(&key), None).is_ok());
     }
 
-    fn session_cookie_request<T>(payload: T, session_id: Ulid) -> Request<T> {
+    pub(super) fn session_cookie_request<T>(payload: T, session_id: Ulid) -> Request<T> {
         let mut req = Request::new(payload);
         let cookie = format!("session={session_id}");
         req.metadata_mut()
@@ -449,7 +505,10 @@ mod flight_auth_tests {
         req
     }
 
-    fn create_session_with_privilege(tenant: Option<String>, privilege: DefaultPrivilege) -> Ulid {
+    pub(super) fn create_session_with_privilege(
+        tenant: Option<String>,
+        privilege: DefaultPrivilege,
+    ) -> Ulid {
         create_session_expiring_in(tenant, privilege, TimeDelta::minutes(5))
     }
 
