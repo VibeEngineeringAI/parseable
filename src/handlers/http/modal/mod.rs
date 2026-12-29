@@ -18,7 +18,7 @@
 
 use std::{fmt, path::Path, sync::Arc, time::Duration};
 
-use actix_web::{App, HttpServer, http::KeepAlive, middleware::from_fn, web::ServiceConfig};
+use actix_web::{App, http::KeepAlive, middleware::from_fn, web::ServiceConfig};
 use actix_web_prometheus::PrometheusMetrics;
 use anyhow::Context;
 use arrow::datatypes::ArrowNativeType;
@@ -54,6 +54,7 @@ pub mod query;
 pub mod query_server;
 pub mod server;
 pub mod ssl_acceptor;
+mod transport;
 pub mod utils;
 
 /// The OIDC client of this node. Read it through [`OidcSlot::state`], which
@@ -129,7 +130,7 @@ pub trait ParseableServer {
         };
 
         // Create the HTTP server
-        let http_server = HttpServer::new(create_app_fn)
+        let http_server = transport::http_server(create_app_fn)
             .disable_signals()
             .workers(PARSEABLE.options.num_workers.as_usize())
             .keep_alive(KeepAlive::Timeout(Duration::from_secs(
