@@ -120,13 +120,12 @@ pub trait ParseableServer {
 
         // fn that creates the app
         let create_app_fn = move || {
-            App::new()
+            let app = App::new()
                 .wrap(prometheus.clone())
                 .configure(|config| Self::configure_routes(config))
                 .wrap(from_fn(health_check::check_shutdown_middleware))
-                .wrap(actix_web::middleware::Logger::default())
-                .wrap(actix_web::middleware::Compress::default())
-                .wrap(cross_origin_config())
+                .wrap(actix_web::middleware::Logger::default());
+            transport::compressed(app).wrap(cross_origin_config())
         };
 
         // Create the HTTP server
