@@ -1629,12 +1629,15 @@ impl Metastore for $name {
             )
             .await?;
 
+        // Flight queries ask nodes with a v3 record too, and fail until a dead
+        // one is removed.
+        let options = &PARSEABLE.options;
         let node_metadatas = metadatas
             .iter()
-            .filter_map(|elem| match serde_json::from_slice::<NodeMetadata>(elem) {
-                Ok(meta) if meta.domain_name() == domain_name => Some(meta),
-                _ => None,
+            .filter_map(|elem| {
+                NodeMetadata::from_bytes(elem, options.flight_port, options.query_grpc_port).ok()
             })
+            .filter(|meta| meta.domain_name() == domain_name)
             .collect::<Vec<_>>();
 
         if node_metadatas.is_empty() {

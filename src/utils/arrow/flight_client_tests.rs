@@ -42,7 +42,7 @@ use tokio::{
 };
 use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
-use super::{into_flight_data, run_do_get_rpc, run_do_get_rpc_on_all};
+use super::{into_flight_data, read_ingestors, run_do_get_rpc, run_do_get_rpc_on_all};
 use crate::handlers::http::modal::{IngestorMetadata, NodeType};
 
 /// Answers every query with one row holding `value`, once `together` queries
@@ -462,6 +462,68 @@ async fn ingestors_that_reset_a_query_did_not_refuse_it() {
         .unwrap_err();
     assert_eq!(status.code(), Code::Unavailable);
     assert!(status.message().ends_with("cannot be reached"), "{status}");
+}
+
+/// Leaving out an ingestor whose record cannot be read would leave out its
+/// rows. Records hold credentials, which must not get out over that.
+#[test]
+fn ingestors_with_unreadable_records_fail_the_query() {
+    crate::parseable::install_default_test_parseable();
+    let node = metadata(8002);
+    let current = serde_json::to_vec(&node).unwrap();
+    // As nodes wrote it before they had types.
+    let v3 = br#"{"version":"v3","port":"8000","domain_name":"http://10.0.0.7:8000/","bucket_name":"bucket","token":"Basic secret","ingestor_id":"old","flight_port":"9002"}"#;
+    let records = [current.clone().into(), v3.as_slice().into()];
+    let ingestors = read_ingestors("logs", &records).unwrap();
+    assert_eq!(ingestors[0], node);
+    assert_eq!(ingestors[1].domain_name, "http://10.0.0.7:8000/");
+    assert_eq!(ingestors[1].flight_port, "9002");
+
+    let token = r#"{"version":"v4","token":{"Basic":"secret"}}"#;
+    for (record, reason) in [
+        (token, "a field is missing or has another type"),
+        (
+            r#""Basic secret""#,
+            "a field is missing or has another type",
+        ),
+        (&token[..30], "it is not JSON"),
+        ("", "it is not JSON"),
+    ] {
+        let records = [current.clone().into(), record.to_owned().into()];
+        let (status, log) = logged(|| read_ingestors("logs", &records).unwrap_err());
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(
+            status.message(),
+            "Recent rows of logs are incomplete: the record of an ingestor cannot be read"
+        );
+        assert!(log.contains(reason), "{log}");
+        assert!(log.contains(".parseable/ingestor.*.json"), "{log}");
+        assert!(!log.contains("Basic") && !log.contains("secret"), "{log}");
+    }
+}
+
+/// What `run` returns, and what it logs.
+fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(text);
+            Ok(text.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, run);
+    let log = log.0.lock().unwrap().clone();
+    (result, String::from_utf8(log).unwrap())
 }
 
 #[tokio::test]

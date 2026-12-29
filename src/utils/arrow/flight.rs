@@ -22,7 +22,11 @@ use crate::handlers::http::query::Query as QueryJson;
 use crate::parseable::PARSEABLE;
 use crate::query::referenced_columns::referenced_columns;
 use crate::query::stream_schema_provider::{extract_primary_filter, is_within_staging_window};
-use crate::{handlers::http::modal::IngestorMetadata, option::Mode};
+use crate::storage::PARSEABLE_ROOT_DIRECTORY;
+use crate::{
+    handlers::http::modal::{IngestorMetadata, NodeMetadata, NodeType},
+    option::Mode,
+};
 
 use std::error::Error;
 use std::sync::Arc;
@@ -34,11 +38,13 @@ use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
+use bytes::Bytes;
 use datafusion::common::Spans;
 use datafusion::logical_expr::{BinaryExpr, LogicalPlan};
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
+use serde_json::error::Category;
 
 use tonic::{Code, Request, Response, Status};
 
@@ -138,6 +144,60 @@ pub fn recent_rows_tickets(
         .collect::<Vec<_>>()
         .join(", ");
     (ticket(&columns), Some(ticket("*")))
+}
+
+/// The ingestors to ask for recent rows of `stream_name`.
+///
+/// Unlike [`get_node_info`](crate::handlers::http::cluster::get_node_info) it
+/// does not leave out one whose record cannot be read: that would leave out
+/// its rows as well.
+pub async fn registered_ingestors(stream_name: &str) -> Result<Vec<NodeMetadata>, Status> {
+    // As in `get_node_info`: a standalone node has no others to ask, whatever
+    // records its store still holds.
+    if PARSEABLE.options.mode == Mode::All {
+        return Ok(Vec::new());
+    }
+    let records = PARSEABLE
+        .metastore
+        .get_node_metadata(NodeType::Ingestor, &None)
+        .await
+        .map_err(|err| Status::failed_precondition(err.to_string()))?;
+    read_ingestors(stream_name, &records)
+}
+
+/// Records hold credentials, so neither the log nor the client gets to see
+/// what is in one that cannot be read.
+fn read_ingestors(stream_name: &str, records: &[Bytes]) -> Result<Vec<NodeMetadata>, Status> {
+    let options = &PARSEABLE.options;
+    let mut ingestors = Vec::with_capacity(records.len());
+    for record in records {
+        match NodeMetadata::from_bytes(record, options.flight_port, options.query_grpc_port) {
+            Ok(ingestor) => ingestors.push(ingestor),
+            Err(err) => {
+                let reason = match err.downcast_ref().map(serde_json::Error::classify) {
+                    Some(Category::Data) => "a field is missing or has another type",
+                    _ => "it is not JSON",
+                };
+                tracing::error!(
+                    stream = stream_name,
+                    "Flight query failed: the record of an ingestor, {} bytes long, cannot be \
+                     read: {reason}. It is one of the objects \
+                     {PARSEABLE_ROOT_DIRECTORY}/{}.*.json in the store. Delete it there, as \
+                     removing a node from the cluster needs a readable record. If the ingestor \
+                     is still in use, restart it right after that: it is not asked for its \
+                     rows again until it writes a new record, which it does when it starts",
+                    record.len(),
+                    NodeType::Ingestor,
+                );
+            }
+        }
+    }
+    if ingestors.len() < records.len() {
+        return Err(Status::internal(format!(
+            "Recent rows of {stream_name} are incomplete: the record of an ingestor cannot be read"
+        )));
+    }
+    Ok(ingestors)
 }
 
 /// Asks every ingestor at once for its recent rows of `stream_name`. The rows

@@ -579,8 +579,14 @@ impl NodeMetadata {
         ])
     }
 
+    /// Reads a node record, also one of version v3.
+    ///
     /// Updates json with `flight_port` field if not already present
-    fn from_bytes(bytes: &[u8], flight_port: u16, query_grpc_port: u16) -> anyhow::Result<Self> {
+    pub(crate) fn from_bytes(
+        bytes: &[u8],
+        flight_port: u16,
+        query_grpc_port: u16,
+    ) -> anyhow::Result<Self> {
         let mut json: Map<String, Value> = serde_json::from_slice(bytes)?;
 
         // Check version

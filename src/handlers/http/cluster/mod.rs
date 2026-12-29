@@ -2336,6 +2336,31 @@ mod standalone_isolation_tests {
         (node, contacts)
     }
 
+    /// Flight queries need the rows of such a node, so a dead one has to go.
+    #[tokio::test]
+    async fn dead_nodes_with_v3_records_can_be_removed() {
+        crate::parseable::install_default_test_parseable();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let id = format!("dead{}", ulid::Ulid::new()).to_lowercase();
+        let record = serde_json::json!({
+            "version": "v3", "port": address.port().to_string(),
+            "domain_name": format!("http://{address}/"), "bucket_name": "bucket",
+            "token": "Basic token", "ingestor_id": id,
+        });
+        let path = relative_path::RelativePathBuf::from(format!(".parseable/ingestor.{id}.json"));
+        let store = PARSEABLE.storage().get_object_store();
+        let record = record.to_string().into();
+        store.put_object(&path, record, &None).await.unwrap();
+
+        let removed = remove_node(Path::from(address.to_string())).await;
+        let left = store.get_object(&path, &None).await;
+        let _ = store.delete_object(&path, &None).await;
+        assert!(removed.is_ok(), "{:?}", removed.err());
+        assert!(left.is_err());
+    }
+
     #[tokio::test]
     async fn standalone_ignores_stale_node_metadata_and_contacts_no_node() {
         crate::parseable::install_default_test_parseable();
