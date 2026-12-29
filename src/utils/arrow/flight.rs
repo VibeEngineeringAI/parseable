@@ -28,6 +28,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, make_array};
+use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use arrow_ipc::writer::IpcWriteOptions;
@@ -95,13 +96,19 @@ async fn connect(im: &IngestorMetadata) -> Result<FlightClient, Status> {
 }
 
 async fn do_get(client: &mut FlightClient, ticket: &str) -> Result<Vec<RecordBatch>, Status> {
-    let response = client
-        .do_get(Ticket {
-            ticket: ticket.to_owned().into(),
-        })
-        .await?;
+    read_answer(ask(client, ticket).await?).await
+}
 
-    Ok(response.try_collect().await?)
+/// Asks for `ticket` and waits until the answer starts, or is a refusal.
+async fn ask(client: &mut FlightClient, ticket: &str) -> Result<FlightRecordBatchStream, Status> {
+    let ticket = Ticket {
+        ticket: ticket.to_owned().into(),
+    };
+    Ok(client.do_get(ticket).await?)
+}
+
+async fn read_answer(answer: FlightRecordBatchStream) -> Result<Vec<RecordBatch>, Status> {
+    Ok(answer.try_collect().await?)
 }
 
 /// Tickets that ask an ingestor for the recent rows of `stream_name`: one for
@@ -180,11 +187,14 @@ async fn recent_rows(
     whole_rows: Option<&str>,
 ) -> Result<Vec<RecordBatch>, Status> {
     let mut client = connect(im).await?;
-    let failure = match do_get(&mut client, ticket).await {
-        Err(status) if status.code() == Code::Internal => status,
-        outcome => return outcome,
+    let refusal = match ask(&mut client, ticket).await {
+        // An answer that breaks off had rows to send, whatever the schema says.
+        Ok(answer) => return read_answer(answer).await,
+        // What the ingestor itself says has no source, see `ingestors_failed`.
+        Err(status) if status.code() == Code::Internal && status.source().is_none() => status,
+        Err(status) => return Err(status),
     };
-    // An ingestor that never received the stream fails too. Every row has a
+    // An ingestor that never received the stream refuses too. Every row has a
     // timestamp, so without the stream, or without any column, it has no rows.
     let stream = FlightDescriptor::new_path(vec![stream_name.to_owned()]);
     match client.get_schema(stream).await.map_err(Status::from) {
@@ -193,8 +203,8 @@ async fn recent_rows(
         _ => {}
     }
     match whole_rows {
-        Some(whole_rows) if refuses_query(&failure) => do_get(&mut client, whole_rows).await,
-        _ => Err(failure),
+        Some(whole_rows) if refuses_query(&refusal) => do_get(&mut client, whole_rows).await,
+        _ => Err(refusal),
     }
 }
 

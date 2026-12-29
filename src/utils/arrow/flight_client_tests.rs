@@ -31,8 +31,15 @@ use arrow_flight::{
 };
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{DataType, Field, Schema};
-use futures::stream::{self, BoxStream};
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::Barrier};
+use futures::{
+    StreamExt,
+    stream::{self, BoxStream},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::Barrier,
+};
 use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
 use super::{into_flight_data, run_do_get_rpc, run_do_get_rpc_on_all};
@@ -47,6 +54,8 @@ struct Ingestor {
     /// The columns of its stream, `None` if it has not seen the stream.
     columns: Option<Vec<Field>>,
     refuses: fn(&[u8]) -> Option<Status>,
+    /// Ends its answers with an error, after the row.
+    breaks_off: bool,
 }
 
 impl Ingestor {
@@ -62,6 +71,7 @@ impl Ingestor {
                 b"too much" => Some(Status::internal("Query timed out")),
                 _ => None,
             },
+            breaks_off: false,
         }
     }
 
@@ -95,7 +105,9 @@ impl FlightService for Ingestor {
         self.together.wait().await;
         let value = Arc::new(Int64Array::from(vec![self.value])) as _;
         let batch = RecordBatch::try_from_iter([("value", value)]).unwrap();
-        into_flight_data(vec![batch]).map_err(|status| *status)
+        let answer = into_flight_data(vec![batch]).map_err(|status| *status)?;
+        let error = self.breaks_off.then(|| Err(Status::internal("private")));
+        Ok(answer.map(|rows| rows.chain(stream::iter(error)).boxed()))
     }
 
     async fn handshake(
@@ -372,6 +384,84 @@ async fn ingestors_that_never_received_the_stream_have_no_rows() {
         let rows = run_do_get_rpc_on_all(nodes.clone(), "logs", "{}", whole_rows).await;
         assert_eq!(values(&rows.unwrap()), [1]);
     }
+}
+
+/// Only an ingestor that refuses a query from the start may have no rows. One
+/// whose answer breaks off had some, whatever it says about its schema.
+#[tokio::test]
+async fn ingestors_whose_answer_breaks_off_have_rows() {
+    for columns in [None, Some(Vec::new())] {
+        let ingestor = Ingestor {
+            columns,
+            breaks_off: true,
+            ..Ingestor::new(1)
+        };
+        let port = start(ingestor).await;
+        let status = run_do_get_rpc_on_all(vec![metadata(port)], "logs", "{}", Some("{}"))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().ends_with("failed to answer"), "{status}");
+    }
+}
+
+/// Resets the first request of a connection with an internal error, before
+/// any answer, and says that it does not know the stream to the next one.
+async fn start_resetting() -> u16 {
+    const HEADERS: u8 = 1;
+    const RST_STREAM: u8 = 3;
+    const SETTINGS: u8 = 4;
+    fn frame(kind: u8, flags: u8, stream: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0, 0, payload.len() as u8, kind, flags];
+        frame.extend(stream);
+        frame.extend(payload);
+        frame
+    }
+    // `:status: 200`, then two headers spelled out: name, value.
+    let mut unknown_stream = vec![0x88];
+    for (name, value) in [("content-type", "application/grpc"), ("grpc-status", "9")] {
+        unknown_stream.extend([0, name.len() as u8]);
+        unknown_stream.extend(name.as_bytes());
+        unknown_stream.push(value.len() as u8);
+        unknown_stream.extend(value.as_bytes());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        client.read_exact(&mut [0; 24]).await.unwrap();
+        let settings = frame(SETTINGS, 0, [0; 4], &[]);
+        client.write_all(&settings).await.unwrap();
+        let mut requests = 0;
+        let mut header = [0; 9];
+        while client.read_exact(&mut header).await.is_ok() {
+            let [a, b, c, kind, _, stream @ ..] = header;
+            let mut payload = vec![0; u32::from_be_bytes([0, a, b, c]) as usize];
+            client.read_exact(&mut payload).await.unwrap();
+            if kind == HEADERS {
+                requests += 1;
+                let answer = match requests {
+                    1 => frame(RST_STREAM, 0, stream, &[0, 0, 0, 2]),
+                    // The end of the headers and of the answer.
+                    _ => frame(HEADERS, 5, stream, &unknown_stream),
+                };
+                client.write_all(&answer).await.unwrap();
+            }
+        }
+    });
+    port
+}
+
+/// An error of the connection can have the code of a refusal.
+#[tokio::test]
+async fn ingestors_that_reset_a_query_did_not_refuse_it() {
+    let node = metadata(start_resetting().await);
+    let status = run_do_get_rpc_on_all(vec![node], "logs", "{}", Some("{}"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert!(status.message().ends_with("cannot be reached"), "{status}");
 }
 
 #[tokio::test]
