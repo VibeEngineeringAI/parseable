@@ -27,9 +27,11 @@ const NUMBER_BITS: u32 = 40;
 const MAX: u64 = (1 << NUMBER_BITS) - 1;
 /// Numbers that one write of the state allows to use.
 const RESERVED_AT_ONCE: u64 = 1 << 20;
-/// With fewer than this left, more are reserved. So the files started after an
-/// answer get their numbers even if the state cannot be written any more.
-const LEFT_FOR_ANSWERS: u64 = RESERVED_AT_ONCE / 2;
+/// With fewer than this left, [`keep_reserved`] reserves more.
+const KEPT_RESERVED: u64 = RESERVED_AT_ONCE / 2;
+/// An answer needs so many, for the files that are started after it. They get
+/// their numbers even if the state cannot be written any more.
+const LEFT_FOR_ANSWERS: u64 = KEPT_RESERVED / 2;
 
 /// Only numbers of the same staging directory compare. Older versions named
 /// files at random, which gives other directories.
@@ -63,6 +65,9 @@ pub(super) enum Rows {
     /// with them. So the file comes after all of that run, and before
     /// everything that this one says about its last file.
     Recovered,
+    /// No query of any run reads them before the file is published. It gets no
+    /// number: nobody has its rows who does not see its name.
+    Unread,
 }
 
 struct Numbers {
@@ -74,11 +79,25 @@ struct Numbers {
 
 static NUMBERS: LazyLock<Mutex<HashMap<PathBuf, Numbers>>> = LazyLock::new(Default::default);
 
+/// Reserves more numbers if few are left, which writes to the disk. The others
+/// do not, once this was called, so that they can be called under locks.
+pub(crate) fn keep_reserved(staging: &Path) -> io::Result<()> {
+    with(staging, |numbers| {
+        if numbers.left() < KEPT_RESERVED {
+            let directory = numbers.last.directory;
+            numbers.reserved = reserve(staging, directory, numbers.reserved)?;
+        }
+        Ok(())
+    })
+}
+
 /// The number of the file started last in the staging directory `staging`,
 /// except for files with [`Rows::Recovered`].
 pub(crate) fn last(staging: &Path) -> io::Result<FileNumber> {
     with(staging, |numbers| {
-        numbers.keep_reserved(staging)?;
+        if numbers.left() < LEFT_FOR_ANSWERS {
+            return Err(io::Error::other("too few file numbers are left"));
+        }
         Ok(numbers.last)
     })
 }
@@ -95,11 +114,8 @@ pub(super) fn next(staging: &Path, rows: Rows) -> io::Result<FileNumber> {
                 ..numbers.last
             });
         }
-        let reserved = numbers.keep_reserved(staging);
-        if numbers.last.number == numbers.reserved {
-            return Err(reserved
-                .err()
-                .unwrap_or_else(|| io::Error::other("no file number is left")));
+        if numbers.left() == 0 {
+            return Err(io::Error::other("no file number is left"));
         }
         numbers.last.number += 1;
         Ok(numbers.last)
@@ -107,11 +123,8 @@ pub(super) fn next(staging: &Path, rows: Rows) -> io::Result<FileNumber> {
 }
 
 impl Numbers {
-    fn keep_reserved(&mut self, staging: &Path) -> io::Result<()> {
-        if self.reserved - self.last.number < LEFT_FOR_ANSWERS {
-            self.reserved = reserve(staging, self.last.directory, self.reserved)?;
-        }
-        Ok(())
+    fn left(&self) -> u64 {
+        self.reserved - self.last.number
     }
 }
 
@@ -133,11 +146,13 @@ fn read(staging: &Path) -> io::Result<Numbers> {
         Err(err) => return Err(err),
     };
     // Whatever was reserved may have been used by an earlier run.
-    let used: FileNumber = state.unwrap_or_else(|| FileNumber {
-        number: 0,
-        ..FileNumber::of(Ulid::new())
-    });
-    let first = used.number.saturating_add(RESERVED_AT_ONCE);
+    let used = state
+        .filter(|used: &FileNumber| used.directory <= MAX && used.number <= MAX)
+        .unwrap_or_else(|| FileNumber {
+            number: 0,
+            ..FileNumber::of(Ulid::new())
+        });
+    let first = used.number + RESERVED_AT_ONCE;
     let reserved = reserve(staging, used.directory, first)?;
     Ok(Numbers {
         last: FileNumber {
@@ -152,7 +167,7 @@ fn read(staging: &Path) -> io::Result<Numbers> {
 
 /// Returns the last number that may be used from now on.
 fn reserve(staging: &Path, directory: u64, used: u64) -> io::Result<u64> {
-    let reserved = used.saturating_add(RESERVED_AT_ONCE);
+    let reserved = used + RESERVED_AT_ONCE;
     if reserved > MAX {
         return Err(io::Error::other("all file numbers are used"));
     }
@@ -205,9 +220,24 @@ mod tests {
         assert!(next(staging).number > after_restart.number);
 
         // Without the state, nothing compares with earlier files.
-        forget(staging);
-        fs::write(staging.join(STATE_FILE), "{").unwrap();
-        assert_ne!(last(staging).unwrap().directory, first.directory);
+        for state in [
+            "{".to_owned(),
+            format!(
+                r#"{{"directory":{},"number":{}}}"#,
+                first.directory,
+                u64::MAX
+            ),
+            format!(
+                r#"{{"directory":{},"number":1}}"#,
+                first.directory | MAX + 1
+            ),
+        ] {
+            forget(staging);
+            fs::write(staging.join(STATE_FILE), state).unwrap();
+            let last = last(staging).unwrap();
+            assert_ne!(last.directory, first.directory);
+            assert!(last.directory <= MAX && last.number <= MAX);
+        }
         assert_ne!(
             FileNumber::of(Ulid::new()).directory,
             FileNumber::of(Ulid::new()).directory
@@ -227,6 +257,7 @@ mod tests {
         assert!(before.iter().all(|file| file.number < first.number));
         assert!(recovered(0).is_err());
         for _ in 0..RESERVED_AT_ONCE {
+            keep_reserved(staging).unwrap();
             next(staging);
         }
         let used = last(staging).unwrap();
@@ -241,11 +272,11 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let staging = &parent.path().join("staging");
         fs::create_dir(staging).unwrap();
-        for _ in 0..LEFT_FOR_ANSWERS {
+        while with(staging, |numbers| Ok(numbers.left())).unwrap() > LEFT_FOR_ANSWERS {
             next(staging);
         }
-        fs::remove_dir(staging).unwrap_err();
         fs::remove_dir_all(staging).unwrap();
+        assert!(keep_reserved(staging).is_err());
         let answered = last(staging).unwrap();
         for number in 1..=LEFT_FOR_ANSWERS {
             assert_eq!(next(staging).number, answered.number + number);

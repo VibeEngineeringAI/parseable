@@ -28,6 +28,7 @@ use tonic::codec::CompressionEncoding;
 use tracing::{error, info, warn};
 
 use futures_util::Future;
+use itertools::Itertools;
 
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
@@ -213,7 +214,7 @@ impl FlightService for AirServiceImpl {
             query.time_range.start.timestamp_millis(),
             query.time_range.end.timestamp_millis(),
         ) {
-            let ingestors = registered_ingestors(&streams.join(", ")).await?;
+            let ingestors = registered_ingestors(&streams.iter().unique().join(", ")).await?;
             let rows = rows_of_ingestors(&ingestors, &ticket, &query, &streams);
             Some(Arc::new(rows.await?))
         } else {
@@ -350,7 +351,7 @@ async fn can_answer_with_staged_rows() -> bool {
     if matches!(PARSEABLE.options.mode, Mode::Query | Mode::Prism) {
         return false;
     }
-    let numbers = || file_numbers::last(&PARSEABLE.options.local_staging_path);
+    let numbers = || file_numbers::keep_reserved(&PARSEABLE.options.local_staging_path);
     let numbers = tokio::task::spawn_blocking(numbers).await;
     numbers
         .unwrap_or_else(|err| Err(std::io::Error::other(err)))
@@ -366,10 +367,7 @@ async fn rows_of_ingestors(
     datasets: &[String],
 ) -> Result<RequestScopedStaging, Status> {
     let mut requests: Vec<RecentRowsRequest> = Vec::with_capacity(datasets.len());
-    for dataset in datasets {
-        if requests.iter().any(|request| &request.stream == dataset) {
-            continue;
-        }
+    for dataset in datasets.iter().unique() {
         let stream = PARSEABLE
             .get_stream(dataset, &None)
             .map_err(|err| Status::failed_precondition(err.to_string()))?;

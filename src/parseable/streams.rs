@@ -2594,6 +2594,10 @@ impl Stream {
         groups: Vec<(PathBuf, Vec<PathBuf>)>,
     ) -> Vec<(PathBuf, Vec<PathBuf>)> {
         let groups = self.split_by_visibility(groups);
+        // Not under the lock, as this writes a file now and then.
+        if let Err(err) = file_numbers::keep_reserved(&self.options.local_staging_path) {
+            debug!("Cannot reserve numbers for staged Parquet files: {err}");
+        }
         let mut registry = lock_conversion_claims(&self.conversion_claims);
         groups
             .into_iter()
@@ -2625,7 +2629,11 @@ impl Stream {
     /// it is random: conversion must go on, and queriers are not told the last
     /// number either then.
     fn numbered_output(&self, parquet_path: PathBuf, rows: Rows) -> PathBuf {
-        let id = match file_numbers::next(&self.options.local_staging_path, rows) {
+        let number = match rows {
+            Rows::Unread => return parquet_path,
+            rows => file_numbers::next(&self.options.local_staging_path, rows),
+        };
+        let id = match number {
             Ok(number) => number.into_id(),
             Err(err) => {
                 debug!(
@@ -2656,10 +2664,14 @@ impl Stream {
         groups: Vec<(PathBuf, Vec<PathBuf>)>,
     ) -> Vec<(PathBuf, Vec<PathBuf>, Rows)> {
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_read = |path: &PathBuf| {
-            let staged = writer.mem.as_ref();
-            staged.is_some_and(|staged| staged.has_pending_path(path))
+        let Some(staged) = writer.mem.as_ref() else {
+            // Without memory staging, queries read published files only.
+            return groups
+                .into_iter()
+                .map(|(output, sources)| (output, sources, Rows::Unread))
+                .collect();
         };
+        let is_read = |path: &PathBuf| staged.has_pending_path(path);
         let mut split = Vec::with_capacity(groups.len());
         for (output, sources) in groups {
             let (read, unread): (Vec<_>, Vec<_>) = sources.into_iter().partition(is_read);

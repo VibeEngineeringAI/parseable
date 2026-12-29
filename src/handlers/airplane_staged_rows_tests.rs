@@ -496,6 +496,34 @@ async fn rows_that_are_recovered_late_are_read_from_the_store() {
     node.expect(&after, 10).await;
 }
 
+/// Without memory staging, queries do not see rows before they are Parquet.
+/// So the files made after an answer have rows that it lacks, whatever run
+/// makes them.
+#[tokio::test]
+async fn rows_count_once_without_memory_staging() {
+    for restart in [false, true] {
+        let mut node = Ingestor::new().await;
+        let no_memory = |node: &Ingestor| node.stream.writer.lock().unwrap().mem = None;
+        no_memory(&node);
+        node.push();
+        node.convert();
+        node.push();
+        node.stream.flush(true).unwrap();
+        let answer = node.answer().await;
+        assert_eq!(int64s(&answer.rows).len(), 10);
+        if restart {
+            node.restart();
+            no_memory(&node);
+        }
+        node.stream.flush_and_convert(true, false, &None).unwrap();
+        node.convert();
+        node.expect(&answer, 10).await;
+        node.upload().await;
+        node.expect(&answer, 20).await;
+        node.expect(&node.answer().await, 20).await;
+    }
+}
+
 /// Manifests and listings do not spell all values as the files in staging.
 #[tokio::test]
 async fn partition_values_that_stores_encode_count_once() {

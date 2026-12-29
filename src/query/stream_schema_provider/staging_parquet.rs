@@ -237,8 +237,9 @@ fn capture_paths(
             Err(error)
                 if removed == Removed::Committed
                     && error.kind() == std::io::ErrorKind::NotFound
-                    && !original.exists() =>
+                    && lease.path().is_dir() =>
             {
+                // Its name can still be there for a moment while it is removed.
                 continue;
             }
             Err(error) => return Err(capture_error(&original, error)),
@@ -599,6 +600,38 @@ mod tests {
         let files = capture_paths(directory.path(), paths, Removed::Committed).unwrap();
         let names: Vec<_> = files.iter().filter_map(LeasedFile::name).collect();
         assert_eq!(names, ["rows.parquet"]);
+    }
+
+    /// A link can fail before the name of the file is gone. Seen on btrfs with
+    /// many queries at the same time, not on tmpfs.
+    #[test]
+    fn files_removed_while_they_are_leased_are_no_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        let removing = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while removing.load(std::sync::atomic::Ordering::Relaxed) {
+                        lease_uncommitted_parquet(directory).map(drop).unwrap();
+                    }
+                });
+            }
+            let removers = [0, 1, 2].map(|remover| {
+                scope.spawn(move || {
+                    for number in 0..1000 {
+                        let file = directory.join(format!("{remover}-{number}.parquet"));
+                        fs::write(&file, "rows").unwrap();
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                        fs::remove_file(&file).unwrap();
+                    }
+                })
+            });
+            for remover in removers {
+                remover.join().unwrap();
+            }
+            removing.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 
     #[test]

@@ -1034,21 +1034,29 @@ impl StandardTableProvider {
         let capture_failed = |error: &dyn std::fmt::Display| {
             DataFusionError::Execution(format!("Cannot capture staged rows: {error}"))
         };
-        let (records, parquet, mut files, last) = PARSEABLE
+        let stream = PARSEABLE
             .get_stream(&self.stream, &self.tenant_id)
-            .map_err(|error| capture_failed(&error))?
-            .capture_staged_rows(&self.storage_schema, lease_uncommitted_parquet)
             .map_err(|error| capture_failed(&error))?;
-        let parquet = parquet?;
-        files.extend(
-            parquet
-                .iter()
-                .filter_map(|file| file.name())
-                .map(str::to_owned),
-        );
-        request.add_coverage(StagedCoverage { files, last });
+        let (schema, storage_schema) = (self.schema.clone(), self.storage_schema.clone());
+        // Lists, links and reads files, and waits for conversions to publish.
+        let capture = tokio::task::spawn_blocking(move || {
+            let (records, parquet, mut files, last) = stream
+                .capture_staged_rows(&storage_schema, lease_uncommitted_parquet)
+                .map_err(|error| capture_failed(&error))?;
+            let parquet = parquet?;
+            files.extend(
+                parquet
+                    .iter()
+                    .filter_map(|file| file.name())
+                    .map(str::to_owned),
+            );
+            let parquet = validate_staging_parquet_with_schema(parquet, Some(&schema))?;
+            Ok::<_, DataFusionError>((records, parquet, StagedCoverage { files, last }))
+        });
+        let (records, parquet, coverage) =
+            capture.await.map_err(|error| capture_failed(&error))??;
+        request.add_coverage(coverage);
 
-        let parquet = validate_staging_parquet_with_schema(parquet, Some(&self.schema))?;
         let mut execution_plans = vec![];
         self.get_staging_execution_plan(
             &mut execution_plans,
