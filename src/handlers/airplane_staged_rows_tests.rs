@@ -20,11 +20,16 @@ use super::{flight_auth_tests as auth, *};
 use crate::{
     cli::Options,
     event::DEFAULT_TIMESTAMP_KEY,
+    handlers::http::modal::NodeType,
     metadata::LogStreamMetadata,
     metastore::metadata_cache::METADATA_CACHE,
     parseable::Stream,
     query::staged_rows::StagedCoverage,
-    rbac::{map::TEST_SERIAL, role::model::DefaultPrivilege},
+    rbac::{
+        map::{TEST_SERIAL, mut_roles, mut_users},
+        role::model::{DefaultPrivilege, Role},
+        user::User,
+    },
     storage::{ObjectStoreFormat, StreamType},
 };
 
@@ -539,4 +544,139 @@ async fn staged_rows_are_not_promised_for_more_than_one_scan() {
     ticket["stagedRows"] = json!([node.range.0, node.range.1]);
     let refused = ask(ticket).await.err().unwrap();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+}
+
+/// An ingestor that listens, and its record as of a registered one.
+async fn listening() -> IngestorMetadata {
+    let (mut user, password) = User::new_basic("staged-rows".to_owned(), None, false);
+    let role = "staged-rows-role".to_owned();
+    let privileges = vec![DefaultPrivilege::Admin];
+    mut_roles()
+        .entry(DEFAULT_TENANT.to_owned())
+        .or_default()
+        .insert(role.clone(), Role::create_user_role(privileges));
+    user.roles.insert(role);
+    mut_users().insert(user);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let socket = listener.accept().await.map(|(socket, _)| socket);
+        Some((socket, listener))
+    });
+    let server = Server::builder().add_service(FlightServiceServer::new(AirServiceImpl {}));
+    tokio::spawn(server.serve_with_incoming(incoming));
+    IngestorMetadata::new(
+        "0".into(),
+        format!("http://127.0.0.1:{port}/"),
+        "bucket".into(),
+        "staged-rows",
+        &password,
+        "node".into(),
+        port.to_string(),
+        None,
+        NodeType::Ingestor,
+    )
+}
+
+/// The rows of each dataset are in one of the places that a row can be in, so
+/// a dataset that is not asked for, or whose files are read too, shows.
+#[tokio::test]
+async fn queries_over_several_datasets_count_every_row_once() {
+    let _serial = TEST_SERIAL.lock().await;
+    auth::init_auth_maps();
+    let node = [listening().await];
+    let mut datasets = [Ingestor::new().await, Ingestor::new().await];
+    for dataset in &mut datasets {
+        dataset.push();
+        dataset.convert();
+        dataset.upload().await;
+        dataset.push();
+        dataset.convert();
+        dataset.push();
+    }
+    // `b` has ten rows more.
+    datasets[1].push();
+    for (sql, asked, expected) in [
+        ("select count(*) from {a}", 1, 30),
+        ("select count(*) from {a}, {b}", 2, 1200),
+        (
+            "select count(*) from {a} x join {b} y on x.id = y.id",
+            2,
+            30,
+        ),
+        (
+            "select count(*) from {b} x join {b} y on x.id = y.id",
+            1,
+            40,
+        ),
+        (
+            "with r as (select id from {b}) select count(*) from r left join {a} on r.id = {a}.id",
+            2,
+            40,
+        ),
+        // The name of a dataset, for something else.
+        (
+            "with {a} as (select id from {b}) select count(*) from {a}",
+            1,
+            40,
+        ),
+        (
+            "select count(*) from {b} where id not in (select id from {a})",
+            2,
+            10,
+        ),
+        (
+            "select count(*) from {b} where not exists (select 1 from {a} where {a}.id = {b}.id)",
+            2,
+            10,
+        ),
+        (
+            "select count(*) from {b} o where 1 = (select count(*) from {a} i where i.id = o.id)",
+            2,
+            30,
+        ),
+        (
+            "select count(*) from (select id from {a} union all select id from {b})",
+            2,
+            70,
+        ),
+        (
+            "select count(*) from (select id from {a} union select id from {b})",
+            2,
+            40,
+        ),
+        (
+            "select count(*) from {b} where id < (select count(*) from {a})",
+            2,
+            30,
+        ),
+    ] {
+        let mut sql = sql.to_owned();
+        for (name, dataset) in ["{a}", "{b}"].iter().zip(&datasets) {
+            sql = sql.replace(name, &format!("\"{}\"", dataset.name));
+        }
+        let state = QUERY_SESSION.get_ctx().state();
+        let ticket = serde_json::from_value(datasets[0].ticket(&sql)).unwrap();
+        let parsed = ReadOnlySql::parse(&sql).unwrap();
+        let names = parsed.stream_names_for_tenant(&None).unwrap();
+        assert_eq!(names.len(), asked, "{sql}");
+        let (start, end) = datasets[0].range;
+        let query = into_query(&ticket, parsed, &state, TimeRange::new(start, end));
+        let query = query.await.unwrap();
+        let staging = rows_of_ingestors(&node, &ticket, &query, &names).await;
+        let staging = Some(Arc::new(staging.unwrap()));
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        for Ingestor { name, format, .. } in &datasets {
+            register(&new_stream(name, elsewhere.path(), format));
+        }
+        let result = execute_with_temporary_staging(query, false, &None, staging).await;
+        let (actix_web::Either::Left(batches), _) = result.unwrap() else {
+            panic!("expected batches");
+        };
+        for dataset in &datasets {
+            register(&dataset.stream);
+        }
+        assert_eq!(int64s(&batches), [expected], "{sql}");
+    }
 }

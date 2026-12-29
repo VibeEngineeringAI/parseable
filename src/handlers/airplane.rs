@@ -210,9 +210,8 @@ impl FlightService for AirServiceImpl {
             query.time_range.start.timestamp_millis(),
             query.time_range.end.timestamp_millis(),
         ) {
-            let ingestors = registered_ingestors(&stream_name).await?;
-            let datasets = std::slice::from_ref(&stream_name);
-            let rows = rows_of_ingestors(&ingestors, &ticket, &query, datasets);
+            let ingestors = registered_ingestors(&streams.join(", ")).await?;
+            let rows = rows_of_ingestors(&ingestors, &ticket, &query, &streams);
             Some(Arc::new(rows.await?))
         } else {
             None
@@ -338,7 +337,7 @@ async fn can_answer_with_staged_rows() -> bool {
         .is_ok()
 }
 
-/// The rows that `ingestors` still have of `datasets`.
+/// The rows that `ingestors` still have of `datasets`, all that `query` reads.
 async fn rows_of_ingestors(
     ingestors: &[IngestorMetadata],
     ticket: &TicketQuery,

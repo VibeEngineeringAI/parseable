@@ -66,6 +66,8 @@ struct Ingestor {
     breaks_off: bool,
     /// What the schema of its answers says about them, if anything.
     metadata: HashMap<String, String>,
+    /// How many queries wait for an answer, and the most that ever did.
+    waiting: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Ingestor {
@@ -83,6 +85,7 @@ impl Ingestor {
             },
             breaks_off: false,
             metadata: HashMap::new(),
+            waiting: Arc::default(),
         }
     }
 
@@ -113,7 +116,13 @@ impl FlightService for Ingestor {
         if let Some(status) = (self.refuses)(&ticket.ticket) {
             return Err(status);
         }
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            waiting.0 += 1;
+            waiting.1 = waiting.1.max(waiting.0);
+        }
         self.together.wait().await;
+        self.waiting.lock().unwrap().0 -= 1;
         let value = Arc::new(Int64Array::from(vec![self.value])) as _;
         let batch = RecordBatch::try_from_iter([("value", value)]).unwrap();
         let schema = batch.schema().as_ref().clone();
@@ -471,6 +480,66 @@ async fn ingestors_say_which_files_their_answers_cover() {
     let unreadable = metadata(start(with(3, unreadable)).await);
     let answers = run_do_get_rpc_on_all(&[current, unreadable], &[request("{}")]).await;
     assert_eq!(answers.unwrap_err().code(), Code::Internal);
+}
+
+/// The limit is for all datasets of a query together, and none waits for the
+/// answers to another.
+#[tokio::test]
+async fn ingestors_are_asked_for_several_datasets_at_once() {
+    const FANOUT: usize = super::INGESTOR_FANOUT;
+    let together = Arc::new(Barrier::new(FANOUT));
+    let waiting = Arc::new(Mutex::default());
+    let mut nodes = Vec::new();
+    for value in 0..FANOUT as i64 / 2 {
+        let ingestor = Ingestor {
+            together: together.clone(),
+            waiting: Arc::clone(&waiting),
+            ..Ingestor::new(value)
+        };
+        nodes.push(metadata(start(ingestor).await));
+    }
+    let requests = ["a", "b", "c", "d"].map(|stream| RecentRowsRequest {
+        stream: stream.to_owned(),
+        ticket: "{}".to_owned(),
+        whole_rows: None,
+    });
+    let answers = run_do_get_rpc_on_all(&nodes, &requests);
+    let answers = tokio::time::timeout(Duration::from_secs(20), answers)
+        .await
+        .expect("one dataset was asked for after the other");
+    let expected: Vec<_> = (0..FANOUT as i64 / 2).collect();
+    for answer in answers.unwrap() {
+        assert_eq!(values(&answer.batches), expected);
+    }
+    assert_eq!(*waiting.lock().unwrap(), (0, FANOUT));
+}
+
+/// Every dataset that lacks rows is named, with the ingestors at fault.
+#[tokio::test]
+async fn datasets_that_are_incomplete_are_named() {
+    let answers = metadata(start(Ingestor::new(1)).await);
+    let port = closed_port().await;
+    let request = |stream: &str, ticket: &str| RecentRowsRequest {
+        stream: stream.to_owned(),
+        ticket: ticket.to_owned(),
+        whole_rows: None,
+    };
+    let unreachable = |stream| {
+        format!(
+            "Recent rows of {stream} are incomplete: ingestor 127.0.0.1:{port} cannot be reached"
+        )
+    };
+    let nodes = [answers, metadata(port)];
+    let requests = [request("logs", "{}"), request("other", "{}")];
+    let status = run_do_get_rpc_on_all(&nodes, &requests).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    let expected = [unreachable("logs"), unreachable("other")].join("; ");
+    assert_eq!(status.message(), expected);
+    // To try again does not help with this one.
+    let requests = [request("other", "{}"), request("logs", "too much")];
+    let status = run_do_get_rpc_on_all(&nodes, &requests).await.unwrap_err();
+    assert_eq!(status.code(), Code::Internal);
+    assert!(status.message().contains("logs") && status.message().contains("other"));
 }
 
 /// A port that refuses connections, as that of a stopped ingestor does.
