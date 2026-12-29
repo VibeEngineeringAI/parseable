@@ -42,8 +42,11 @@ use futures::{Stream, StreamExt, TryStreamExt, stream};
 use tonic::{Code, Request, Response, Status};
 
 use arrow_flight::FlightClient;
-// use http::Uri;
+use http::uri::Scheme;
+use rustls::ClientConfig;
 use tonic::transport::{Channel, Uri};
+
+use super::flight_tls;
 
 pub type DoGetStream = stream::BoxStream<'static, Result<FlightData, Status>>;
 
@@ -72,14 +75,32 @@ async fn connect(im: &IngestorMetadata) -> Result<FlightClient, Status> {
     let url = url
         .parse::<Uri>()
         .map_err(|_| Status::failed_precondition("Ingester metadata is courupted"))?;
+    let tls = if url.scheme() == Some(&Scheme::HTTPS) {
+        Some(flight_tls::node_config().await?)
+    } else {
+        None
+    };
+    connect_to(url, tls, &im.token).await
+}
+
+/// Connects to `url`, over TLS if there are settings for it.
+async fn connect_to(
+    url: Uri,
+    tls: Option<Arc<ClientConfig>>,
+    token: &str,
+) -> Result<FlightClient, Status> {
     // Without the adaptive window, which would start at 64 KB instead of these.
-    let channel = Channel::builder(url)
-        .initial_stream_window_size(16 * 1024 * 1024)
-        .initial_connection_window_size(32 * 1024 * 1024)
-        .tcp_nodelay(true)
-        .connect()
-        .await
-        .map_err(|err| Status::from_error(Box::new(err)))?;
+    let endpoint = |url| {
+        Channel::builder(url)
+            .initial_stream_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
+            .tcp_nodelay(true)
+    };
+    let channel = match tls {
+        Some(tls) => flight_tls::connect(url, tls, endpoint).await,
+        None => endpoint(url).connect().await,
+    }
+    .map_err(|err| Status::from_error(Box::new(err)))?;
 
     let client = FlightClient::new(channel);
     let inn = client
@@ -90,7 +111,7 @@ async fn connect(im: &IngestorMetadata) -> Result<FlightClient, Status> {
 
     let mut client = FlightClient::new_from_inner(inn);
 
-    client.add_header("authorization", &im.token)?;
+    client.add_header("authorization", token)?;
     Ok(client)
 }
 

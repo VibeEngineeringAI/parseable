@@ -19,11 +19,28 @@
 use std::{
     fs::{self, File},
     io::BufReader,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-use rustls::ServerConfig;
+use rustls::{ServerConfig, pki_types::CertificateDer};
+
+/// The certificates in the files of `dir`, the directory of trusted ones.
+pub fn trusted_ca_certs(dir: Option<&Path>) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let mut certs = Vec::new();
+    if let Some(dir) = dir
+        && dir.is_dir()
+    {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                let file = &mut BufReader::new(File::open(&path)?);
+                certs.append(&mut rustls_pemfile::certs(file).collect::<Result<_, _>>()?);
+            }
+        }
+    }
+    Ok(certs)
+}
 
 pub fn get_ssl_acceptor(
     tls_cert: &Option<PathBuf>,
@@ -41,21 +58,7 @@ pub fn get_ssl_acceptor(
             let key_file = &mut BufReader::new(File::open(key)?);
 
             let mut certs = rustls_pemfile::certs(cert_file).collect::<Result<Vec<_>, _>>()?;
-            // Load CA certificates from the directory
-            if let Some(other_cert_dir) = other_certs
-                && other_cert_dir.is_dir()
-            {
-                for entry in fs::read_dir(other_cert_dir)? {
-                    let path = entry.unwrap().path();
-
-                    if path.is_file() {
-                        let other_cert_file = &mut BufReader::new(File::open(&path)?);
-                        let mut other_certs = rustls_pemfile::certs(other_cert_file)
-                            .collect::<Result<Vec<_>, _>>()?;
-                        certs.append(&mut other_certs);
-                    }
-                }
-            }
+            certs.append(&mut trusted_ca_certs(other_certs.as_deref())?);
             let private_key = rustls_pemfile::private_key(key_file)?
                 .ok_or(anyhow::anyhow!("Could not parse private key."))?;
 

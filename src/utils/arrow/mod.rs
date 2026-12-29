@@ -24,6 +24,10 @@ use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array, UInt64
 use arrow_schema::ArrowError;
 
 pub mod flight;
+mod flight_tls;
+
+#[cfg(test)]
+pub(crate) mod flight_test_certs;
 
 use anyhow::Result;
 pub use parseable_event_format::arrow::{

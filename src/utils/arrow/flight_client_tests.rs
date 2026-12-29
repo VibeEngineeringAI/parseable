@@ -35,8 +35,14 @@ use futures::stream::{self, BoxStream};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::Barrier};
 use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
-use super::{into_flight_data, run_do_get_rpc, run_do_get_rpc_on_all};
-use crate::handlers::http::modal::{IngestorMetadata, NodeType};
+use super::{flight_tls, into_flight_data, run_do_get_rpc, run_do_get_rpc_on_all};
+use crate::{
+    handlers::{
+        airplane::server_builder,
+        http::modal::{IngestorMetadata, NodeType},
+    },
+    utils::arrow::flight_test_certs,
+};
 
 /// Answers every query with one row holding `value`, once `together` queries
 /// are waiting. Queries that `refuses` maps to a status get that instead.
@@ -140,6 +146,10 @@ impl FlightService for Ingestor {
 
 /// Starts `ingestor` on a free port.
 async fn start(ingestor: Ingestor) -> u16 {
+    start_on(Server::builder(), ingestor).await
+}
+
+async fn start_on(mut server: Server, ingestor: Ingestor) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let incoming = stream::unfold(listener, |listener| async {
@@ -147,7 +157,7 @@ async fn start(ingestor: Ingestor) -> u16 {
         Some((socket, listener))
     });
     tokio::spawn(
-        Server::builder()
+        server
             .add_service(FlightServiceServer::new(ingestor))
             .serve_with_incoming(incoming),
     );
@@ -166,6 +176,60 @@ fn metadata(port: u16) -> IngestorMetadata {
         None,
         NodeType::Ingestor,
     )
+}
+
+/// Certificates are verified, against the CA certificates of this node too,
+/// unless it is told to accept any.
+#[tokio::test]
+async fn https_ingestors_answer_over_tls() {
+    let certs = flight_test_certs::write();
+    let file = |name: &str| certs.path().join(name);
+    let server = server_builder(Some(&file("node.pem")), Some(&file("node.key")));
+    let port = start_on(server.unwrap(), Ingestor::new(5)).await;
+    let ask = async |host: &str, ca_certs: Option<&str>, skip_verify| {
+        let ca_certs = ca_certs.map(&file);
+        let config = flight_tls::client_config(ca_certs.as_deref(), skip_verify).unwrap();
+        let url = format!("https://{host}:{port}").parse().unwrap();
+        let mut client = super::connect_to(url, Some(config.into()), "token").await?;
+        super::do_get(&mut client, "{}").await
+    };
+    for (host, ca_certs, skip_verify, refused) in [
+        ("127.0.0.1", Some("ca"), false, None),
+        ("127.0.0.1", None, false, Some("UnknownIssuer")),
+        ("localhost", Some("ca"), false, Some("not valid for name")),
+        ("127.0.0.1", None, true, None),
+        ("localhost", None, true, None),
+    ] {
+        let answer = ask(host, ca_certs, skip_verify).await;
+        match refused {
+            None => assert_eq!(values(&answer.unwrap()), [5]),
+            Some(reason) => {
+                let status = answer.unwrap_err();
+                assert_eq!(status.code(), Code::Unavailable);
+                let causes = super::causes(&status);
+                assert!(causes.contains(reason), "{causes}");
+            }
+        }
+    }
+}
+
+/// The token must not reach the network in the clear, whoever listens there.
+#[tokio::test]
+async fn https_ingestors_are_never_asked_in_plaintext() {
+    crate::parseable::install_default_test_parseable();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut node = metadata(listener.local_addr().unwrap().port());
+    node.domain_name = node.domain_name.replace("http:", "https:");
+    let sent = async {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut sent = [0; 6];
+        client.read_exact(&mut sent).await.unwrap();
+        sent
+    };
+    let (sent, answer) = tokio::join!(sent, run_do_get_rpc(node, "{}".into()));
+    // A handshake record with a client hello in it.
+    assert_eq!((sent[0], sent[5]), (22, 1));
+    assert_eq!(answer.unwrap_err().code(), Code::Unavailable);
 }
 
 fn values(batches: &[RecordBatch]) -> Vec<i64> {
