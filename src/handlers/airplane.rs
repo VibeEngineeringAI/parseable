@@ -30,8 +30,6 @@ use futures_util::Future;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
 
-use crate::handlers::http::cluster::get_node_info;
-use crate::handlers::http::modal::{NodeMetadata, NodeType};
 use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
@@ -41,7 +39,8 @@ use crate::query::{
 };
 use crate::utils::arrow::flight::{
     QUERY_REFUSED, advertised_flight_schema, get_query_from_ticket, into_flight_data,
-    prepare_temporary_batch, recent_rows_tickets, run_do_get_rpc_on_all, send_to_ingester,
+    prepare_temporary_batch, recent_rows_tickets, registered_ingestors, run_do_get_rpc_on_all,
+    send_to_ingester,
 };
 use crate::utils::time::TimeRange;
 use crate::utils::user_auth_for_datasets;
@@ -204,11 +203,8 @@ impl FlightService for AirServiceImpl {
                 stream.get_time_partition().as_deref(),
             );
 
-            let ingester_metadatas: Vec<NodeMetadata> = get_node_info(NodeType::Ingestor, &None)
-                .await
-                .map_err(|err| Status::failed_precondition(err.to_string()))?;
             let minute_result = run_do_get_rpc_on_all(
-                ingester_metadatas,
+                registered_ingestors(&stream_name).await?,
                 &stream_name,
                 &out_ticket,
                 whole_rows.as_deref(),

@@ -22,22 +22,29 @@ use crate::handlers::http::query::Query as QueryJson;
 use crate::parseable::PARSEABLE;
 use crate::query::referenced_columns::referenced_columns;
 use crate::query::stream_schema_provider::{extract_primary_filter, is_within_staging_window};
-use crate::{handlers::http::modal::IngestorMetadata, option::Mode};
+use crate::storage::PARSEABLE_ROOT_DIRECTORY;
+use crate::{
+    handlers::http::modal::{IngestorMetadata, NodeMetadata, NodeType},
+    option::Mode,
+};
 
 use std::error::Error;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, make_array};
+use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
+use bytes::Bytes;
 use datafusion::common::Spans;
 use datafusion::logical_expr::{BinaryExpr, LogicalPlan};
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
+use serde_json::error::Category;
 
 use tonic::{Code, Request, Response, Status};
 
@@ -116,13 +123,19 @@ async fn connect_to(
 }
 
 async fn do_get(client: &mut FlightClient, ticket: &str) -> Result<Vec<RecordBatch>, Status> {
-    let response = client
-        .do_get(Ticket {
-            ticket: ticket.to_owned().into(),
-        })
-        .await?;
+    read_answer(ask(client, ticket).await?).await
+}
 
-    Ok(response.try_collect().await?)
+/// Asks for `ticket` and waits until the answer starts, or is a refusal.
+async fn ask(client: &mut FlightClient, ticket: &str) -> Result<FlightRecordBatchStream, Status> {
+    let ticket = Ticket {
+        ticket: ticket.to_owned().into(),
+    };
+    Ok(client.do_get(ticket).await?)
+}
+
+async fn read_answer(answer: FlightRecordBatchStream) -> Result<Vec<RecordBatch>, Status> {
+    Ok(answer.try_collect().await?)
 }
 
 /// Tickets that ask an ingestor for the recent rows of `stream_name`: one for
@@ -152,6 +165,60 @@ pub fn recent_rows_tickets(
         .collect::<Vec<_>>()
         .join(", ");
     (ticket(&columns), Some(ticket("*")))
+}
+
+/// The ingestors to ask for recent rows of `stream_name`.
+///
+/// Unlike [`get_node_info`](crate::handlers::http::cluster::get_node_info) it
+/// does not leave out one whose record cannot be read: that would leave out
+/// its rows as well.
+pub async fn registered_ingestors(stream_name: &str) -> Result<Vec<NodeMetadata>, Status> {
+    // As in `get_node_info`: a standalone node has no others to ask, whatever
+    // records its store still holds.
+    if PARSEABLE.options.mode == Mode::All {
+        return Ok(Vec::new());
+    }
+    let records = PARSEABLE
+        .metastore
+        .get_node_metadata(NodeType::Ingestor, &None)
+        .await
+        .map_err(|err| Status::failed_precondition(err.to_string()))?;
+    read_ingestors(stream_name, &records)
+}
+
+/// Records hold credentials, so neither the log nor the client gets to see
+/// what is in one that cannot be read.
+fn read_ingestors(stream_name: &str, records: &[Bytes]) -> Result<Vec<NodeMetadata>, Status> {
+    let options = &PARSEABLE.options;
+    let mut ingestors = Vec::with_capacity(records.len());
+    for record in records {
+        match NodeMetadata::from_bytes(record, options.flight_port, options.query_grpc_port) {
+            Ok(ingestor) => ingestors.push(ingestor),
+            Err(err) => {
+                let reason = match err.downcast_ref().map(serde_json::Error::classify) {
+                    Some(Category::Data) => "a field is missing or has another type",
+                    _ => "it is not JSON",
+                };
+                tracing::error!(
+                    stream = stream_name,
+                    "Flight query failed: the record of an ingestor, {} bytes long, cannot be \
+                     read: {reason}. It is one of the objects \
+                     {PARSEABLE_ROOT_DIRECTORY}/{}.*.json in the store. Delete it there, as \
+                     removing a node from the cluster needs a readable record. If the ingestor \
+                     is still in use, restart it right after that: it is not asked for its \
+                     rows again until it writes a new record, which it does when it starts",
+                    record.len(),
+                    NodeType::Ingestor,
+                );
+            }
+        }
+    }
+    if ingestors.len() < records.len() {
+        return Err(Status::internal(format!(
+            "Recent rows of {stream_name} are incomplete: the record of an ingestor cannot be read"
+        )));
+    }
+    Ok(ingestors)
 }
 
 /// Asks every ingestor at once for its recent rows of `stream_name`. The rows
@@ -201,11 +268,14 @@ async fn recent_rows(
     whole_rows: Option<&str>,
 ) -> Result<Vec<RecordBatch>, Status> {
     let mut client = connect(im).await?;
-    let failure = match do_get(&mut client, ticket).await {
-        Err(status) if status.code() == Code::Internal => status,
-        outcome => return outcome,
+    let refusal = match ask(&mut client, ticket).await {
+        // An answer that breaks off had rows to send, whatever the schema says.
+        Ok(answer) => return read_answer(answer).await,
+        // What the ingestor itself says has no source, see `ingestors_failed`.
+        Err(status) if status.code() == Code::Internal && status.source().is_none() => status,
+        Err(status) => return Err(status),
     };
-    // An ingestor that never received the stream fails too. Every row has a
+    // An ingestor that never received the stream refuses too. Every row has a
     // timestamp, so without the stream, or without any column, it has no rows.
     let stream = FlightDescriptor::new_path(vec![stream_name.to_owned()]);
     match client.get_schema(stream).await.map_err(Status::from) {
@@ -214,8 +284,8 @@ async fn recent_rows(
         _ => {}
     }
     match whole_rows {
-        Some(whole_rows) if refuses_query(&failure) => do_get(&mut client, whole_rows).await,
-        _ => Err(failure),
+        Some(whole_rows) if refuses_query(&refusal) => do_get(&mut client, whole_rows).await,
+        _ => Err(refusal),
     }
 }
 

@@ -31,11 +31,18 @@ use arrow_flight::{
 };
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{DataType, Field, Schema};
-use futures::stream::{self, BoxStream};
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::Barrier};
+use futures::{
+    StreamExt,
+    stream::{self, BoxStream},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::Barrier,
+};
 use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
-use super::{flight_tls, into_flight_data, run_do_get_rpc, run_do_get_rpc_on_all};
+use super::{flight_tls, into_flight_data, read_ingestors, run_do_get_rpc, run_do_get_rpc_on_all};
 use crate::{
     handlers::{
         airplane::server_builder,
@@ -53,6 +60,8 @@ struct Ingestor {
     /// The columns of its stream, `None` if it has not seen the stream.
     columns: Option<Vec<Field>>,
     refuses: fn(&[u8]) -> Option<Status>,
+    /// Ends its answers with an error, after the row.
+    breaks_off: bool,
 }
 
 impl Ingestor {
@@ -68,6 +77,7 @@ impl Ingestor {
                 b"too much" => Some(Status::internal("Query timed out")),
                 _ => None,
             },
+            breaks_off: false,
         }
     }
 
@@ -101,7 +111,9 @@ impl FlightService for Ingestor {
         self.together.wait().await;
         let value = Arc::new(Int64Array::from(vec![self.value])) as _;
         let batch = RecordBatch::try_from_iter([("value", value)]).unwrap();
-        into_flight_data(vec![batch]).map_err(|status| *status)
+        let answer = into_flight_data(vec![batch]).map_err(|status| *status)?;
+        let error = self.breaks_off.then(|| Err(Status::internal("private")));
+        Ok(answer.map(|rows| rows.chain(stream::iter(error)).boxed()))
     }
 
     async fn handshake(
@@ -436,6 +448,146 @@ async fn ingestors_that_never_received_the_stream_have_no_rows() {
         let rows = run_do_get_rpc_on_all(nodes.clone(), "logs", "{}", whole_rows).await;
         assert_eq!(values(&rows.unwrap()), [1]);
     }
+}
+
+/// Only an ingestor that refuses a query from the start may have no rows. One
+/// whose answer breaks off had some, whatever it says about its schema.
+#[tokio::test]
+async fn ingestors_whose_answer_breaks_off_have_rows() {
+    for columns in [None, Some(Vec::new())] {
+        let ingestor = Ingestor {
+            columns,
+            breaks_off: true,
+            ..Ingestor::new(1)
+        };
+        let port = start(ingestor).await;
+        let status = run_do_get_rpc_on_all(vec![metadata(port)], "logs", "{}", Some("{}"))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().ends_with("failed to answer"), "{status}");
+    }
+}
+
+/// Resets the first request of a connection with an internal error, before
+/// any answer, and says that it does not know the stream to the next one.
+async fn start_resetting() -> u16 {
+    const HEADERS: u8 = 1;
+    const RST_STREAM: u8 = 3;
+    const SETTINGS: u8 = 4;
+    fn frame(kind: u8, flags: u8, stream: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0, 0, payload.len() as u8, kind, flags];
+        frame.extend(stream);
+        frame.extend(payload);
+        frame
+    }
+    // `:status: 200`, then two headers spelled out: name, value.
+    let mut unknown_stream = vec![0x88];
+    for (name, value) in [("content-type", "application/grpc"), ("grpc-status", "9")] {
+        unknown_stream.extend([0, name.len() as u8]);
+        unknown_stream.extend(name.as_bytes());
+        unknown_stream.push(value.len() as u8);
+        unknown_stream.extend(value.as_bytes());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        client.read_exact(&mut [0; 24]).await.unwrap();
+        let settings = frame(SETTINGS, 0, [0; 4], &[]);
+        client.write_all(&settings).await.unwrap();
+        let mut requests = 0;
+        let mut header = [0; 9];
+        while client.read_exact(&mut header).await.is_ok() {
+            let [a, b, c, kind, _, stream @ ..] = header;
+            let mut payload = vec![0; u32::from_be_bytes([0, a, b, c]) as usize];
+            client.read_exact(&mut payload).await.unwrap();
+            if kind == HEADERS {
+                requests += 1;
+                let answer = match requests {
+                    1 => frame(RST_STREAM, 0, stream, &[0, 0, 0, 2]),
+                    // The end of the headers and of the answer.
+                    _ => frame(HEADERS, 5, stream, &unknown_stream),
+                };
+                client.write_all(&answer).await.unwrap();
+            }
+        }
+    });
+    port
+}
+
+/// An error of the connection can have the code of a refusal.
+#[tokio::test]
+async fn ingestors_that_reset_a_query_did_not_refuse_it() {
+    let node = metadata(start_resetting().await);
+    let status = run_do_get_rpc_on_all(vec![node], "logs", "{}", Some("{}"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert!(status.message().ends_with("cannot be reached"), "{status}");
+}
+
+/// Leaving out an ingestor whose record cannot be read would leave out its
+/// rows. Records hold credentials, which must not get out over that.
+#[test]
+fn ingestors_with_unreadable_records_fail_the_query() {
+    crate::parseable::install_default_test_parseable();
+    let node = metadata(8002);
+    let current = serde_json::to_vec(&node).unwrap();
+    // As nodes wrote it before they had types.
+    let v3 = br#"{"version":"v3","port":"8000","domain_name":"http://10.0.0.7:8000/","bucket_name":"bucket","token":"Basic secret","ingestor_id":"old","flight_port":"9002"}"#;
+    let records = [current.clone().into(), v3.as_slice().into()];
+    let ingestors = read_ingestors("logs", &records).unwrap();
+    assert_eq!(ingestors[0], node);
+    assert_eq!(ingestors[1].domain_name, "http://10.0.0.7:8000/");
+    assert_eq!(ingestors[1].flight_port, "9002");
+
+    let token = r#"{"version":"v4","token":{"Basic":"secret"}}"#;
+    for (record, reason) in [
+        (token, "a field is missing or has another type"),
+        (
+            r#""Basic secret""#,
+            "a field is missing or has another type",
+        ),
+        (&token[..30], "it is not JSON"),
+        ("", "it is not JSON"),
+    ] {
+        let records = [current.clone().into(), record.to_owned().into()];
+        let (status, log) = logged(|| read_ingestors("logs", &records).unwrap_err());
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(
+            status.message(),
+            "Recent rows of logs are incomplete: the record of an ingestor cannot be read"
+        );
+        assert!(log.contains(reason), "{log}");
+        assert!(log.contains(".parseable/ingestor.*.json"), "{log}");
+        assert!(!log.contains("Basic") && !log.contains("secret"), "{log}");
+    }
+}
+
+/// What `run` returns, and what it logs.
+fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(text);
+            Ok(text.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, run);
+    let log = log.0.lock().unwrap().clone();
+    (result, String::from_utf8(log).unwrap())
 }
 
 #[tokio::test]
