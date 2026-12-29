@@ -286,6 +286,53 @@ fn json_text_log_body_is_not_parsed_into_unbounded_memory() {
     );
 }
 
+/// The converted body is moved into the row, not copied into it: a body that looks
+/// like JSON (and so takes the general flattener) but is kept as text is held once
+#[test]
+fn text_log_body_is_copied_once() {
+    let text = format!("{{not json {}", "x".repeat(MIB));
+    let record = LogRecord {
+        time_unix_nano: 1,
+        observed_time_unix_nano: 1,
+        severity_number: 9,
+        body: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(text.clone())),
+        }),
+        ..Default::default()
+    };
+    let mut budget = FlattenBudget::new(FlattenLimits::DEFAULT);
+    let (row, allocated) = measure(|| crate::logs::flatten_log_record(&record, &mut budget));
+    assert_eq!(row.unwrap()["body"], text);
+    assert!(
+        allocated.peak < text.len() + 64 * 1024,
+        "alloc regression: {allocated:?}"
+    );
+}
+
+/// Bodies converted in a larger buffer keep no spare capacity in their row, which
+/// `row_bytes` would count
+#[test]
+fn converted_log_bodies_have_exact_capacity() {
+    let array = any_value::Value::ArrayValue(opentelemetry_proto::tonic::common::v1::ArrayValue {
+        values: vec![AnyValue {
+            value: Some(any_value::Value::IntValue(1)),
+        }],
+    });
+    for (body, expected) in [(any_value::Value::IntValue(-7), "-7"), (array, "[1]")] {
+        let record = LogRecord {
+            body: Some(AnyValue { value: Some(body) }),
+            ..Default::default()
+        };
+        let mut budget = FlattenBudget::new(FlattenLimits::DEFAULT);
+        let row = crate::logs::flatten_log_record(&record, &mut budget).unwrap();
+        let Value::String(text) = &row["body"] else {
+            panic!("body is text");
+        };
+        assert_eq!(text, expected);
+        assert_eq!(text.capacity(), text.len());
+    }
+}
+
 /// Review finding 4: an array of objects with distinct keys becomes a column per
 /// key with a cell for every object: 3,600 exemplars held 890 MiB once their row
 /// was structurally flattened
