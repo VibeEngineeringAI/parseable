@@ -30,3 +30,6 @@ hotpath = ["dep:hotpath", "hotpath/hotpath"]
 # Test helpers (time-partition test state, generous limits, the strict-value
 # oracle) for the server's own unit tests.
 test-support = []
+
+[target.'cfg(all(target_arch = "aarch64", target_feature = "neon"))'.dependencies]
+wide = { version = "1.8.0", default-features = false }

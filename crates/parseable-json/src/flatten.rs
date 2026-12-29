@@ -1430,23 +1430,67 @@ pub fn json_compact_len(value: &Value) -> u64 {
 #[inline]
 pub fn string_json_len(s: &str) -> Option<usize> {
     let quoted = s.len().checked_add(2)?;
-    // Escapes are rare, and this check (unlike the count below) vectorizes
-    let needs_escape = |byte: u8| (byte < 0x20) | (byte == b'"') | (byte == b'\\');
-    let escaped = s.as_bytes().chunks(64).any(|chunk| {
-        chunk
-            .iter()
-            .fold(false, |found, &byte| found | needs_escape(byte))
-    });
-    if !escaped {
+    let bytes = s.as_bytes();
+    let Some(tail) = tail_from_escape(bytes) else {
         return Some(quoted);
-    }
-    s.bytes().try_fold(quoted, |len, byte| {
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (quoted, tail) = if tail.len() >= 64 {
+        count_escapes_neon(tail, quoted)?
+    } else {
+        (quoted, tail)
+    };
+    tail.iter().try_fold(quoted, |len, &byte| {
         len.checked_add(match byte {
             b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
             0x00..=0x1f => 5,
             _ => 0,
         })
     })
+}
+
+/// Add one byte for each short JSON escape and five for each Unicode
+/// escape. A 32-byte block adds at most 160 bytes, so the horizontal sum
+/// fits in a byte even when every input byte is a control character.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(never)]
+fn count_escapes_neon(bytes: &[u8], mut len: usize) -> Option<(usize, &[u8])> {
+    use wide::u8x32;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let v = u8x32::from_array(*block);
+        let control = v.simd_lt(0x20);
+        let escaped = control | v.simd_eq(b'"') | v.simd_eq(b'\\');
+        if escaped.any() {
+            let short = v.simd_eq(8) | v.simd_eq(9) | v.simd_eq(10) | v.simd_eq(12) | v.simd_eq(13);
+            let extra = (escaped & u8x32::splat(1)) | (control & !short & u8x32::splat(4));
+            len = len.checked_add(usize::from(extra.reduce_add()))?;
+        }
+    }
+    Some((len, tail))
+}
+
+/// The part of `bytes` that can hold bytes JSON escapes, or `None` if there are none.
+/// Starts at the first such byte, so the clean prefix is scanned only once.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn tail_from_escape(bytes: &[u8]) -> Option<&[u8]> {
+    bytes.get(crate::strict::find_str_special(bytes, 0)?..)
+}
+
+/// The part of `bytes` that can hold bytes JSON escapes, or `None` if there are none.
+/// Starts at the 64-byte chunk with the first such byte. The fold has no early exit,
+/// so that LLVM vectorizes it.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline(always)]
+fn tail_from_escape(bytes: &[u8]) -> Option<&[u8]> {
+    let needs_escape = |byte: u8| (byte < 0x20) | (byte == b'"') | (byte == b'\\');
+    let chunk = bytes.chunks(64).position(|chunk| {
+        chunk
+            .iter()
+            .fold(false, |found, &byte| found | needs_escape(byte))
+    })?;
+    bytes.get(chunk * 64..)
 }
 
 struct ByteCounter(usize);
@@ -2249,6 +2293,49 @@ mod tests {
             let expected = serde_json::to_vec(&value).unwrap().len() as u64;
             assert_eq!(super::json_compact_len(&value), expected, "value: {value}");
             assert_eq!(crate::json_byte_size(&value), expected, "value: {value}");
+        }
+    }
+
+    /// Every escape class at every position, around the 8-byte word and 64-byte vector
+    /// boundaries of the scan.
+    #[test]
+    fn string_json_len_matches_serde_json_at_every_position() {
+        let check = |s: &str| {
+            assert_eq!(
+                super::string_json_len(s),
+                Some(serde_json::to_vec(s).unwrap().len()),
+                "{s:?}"
+            );
+        };
+        let specials = [
+            "\"", "\\", "\n", "\u{8}", "\0", "\u{1f}", // escaped
+            " ", "!", "#", "[", "]", "\u{7f}", "é", "€", "🦀", // not escaped
+        ];
+        for len in (0..=80).chain([127, 128, 129, 191, 192, 193, 200]) {
+            let clean = "a".repeat(len);
+            check(&clean);
+            for special in specials {
+                for at in 0..=len {
+                    let (head, tail) = clean.split_at(at);
+                    check(&format!("{head}{special}{tail}"));
+                }
+                // Escapes after the first one count too
+                check(&format!("{special}{clean}\"{clean}\u{1}{special}"));
+            }
+        }
+        // Every one-byte character, alone and past the first vector
+        for byte in 0..0x80u8 {
+            let c = char::from(byte);
+            check(&c.to_string());
+            check(&format!("{}{c}é{c}", "é".repeat(40)));
+        }
+        for special in specials {
+            check(&special.repeat(100));
+        }
+        // Mixed escape lengths in the same vector, and every scalar tail.
+        let mixed: String = (0..=127u8).map(char::from).collect();
+        for end in 64..=mixed.len() {
+            check(&mixed[..end]);
         }
     }
 

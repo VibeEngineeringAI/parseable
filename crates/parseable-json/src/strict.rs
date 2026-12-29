@@ -431,8 +431,44 @@ impl<'de> Deserialize<'de> for StrictValue {
     }
 }
 
+/// The unescaped bytes of a short field name followed by its closing quote
+/// and colon. Only names with no JSON escapes can substitute for a scan.
+#[derive(Clone, Copy)]
+pub struct CompactKey {
+    prefix: [u8; 16],
+    len: std::num::NonZeroU8,
+}
+
+impl CompactKey {
+    pub fn new(name: &str) -> Option<Self> {
+        let n = name.len();
+        if n > 14 || find_str_special(name.as_bytes(), 0).is_some() {
+            return None;
+        }
+        let mut prefix = [0; 16];
+        prefix[..n].copy_from_slice(name.as_bytes());
+        prefix[n..n + 2].copy_from_slice(b"\":");
+        Some(Self {
+            prefix,
+            len: std::num::NonZeroU8::new((n + 2) as u8)?,
+        })
+    }
+
+    #[inline(always)]
+    fn match_prefix(&self, bytes: &[u8]) -> Option<usize> {
+        let n = usize::from(self.len.get());
+        let word = u128::from_le_bytes(*bytes.first_chunk::<16>()?);
+        // The little-endian load puts the key in the low bytes. Discard
+        // bytes after the colon, leaving a zero word only on an exact match.
+        // The constructor guarantees 2 <= n <= 16 (see Lean compact_prefix).
+        let diff = word ^ u128::from_le_bytes(self.prefix);
+        (diff << ((16 - n) * 8) == 0).then_some(n)
+    }
+}
+
 /// Receives the rows of a flat JSON batch while `parse_flat_rows` reads it, so
-/// that no `serde_json::Value` is built for it. Every method returns `None` to
+/// that no `serde_json::Value` is built for it. Each callback except the
+/// optional `predicted_key` hint returns `None` to
 /// give the batch up; the caller then parses the body as a `StrictValue`, which
 /// either reports the error or yields the value for the general path.
 ///
@@ -442,6 +478,17 @@ impl<'de> Deserialize<'de> for StrictValue {
 pub trait FlatRowSink {
     /// Names the column a key of the current row stands for
     type Column: Copy;
+
+    /// Optional prediction for compact JSON with repeated field order.
+    /// A mismatch leaves the sink untouched and goes through `key`.
+    fn predicted_key(&self) -> Option<(&CompactKey, Self::Column)> {
+        None
+    }
+
+    /// Commit a matched prediction, including the usual duplicate check.
+    fn take_predicted(&mut self, _column: Self::Column) -> Option<()> {
+        None
+    }
 
     /// A key of the current row, unescaped
     fn key(&mut self, key: &str) -> Option<Self::Column>;
@@ -471,7 +518,7 @@ pub trait FlatRowSink {
 /// `Some` only when `bytes` is a complete JSON document of that shape and the
 /// sink took every part of it. A `StrictValue` then parses from the same bytes,
 /// provided the sink refused duplicate keys, and holds what the sink was given:
-/// unescaped strings are validated in a single zero-`unsafe` SWAR pass, plain
+/// unescaped strings are scanned a word or vector at a time, plain
 /// decimals with `<= 15` significant digits and `1..=15` fractional digits use
 /// Clinger's single-rounding IEEE-754 fast path, and escaped strings as well as
 /// exponents/long floats delegate directly to `serde_json` so values and bit
@@ -540,22 +587,57 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Zero-`unsafe` single-pass 8-byte SWAR scan for the first byte in
+#[cfg(test)]
+mod scan_tests;
+
+/// Find the first quote, escape or raw control byte. Most keys and short
+/// values finish in the first few words, before setting up vector constants.
+#[inline(always)]
+pub(crate) fn find_str_special(b: &[u8], i: usize) -> Option<usize> {
+    let tail = b.get(i..)?;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if let Some((head, rest)) = tail.split_first_chunk::<64>() {
+        if let Some(offset) = find_str_special_swar(head) {
+            return Some(i + offset);
+        }
+        return find_str_special_neon(rest).map(|offset| i + head.len() + offset);
+    }
+    find_str_special_swar(tail).map(|offset| i + offset)
+}
+
+/// Compare 64 bytes at once. Only extract the lane index on a hit. The
+/// final partial vector goes through the word scanner without padding.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(never)]
+fn find_str_special_neon(bytes: &[u8]) -> Option<usize> {
+    use wide::u8x64;
+    let (chunks, rem) = bytes.as_chunks::<64>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let v = u8x64::from_array(*chunk);
+        let hits = v.simd_lt(0x20) | v.simd_eq(b'"') | v.simd_eq(b'\\');
+        if hits.any() {
+            return Some(idx * 64 + hits.to_bitmask().trailing_zeros() as usize);
+        }
+    }
+    find_str_special_swar(rem).map(|offset| chunks.len() * 64 + offset)
+}
+
+/// Single-pass 8-byte SWAR scan for the first byte in
 /// `{'"', '\\', 0x00..=0x1F}`.
 ///
 /// Uses `as_chunks::<8>()` so every 8-byte load is a single bounds-check-free
 /// little-endian `u64` load in both Forge and LLVM. Since `0x22 < 0x80` and
 /// `0x5C < 0x80` preserve bit 7, `& !w & HI` factors cleanly across all three
-/// lane predicates (formally verified bit-exact over all `2^64` inputs in Lean 4).
+/// lane predicates. Borrows may mark later lanes, but the first match is
+/// exact (see `word_first` in `proofs/NeonScan.lean`).
 #[inline(always)]
-fn find_str_special_swar(b: &[u8], i: usize) -> Option<usize> {
+fn find_str_special_swar(tail: &[u8]) -> Option<usize> {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     const SUB20: u64 = 0x2020_2020_2020_2020;
     const QUOTE: u64 = 0x2222_2222_2222_2222;
     const BSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
 
-    let tail = b.get(i..)?;
     let (chunks, rem) = tail.as_chunks::<8>();
     for (idx, chunk) in chunks.iter().enumerate() {
         let w = u64::from_le_bytes(*chunk);
@@ -563,10 +645,10 @@ fn find_str_special_swar(b: &[u8], i: usize) -> Option<usize> {
         let s = w ^ BSLASH;
         let mask = (w.wrapping_sub(SUB20) | q.wrapping_sub(LO) | s.wrapping_sub(LO)) & !w & HI;
         if mask != 0 {
-            return Some(i + idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
         }
     }
-    let rem_base = i + chunks.len() * 8;
+    let rem_base = chunks.len() * 8;
     for (offset, &c) in rem.iter().enumerate() {
         if c == b'"' || c == b'\\' || c < 0x20 {
             return Some(rem_base + offset);
@@ -585,7 +667,7 @@ fn scan_flat_string<'a>(
     quote_pos: usize,
 ) -> Option<(Option<&'a str>, usize)> {
     let start = quote_pos + 1;
-    let end = find_str_special_swar(b, start)?;
+    let end = find_str_special(b, start)?;
     match b[end] {
         b'"' => Some((Some(&text[start..end]), end + 1)),
         b'\\' => Some((None, quote_pos)),
@@ -830,23 +912,32 @@ fn parse_flat_object<S: FlatRowSink>(
         if i >= b.len() || b[i] != b'"' {
             return None;
         }
-        let col = match scan_flat_string(text, b, i)? {
-            (Some(k), next) => {
-                i = next;
-                sink.key(k)?
+        let col = if let Some((key, col)) = sink.predicted_key()
+            && let Some(len) = key.match_prefix(&b[i + 1..])
+        {
+            i += 1 + len;
+            sink.take_predicted(col)?;
+            col
+        } else {
+            let col = match scan_flat_string(text, b, i)? {
+                (Some(k), next) => {
+                    i = next;
+                    sink.key(k)?
+                }
+                (None, quote_pos) => {
+                    let (key, next) = parse_escaped_str(text, quote_pos)?;
+                    i = next;
+                    sink.key(&key)?
+                }
+            };
+            i = skip_ws(b, i);
+            if i >= b.len() || b[i] != b':' {
+                return None;
             }
-            (None, quote_pos) => {
-                let (key, next) = parse_escaped_str(text, quote_pos)?;
-                i = next;
-                sink.key(&key)?
-            }
+            i += 1;
+            col
         };
-
         i = skip_ws(b, i);
-        if i >= b.len() || b[i] != b':' {
-            return None;
-        }
-        i = skip_ws(b, i + 1);
         if i >= b.len() {
             return None;
         }
