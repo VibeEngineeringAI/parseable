@@ -22,21 +22,29 @@ use crate::handlers::http::query::Query as QueryJson;
 use crate::parseable::PARSEABLE;
 use crate::query::referenced_columns::referenced_columns;
 use crate::query::stream_schema_provider::{extract_primary_filter, is_within_staging_window};
-use crate::{handlers::http::modal::IngestorMetadata, option::Mode};
+use crate::storage::PARSEABLE_ROOT_DIRECTORY;
+use crate::{
+    handlers::http::modal::{IngestorMetadata, NodeMetadata, NodeType},
+    option::Mode,
+};
 
+use std::error::Error;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, make_array};
+use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
-use arrow_flight::{FlightData, Ticket};
+use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
+use bytes::Bytes;
 use datafusion::common::Spans;
 use datafusion::logical_expr::{BinaryExpr, LogicalPlan};
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
+use serde_json::error::Category;
 
 use tonic::{Code, Request, Response, Status};
 
@@ -55,6 +63,11 @@ pub async fn run_do_get_rpc(
     im: IngestorMetadata,
     ticket: String,
 ) -> Result<Vec<RecordBatch>, Status> {
+    do_get(&mut connect(&im).await?, &ticket).await
+}
+
+/// Opens a connection to the Flight port of `im`.
+async fn connect(im: &IngestorMetadata) -> Result<FlightClient, Status> {
     let url = im
         .domain_name
         .rsplit_once(':')
@@ -73,7 +86,7 @@ pub async fn run_do_get_rpc(
         .tcp_nodelay(true)
         .connect()
         .await
-        .map_err(|err| Status::failed_precondition(err.to_string()))?;
+        .map_err(|err| Status::from_error(Box::new(err)))?;
 
     let client = FlightClient::new(channel);
     let inn = client
@@ -85,14 +98,23 @@ pub async fn run_do_get_rpc(
     let mut client = FlightClient::new_from_inner(inn);
 
     client.add_header("authorization", &im.token)?;
+    Ok(client)
+}
 
-    let response = client
-        .do_get(Ticket {
-            ticket: ticket.into(),
-        })
-        .await?;
+async fn do_get(client: &mut FlightClient, ticket: &str) -> Result<Vec<RecordBatch>, Status> {
+    read_answer(ask(client, ticket).await?).await
+}
 
-    Ok(response.try_collect().await?)
+/// Asks for `ticket` and waits until the answer starts, or is a refusal.
+async fn ask(client: &mut FlightClient, ticket: &str) -> Result<FlightRecordBatchStream, Status> {
+    let ticket = Ticket {
+        ticket: ticket.to_owned().into(),
+    };
+    Ok(client.do_get(ticket).await?)
+}
+
+async fn read_answer(answer: FlightRecordBatchStream) -> Result<Vec<RecordBatch>, Status> {
+    Ok(answer.try_collect().await?)
 }
 
 /// Tickets that ask an ingestor for the recent rows of `stream_name`: one for
@@ -124,32 +146,192 @@ pub fn recent_rows_tickets(
     (ticket(&columns), Some(ticket("*")))
 }
 
-/// Asks every ingestor at once. Results are in the order of `ingestors`.
+/// The ingestors to ask for recent rows of `stream_name`.
 ///
-/// `whole_rows` is asked of an ingestor that refuses `ticket` itself, such as
-/// one that has not seen a requested column yet: the caller goes on without
-/// the rows of an ingestor that fails. One that is too busy or out of memory
-/// is not asked again, least of all for more.
+/// Unlike [`get_node_info`](crate::handlers::http::cluster::get_node_info) it
+/// does not leave out one whose record cannot be read: that would leave out
+/// its rows as well.
+pub async fn registered_ingestors(stream_name: &str) -> Result<Vec<NodeMetadata>, Status> {
+    // As in `get_node_info`: a standalone node has no others to ask, whatever
+    // records its store still holds.
+    if PARSEABLE.options.mode == Mode::All {
+        return Ok(Vec::new());
+    }
+    let records = PARSEABLE
+        .metastore
+        .get_node_metadata(NodeType::Ingestor, &None)
+        .await
+        .map_err(|err| Status::failed_precondition(err.to_string()))?;
+    read_ingestors(stream_name, &records)
+}
+
+/// Records hold credentials, so neither the log nor the client gets to see
+/// what is in one that cannot be read.
+fn read_ingestors(stream_name: &str, records: &[Bytes]) -> Result<Vec<NodeMetadata>, Status> {
+    let options = &PARSEABLE.options;
+    let mut ingestors = Vec::with_capacity(records.len());
+    for record in records {
+        match NodeMetadata::from_bytes(record, options.flight_port, options.query_grpc_port) {
+            Ok(ingestor) => ingestors.push(ingestor),
+            Err(err) => {
+                let reason = match err.downcast_ref().map(serde_json::Error::classify) {
+                    Some(Category::Data) => "a field is missing or has another type",
+                    _ => "it is not JSON",
+                };
+                tracing::error!(
+                    stream = stream_name,
+                    "Flight query failed: the record of an ingestor, {} bytes long, cannot be \
+                     read: {reason}. It is one of the objects \
+                     {PARSEABLE_ROOT_DIRECTORY}/{}.*.json in the store. Delete it there, as \
+                     removing a node from the cluster needs a readable record. If the ingestor \
+                     is still in use, restart it right after that: it is not asked for its \
+                     rows again until it writes a new record, which it does when it starts",
+                    record.len(),
+                    NodeType::Ingestor,
+                );
+            }
+        }
+    }
+    if ingestors.len() < records.len() {
+        return Err(Status::internal(format!(
+            "Recent rows of {stream_name} are incomplete: the record of an ingestor cannot be read"
+        )));
+    }
+    Ok(ingestors)
+}
+
+/// Asks every ingestor at once for its recent rows of `stream_name`. The rows
+/// are in the order of `ingestors`.
+///
+/// An ingestor that does not answer may hold rows that are nowhere else, and
+/// nothing here can tell a dead one that was never removed from the cluster
+/// from a live one that is restarting. So one failure fails the whole call:
+/// the status names every ingestor that failed, and the causes are logged.
 pub async fn run_do_get_rpc_on_all(
     ingestors: Vec<IngestorMetadata>,
+    stream_name: &str,
     ticket: &str,
     whole_rows: Option<&str>,
-) -> Vec<Result<Vec<RecordBatch>, Status>> {
-    stream::iter(ingestors)
+) -> Result<Vec<RecordBatch>, Status> {
+    let answers: Vec<_> = stream::iter(ingestors)
         .map(|im| async move {
-            let Some(whole_rows) = whole_rows else {
-                return run_do_get_rpc(im, ticket.to_owned()).await;
-            };
-            match run_do_get_rpc(im.clone(), ticket.to_owned()).await {
-                Err(status) if refuses_query(&status) => {
-                    run_do_get_rpc(im, whole_rows.to_owned()).await
-                }
-                outcome => outcome,
-            }
+            let answer = recent_rows(&im, stream_name, ticket, whole_rows).await;
+            answer.map_err(|status| (node_name(&im), status))
         })
         .buffered(INGESTOR_FANOUT)
         .collect()
-        .await
+        .await;
+
+    let mut rows = Vec::new();
+    let mut failed = Vec::new();
+    for answer in answers {
+        match answer {
+            Ok(mut batches) => rows.append(&mut batches),
+            Err(failure) => failed.push(failure),
+        }
+    }
+    if failed.is_empty() {
+        Ok(rows)
+    } else {
+        Err(ingestors_failed(stream_name, &failed))
+    }
+}
+
+/// Asks one ingestor for `ticket`, and for `whole_rows` if it refuses that
+/// query itself, such as one that has not seen a requested column yet. One
+/// that is too busy or out of memory is not asked again, least of all for more.
+async fn recent_rows(
+    im: &IngestorMetadata,
+    stream_name: &str,
+    ticket: &str,
+    whole_rows: Option<&str>,
+) -> Result<Vec<RecordBatch>, Status> {
+    let mut client = connect(im).await?;
+    let refusal = match ask(&mut client, ticket).await {
+        // An answer that breaks off had rows to send, whatever the schema says.
+        Ok(answer) => return read_answer(answer).await,
+        // What the ingestor itself says has no source, see `ingestors_failed`.
+        Err(status) if status.code() == Code::Internal && status.source().is_none() => status,
+        Err(status) => return Err(status),
+    };
+    // An ingestor that never received the stream refuses too. Every row has a
+    // timestamp, so without the stream, or without any column, it has no rows.
+    let stream = FlightDescriptor::new_path(vec![stream_name.to_owned()]);
+    match client.get_schema(stream).await.map_err(Status::from) {
+        Ok(schema) if schema.fields().is_empty() => return Ok(Vec::new()),
+        Err(status) if status.code() == Code::FailedPrecondition => return Ok(Vec::new()),
+        _ => {}
+    }
+    match whole_rows {
+        Some(whole_rows) if refuses_query(&refusal) => do_get(&mut client, whole_rows).await,
+        _ => Err(refusal),
+    }
+}
+
+/// The address the cluster knows `im` by, without credentials: what an
+/// operator needs to find the node, or to remove it from the cluster.
+fn node_name(im: &IngestorMetadata) -> String {
+    match url::Url::parse(&im.domain_name) {
+        Ok(url) if url.has_host() => {
+            url[url::Position::BeforeHost..url::Position::AfterPort].into()
+        }
+        _ => format!("with id {}", im.node_id),
+    }
+}
+
+/// Logs why each of `failed` failed. The client learns which nodes they are
+/// and what kind of failure it was, but not what the nodes or the network said.
+fn ingestors_failed(stream_name: &str, failed: &[(String, Status)]) -> Status {
+    let mut code = Code::Unavailable;
+    let mut nodes = Vec::with_capacity(failed.len());
+    for (node, status) in failed {
+        tracing::error!(
+            stream = stream_name,
+            code = ?status.code(),
+            "Flight query failed: no recent rows from ingestor {node}: {}. \
+             If the node is gone for good, remove it from the cluster",
+            causes(status)
+        );
+        let reason = match status.code() {
+            // Only errors of the connection have a source here. They can have
+            // any code; what a node answers comes without one.
+            _ if status.source().is_some() => "cannot be reached",
+            Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled => "is not available",
+            Code::ResourceExhausted => "is overloaded",
+            // Not passed on as such: the client's own credentials are fine.
+            Code::Unauthenticated | Code::PermissionDenied => {
+                code = Code::Internal;
+                "refuses this node's credentials"
+            }
+            _ => {
+                code = Code::Internal;
+                "failed to answer"
+            }
+        };
+        nodes.push(format!("ingestor {node} {reason}"));
+    }
+    Status::new(
+        code,
+        format!(
+            "Recent rows of {stream_name} are incomplete: {}",
+            nodes.join(", ")
+        ),
+    )
+}
+
+/// The message of `status` and those of its sources. By itself, an error of
+/// the connection says no more than "transport error".
+fn causes(status: &Status) -> String {
+    let mut causes = vec![status.message().to_owned()];
+    let mut source = status.source();
+    while let Some(err) = source {
+        let cause = err.to_string();
+        if !causes.contains(&cause) {
+            causes.push(cause);
+        }
+        source = err.source();
+    }
+    causes.join(": ")
 }
 
 /// What a node says, with [`Code::Internal`], when it cannot plan a query, for
