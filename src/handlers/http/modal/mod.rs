@@ -312,7 +312,7 @@ impl fmt::Display for NodeType {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Default, Clone, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Default, Clone, Eq, PartialEq)]
 pub struct NodeMetadata {
     pub version: String,
     pub port: String,
@@ -323,6 +323,35 @@ pub struct NodeMetadata {
     pub flight_port: String,
     pub query_grpc_port: Option<String>,
     pub node_type: NodeType,
+}
+
+/// Redacts `token`, which encodes the node's username and password.
+impl fmt::Debug for NodeMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured so that a new field has to be considered here.
+        let Self {
+            version,
+            port,
+            domain_name,
+            bucket_name,
+            token: _,
+            node_id,
+            flight_port,
+            query_grpc_port,
+            node_type,
+        } = self;
+        f.debug_struct("NodeMetadata")
+            .field("version", version)
+            .field("port", port)
+            .field("domain_name", domain_name)
+            .field("bucket_name", bucket_name)
+            .field("token", &"<redacted>")
+            .field("node_id", node_id)
+            .field("flight_port", flight_port)
+            .field("query_grpc_port", query_grpc_port)
+            .field("node_type", node_type)
+            .finish()
+    }
 }
 
 impl MetastoreObject for NodeMetadata {
@@ -515,10 +544,8 @@ impl NodeMetadata {
 
         let token = Self::generate_token(&options.username, &options.password);
         if meta.token != token {
-            warn!(
-                "Credentials were Updated. Tokens updated; Old: {} New: {}",
-                meta.token, token
-            );
+            // The token encodes the username and password: never log it.
+            warn!("Node credentials were updated");
             meta.token = token;
         }
 
@@ -734,13 +761,95 @@ pub async fn initialize_hot_tier_metadata_on_startup(
 
 #[cfg(test)]
 mod test {
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
     use actix_web::body::MessageBody;
+    use base64::{Engine, prelude::BASE64_STANDARD};
     use bytes::Bytes;
+    use clap::Parser;
     use rstest::rstest;
 
-    use crate::handlers::http::modal::NodeType;
+    use crate::{cli::Options, handlers::http::modal::NodeType};
 
     use super::IngestorMetadata;
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn assert_no_credentials(output: &str, credentials: [(&str, &str); 2]) {
+        for (username, password) in credentials {
+            let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
+            for value in [username, password, encoded.as_str()] {
+                assert!(!output.contains(value), "`{value}` is in: {output}");
+            }
+        }
+    }
+
+    #[test]
+    fn changed_credentials_are_logged_without_their_values() {
+        let old = ("old-node-user", "old-node-pass");
+        let new = ("new-node-user", "new-node-pass");
+        let mut meta = IngestorMetadata::new(
+            "8000".to_string(),
+            "http://localhost:8000/".to_string(),
+            "somebucket".to_string(),
+            old.0,
+            old.1,
+            "ingestor_id".to_owned(),
+            "8002".to_string(),
+            None,
+            NodeType::Ingestor,
+        );
+        let options = Options::parse_from(["parseable", "--username", new.0, "--password", new.1]);
+
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            IngestorMetadata::update_metadata(&mut meta, &options, NodeType::Ingestor);
+        });
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_no_credentials(&output, [old, new]);
+        assert!(output.contains("Node credentials were updated"), "{output}");
+
+        // The stored form keeps the token: the other nodes authenticate with it.
+        let token = IngestorMetadata::generate_token(new.0, new.1);
+        assert_eq!(meta.token, token);
+        assert_eq!(serde_json::to_value(&meta).unwrap()["token"], token);
+    }
+
+    #[test]
+    fn debug_output_redacts_the_token() {
+        let credentials = ("debug-node-user", "debug-node-pass");
+        let meta = IngestorMetadata {
+            token: IngestorMetadata::generate_token(credentials.0, credentials.1),
+            node_id: "ingestor_id".to_owned(),
+            ..Default::default()
+        };
+        for output in [format!("{meta:?}"), format!("{meta:#?}")] {
+            assert!(output.contains("ingestor_id"), "{output}");
+            assert_no_credentials(&output, [credentials; 2]);
+        }
+    }
 
     #[rstest]
     fn test_deserialize_resource() {
