@@ -16,7 +16,6 @@
  *
  */
 
-use arrow_array::RecordBatch;
 use arrow_flight::PollInfo;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_schema::ArrowError;
@@ -207,16 +206,13 @@ impl FlightService for AirServiceImpl {
             let ingester_metadatas: Vec<NodeMetadata> = get_node_info(NodeType::Ingestor, &None)
                 .await
                 .map_err(|err| Status::failed_precondition(err.to_string()))?;
-            let mut minute_result: Vec<RecordBatch> = vec![];
-
-            for mut batches in
-                run_do_get_rpc_on_all(ingester_metadatas, &out_ticket, whole_rows.as_deref())
-                    .await
-                    .into_iter()
-                    .flatten()
-            {
-                minute_result.append(&mut batches);
-            }
+            let minute_result = run_do_get_rpc_on_all(
+                ingester_metadatas,
+                &stream_name,
+                &out_ticket,
+                whole_rows.as_deref(),
+            )
+            .await?;
             let mr = minute_result.iter().collect::<Vec<_>>();
             let rb = prepare_temporary_batch(&stream_name, mr)?;
             Some(std::sync::Arc::new(RequestScopedStaging::with_batch(
@@ -417,6 +413,7 @@ mod flight_auth_tests {
     use crate::rbac::role::model::{DefaultPrivilege, Role};
     use crate::rbac::user::{Basic, User, UserType};
     use crate::storage::StreamType;
+    use arrow_array::RecordBatch;
     use chrono::TimeDelta;
     use parking_lot::RwLock;
     use serde_json::json;

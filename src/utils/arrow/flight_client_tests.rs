@@ -26,23 +26,52 @@ use std::{
 use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
-    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
+    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult, Ticket,
     flight_service_server::{FlightService, FlightServiceServer},
 };
+use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{DataType, Field, Schema};
 use futures::stream::{self, BoxStream};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::Barrier};
-use tonic::{Request, Response, Status, Streaming, transport::Server};
+use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
 use super::{into_flight_data, run_do_get_rpc, run_do_get_rpc_on_all};
 use crate::handlers::http::modal::{IngestorMetadata, NodeType};
 
 /// Answers every query with one row holding `value`, once `together` queries
-/// are waiting.
+/// are waiting. Queries that `refuses` maps to a status get that instead.
 struct Ingestor {
     value: i64,
     together: Arc<Barrier>,
     asked: Arc<Mutex<Vec<Ticket>>>,
+    /// The columns of its stream, `None` if it has not seen the stream.
+    columns: Option<Vec<Field>>,
+    refuses: fn(&[u8]) -> Option<Status>,
+}
+
+impl Ingestor {
+    fn new(value: i64) -> Self {
+        Self {
+            value,
+            together: Arc::new(Barrier::new(1)),
+            asked: Arc::default(),
+            columns: Some(vec![Field::new("value", DataType::Int64, true)]),
+            // The text of older ingestors, not the constant.
+            refuses: |ticket| match ticket {
+                b"unknown column" => Some(Status::internal("Failed to parse query")),
+                b"too much" => Some(Status::internal("Query timed out")),
+                _ => None,
+            },
+        }
+    }
+
+    /// Refuses the queries that `refuses` has a status for.
+    fn refusing(refuses: fn(&[u8]) -> Option<Status>) -> Self {
+        Self {
+            refuses,
+            ..Self::new(0)
+        }
+    }
 }
 
 type Answer<T> = Result<Response<T>, Status>;
@@ -60,12 +89,8 @@ impl FlightService for Ingestor {
     async fn do_get(&self, request: Request<Ticket>) -> Answer<Self::DoGetStream> {
         let ticket = request.into_inner();
         self.asked.lock().unwrap().push(ticket.clone());
-        if ticket.ticket == "unknown column" {
-            // The text of older ingestors, not the constant.
-            return Err(Status::internal("Failed to parse query"));
-        }
-        if ticket.ticket == "too much" {
-            return Err(Status::internal("Query timed out"));
+        if let Some(status) = (self.refuses)(&ticket.ticket) {
+            return Err(status);
         }
         self.together.wait().await;
         let value = Arc::new(Int64Array::from(vec![self.value])) as _;
@@ -88,8 +113,13 @@ impl FlightService for Ingestor {
     async fn get_flight_info(&self, _: Request<FlightDescriptor>) -> Answer<FlightInfo> {
         unimplemented!()
     }
-    async fn get_schema(&self, _: Request<FlightDescriptor>) -> Answer<SchemaResult> {
-        unimplemented!()
+    async fn get_schema(&self, request: Request<FlightDescriptor>) -> Answer<SchemaResult> {
+        assert_eq!(request.into_inner().path, ["logs"]);
+        let columns = self.columns.clone();
+        let columns = columns.ok_or(Status::failed_precondition("Stream not found: logs"))?;
+        let (schema, options) = (Schema::new(columns), IpcWriteOptions::default());
+        let schema = SchemaAsIpc::new(&schema, &options);
+        Ok(Response::new(schema.try_into().unwrap()))
     }
     async fn do_put(&self, _: Request<Streaming<FlightData>>) -> Answer<Self::DoPutStream> {
         unimplemented!()
@@ -127,7 +157,7 @@ async fn start(ingestor: Ingestor) -> u16 {
 fn metadata(port: u16) -> IngestorMetadata {
     IngestorMetadata::new(
         "0".into(),
-        "http://127.0.0.1:0/".into(),
+        format!("http://127.0.0.1:{port}/"),
         "bucket".into(),
         "node",
         "password",
@@ -196,49 +226,152 @@ async fn ingestors_are_asked_together_and_answer_in_order() {
     let mut nodes = Vec::new();
     for value in [3, 1, 2] {
         let ingestor = Ingestor {
-            value,
             together: together.clone(),
-            asked: Arc::default(),
+            ..Ingestor::new(value)
         };
         nodes.push(metadata(start(ingestor).await));
     }
-    let unreachable = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    nodes.insert(1, metadata(unreachable));
-    let answers = run_do_get_rpc_on_all(nodes, "{}", None);
-    let answers = tokio::time::timeout(Duration::from_secs(20), answers)
+    let answers = run_do_get_rpc_on_all(nodes, "logs", "{}", None);
+    let rows = tokio::time::timeout(Duration::from_secs(20), answers)
         .await
         .expect("ingestors were asked one after the other");
-    assert!(answers[1].is_err());
-    let rows: Vec<_> = answers.into_iter().flatten().flatten().collect();
-    assert_eq!(values(&rows), [3, 1, 2]);
+    assert_eq!(values(&rows.unwrap()), [3, 1, 2]);
 }
 
 /// An ingestor answers for its own schema, which can lack a column that only
 /// others have received. Its rows must not go missing over that.
 #[tokio::test]
 async fn ingestor_that_lacks_a_column_is_asked_for_whole_rows() {
-    let asked = Arc::<Mutex<Vec<Ticket>>>::default();
-    let ingestor = Ingestor {
-        value: 5,
-        together: Arc::new(Barrier::new(1)),
-        asked: asked.clone(),
-    };
+    let ingestor = Ingestor::new(5);
+    let asked = ingestor.asked.clone();
     let ingestor = metadata(start(ingestor).await);
-    let ask =
-        |ticket, whole_rows| run_do_get_rpc_on_all(vec![ingestor.clone()], ticket, whole_rows);
-    assert!(ask("unknown column", None).await[0].is_err());
-    let answers = ask("unknown column", Some("{}")).await;
-    assert_eq!(values(answers[0].as_ref().unwrap()), [5]);
+    let ask = |ticket, whole_rows| {
+        run_do_get_rpc_on_all(vec![ingestor.clone()], "logs", ticket, whole_rows)
+    };
+    let refused = ask("unknown column", None).await;
+    assert_eq!(refused.unwrap_err().code(), Code::Internal);
+    let rows = ask("unknown column", Some("{}")).await;
+    assert_eq!(values(&rows.unwrap()), [5]);
     // It knows the columns but could not answer, so it is not asked for more.
-    assert!(ask("too much", Some("{}")).await[0].is_err());
+    let failed = ask("too much", Some("{}")).await;
+    assert_eq!(failed.unwrap_err().code(), Code::Internal);
     let asked: Vec<_> = asked.lock().unwrap().drain(..).map(|t| t.ticket).collect();
     assert_eq!(
         asked,
         ["unknown column", "unknown column", "{}", "too much"]
     );
+}
+
+/// A port that refuses connections, as that of a stopped ingestor does.
+async fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// The rows of a failed ingestor may be nowhere else, so the others' rows
+/// must not pass for the whole answer.
+#[tokio::test]
+async fn ingestors_that_fail_are_named_instead_of_skipped() {
+    let answers = start(Ingestor::new(1)).await;
+    let stopped = [closed_port().await, closed_port().await];
+    let mut nodes: Vec<_> = [stopped[0], answers, stopped[1]].map(metadata).into();
+    nodes[0].domain_name = format!("http://admin:secret@127.0.0.1:{}/", stopped[0]);
+    let token = nodes[0].token.clone();
+    let status = run_do_get_rpc_on_all(nodes, "logs", "{}", Some("{}"))
+        .await
+        .unwrap_err();
+    // The code that tells clients to try again.
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        status.message(),
+        format!(
+            "Recent rows of logs are incomplete: ingestor 127.0.0.1:{} cannot be reached, \
+             ingestor 127.0.0.1:{} cannot be reached",
+            stopped[0], stopped[1]
+        )
+    );
+    assert!(!format!("{status:?}").contains(&token));
+}
+
+/// An ingestor that stops takes its connections with it.
+#[tokio::test]
+async fn ingestors_that_hang_up_cannot_be_reached() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = metadata(listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            client.read_exact(&mut [0; 24]).await.unwrap();
+        }
+    });
+    let status = run_do_get_rpc_on_all(vec![node], "logs", "{}", Some("{}"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert!(status.message().ends_with("cannot be reached"), "{status}");
+}
+
+/// What an ingestor says when it fails is for the log. Its refusal of this
+/// node's credentials must not read as a refusal of the client's.
+#[tokio::test]
+async fn refusals_of_an_ingestor_are_errors_of_the_cluster() {
+    let refusals: [(fn(&[u8]) -> Option<Status>, Code, &str); 5] = [
+        (
+            |_| Some(Status::internal("private")),
+            Code::Internal,
+            "failed to answer",
+        ),
+        (
+            |_| Some(Status::unknown("private")),
+            Code::Internal,
+            "failed to answer",
+        ),
+        (
+            |_| Some(Status::unauthenticated("private")),
+            Code::Internal,
+            "refuses this node's credentials",
+        ),
+        (
+            |_| Some(Status::unavailable("private")),
+            Code::Unavailable,
+            "is not available",
+        ),
+        (
+            |_| Some(Status::resource_exhausted("private")),
+            Code::Unavailable,
+            "is overloaded",
+        ),
+    ];
+    for (refuses, code, reason) in refusals {
+        let port = start(Ingestor::refusing(refuses)).await;
+        let status = run_do_get_rpc_on_all(vec![metadata(port)], "logs", "{}", Some("{}"))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), code);
+        assert_eq!(
+            status.message(),
+            format!("Recent rows of logs are incomplete: ingestor 127.0.0.1:{port} {reason}")
+        );
+    }
+}
+
+/// Ingestors learn of a stream with its first rows. Until then they refuse to
+/// query it, or, when it was created through the querier, its columns.
+#[tokio::test]
+async fn ingestors_that_never_received_the_stream_have_no_rows() {
+    let refuses: fn(&[u8]) -> Option<Status> = |_| Some(Status::internal("Failed to parse query"));
+    let mut nodes = vec![metadata(start(Ingestor::new(1)).await)];
+    for columns in [None, Some(Vec::new())] {
+        let ingestor = Ingestor {
+            columns,
+            ..Ingestor::refusing(refuses)
+        };
+        nodes.push(metadata(start(ingestor).await));
+    }
+    for whole_rows in [None, Some("{}")] {
+        let rows = run_do_get_rpc_on_all(nodes.clone(), "logs", "{}", whole_rows).await;
+        assert_eq!(values(&rows.unwrap()), [1]);
+    }
 }
 
 #[tokio::test]
