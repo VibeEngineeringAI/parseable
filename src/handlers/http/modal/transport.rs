@@ -28,6 +28,7 @@ use actix_web::{
     dev::{AppConfig, Extensions, ServiceFactory, ServiceRequest, ServiceResponse},
     http::header::{ACCEPT_ENCODING, CONTENT_TYPE, ContentEncoding, HeaderValue},
     middleware::{Compress, Next, from_fn},
+    mime::{self, Mime},
     rt::net::TcpStream,
 };
 
@@ -98,16 +99,11 @@ async fn prefer_zstd<B: MessageBody + 'static>(
     request: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<EitherBody<Encoder<B>, B>>, Error> {
-    let accepted = request
-        .headers()
-        .get(ACCEPT_ENCODING)
-        .is_some_and(accepts_both_alike);
+    let accepted = accepts_both_alike(request.headers().get_all(ACCEPT_ENCODING));
     let response = next.call(request).await?;
     Ok(response.map_body(|head, body| {
-        let is_media = head.headers().get(CONTENT_TYPE).is_some_and(|kind| {
-            kind.as_bytes().starts_with(b"image/") || kind.as_bytes().starts_with(b"video/")
-        });
-        if accepted && !is_media && matches!(body.size(), BodySize::Sized(_)) {
+        let kind = head.headers().get(CONTENT_TYPE);
+        if accepted && is_compressible(kind) && matches!(body.size(), BodySize::Sized(_)) {
             EitherBody::left(Encoder::response(ContentEncoding::Zstd, head, body))
         } else {
             EitherBody::right(body)
@@ -115,18 +111,31 @@ async fn prefer_zstd<B: MessageBody + 'static>(
     }))
 }
 
-/// Whether `accepted` lists zstd and brotli and ranks nothing. A client that
-/// weighs its encodings gets what it asked for.
-fn accepts_both_alike(accepted: &HeaderValue) -> bool {
-    let Ok(accepted) = accepted.to_str() else {
-        return false;
-    };
-    let listed = |name: &str| {
-        accepted
-            .split(',')
-            .any(|encoding| encoding.trim().eq_ignore_ascii_case(name))
-    };
-    !accepted.contains(';') && listed("br") && listed("zstd")
+/// Whether `accepted`, all the `Accept-Encoding` headers of a request, lists
+/// zstd and brotli and ranks nothing. A client that weighs its encodings gets
+/// what it asked for.
+fn accepts_both_alike<'a>(accepted: impl Iterator<Item = &'a HeaderValue>) -> bool {
+    let (mut brotli, mut zstd) = (false, false);
+    for value in accepted {
+        let Some(value) = value.to_str().ok().filter(|value| !value.contains(';')) else {
+            return false;
+        };
+        for encoding in value.split(',').map(str::trim) {
+            brotli |= encoding.eq_ignore_ascii_case("br");
+            zstd |= encoding.eq_ignore_ascii_case("zstd");
+        }
+    }
+    brotli && zstd
+}
+
+/// The rule of `Compress`: everything but videos and images, except SVG.
+fn is_compressible(content_type: Option<&HeaderValue>) -> bool {
+    let kind = content_type.and_then(|kind| kind.to_str().ok()?.parse::<Mime>().ok());
+    kind.is_none_or(|kind| match kind.type_() {
+        mime::IMAGE => kind.subtype() == mime::SVG,
+        mime::VIDEO => false,
+        _ => true,
+    })
 }
 
 #[cfg(test)]
@@ -186,9 +195,9 @@ mod tests {
                 .content_type("application/json")
                 .body("[1]".repeat(1000))
         };
-        let image = || async {
+        let image = |kind: web::Path<String>| async move {
             HttpResponse::Ok()
-                .content_type("image/png")
+                .content_type(kind.into_inner())
                 .body("png".repeat(1000))
         };
         let streamed = || async {
@@ -199,7 +208,7 @@ mod tests {
         };
         let app = compressed(App::new())
             .route("/json", web::get().to(json))
-            .route("/image", web::get().to(image))
+            .route("/as/{kind:.*}", web::get().to(image))
             .route("/streamed", web::get().to(streamed));
         let app = test::init_service(app).await;
         for (path, accepted, chosen) in [
@@ -210,16 +219,23 @@ mod tests {
             ("/json", "identity", None),
             ("/json", "br;q=1.0, zstd;q=0.5", Some("br")),
             ("/json", "br;q=0.5, zstd;q=0.8", Some("zstd")),
-            ("/image", "gzip, deflate, br, zstd", None),
+            // Several headers count as one list.
+            ("/json", "gzip\nbr, zstd", Some("zstd")),
+            ("/json", "gzip, br\nzstd", Some("zstd")),
+            ("/json", "br, zstd\nzstd;q=0", Some("br")),
+            ("/as/image/png", "gzip, deflate, br, zstd", None),
+            ("/as/IMAGE/PNG", "br, zstd", None),
+            ("/as/Video/mp4", "br, zstd", None),
+            ("/as/image/svg+xml", "br, zstd", Some("zstd")),
             // Its first rows would reach the client later than with brotli.
             ("/streamed", "gzip, deflate, br, zstd", Some("br")),
             ("/streamed", "zstd", Some("zstd")),
         ] {
-            let request = test::TestRequest::get()
-                .uri(path)
-                .insert_header((ACCEPT_ENCODING, accepted))
-                .to_request();
-            let response = test::call_service(&app, request).await;
+            let mut request = test::TestRequest::get().uri(path);
+            for header in accepted.split('\n') {
+                request = request.append_header((ACCEPT_ENCODING, header));
+            }
+            let response = test::call_service(&app, request.to_request()).await;
             let encodings = response.headers().get_all(CONTENT_ENCODING);
             let encodings: Vec<_> = encodings.map(|value| value.to_str().unwrap()).collect();
             assert_eq!(encodings, Vec::from_iter(chosen), "{path} {accepted}");
