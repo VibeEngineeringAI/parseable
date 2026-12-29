@@ -19,16 +19,19 @@
 use arrow_flight::PollInfo;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_schema::ArrowError;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Instant;
 use tonic::codec::CompressionEncoding;
 use tracing::{error, info};
 
-use futures_util::{Future, TryFutureExt};
+use futures_util::Future;
 
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic_web::GrpcWebLayer;
 
+use crate::handlers::http::modal::ssl_acceptor::server_certs;
 use crate::handlers::http::query::into_query;
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
@@ -336,39 +339,15 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
 
     let cors = cross_origin_config();
 
-    let identity = match (
-        &PARSEABLE.options.tls_cert_path,
-        &PARSEABLE.options.tls_key_path,
-    ) {
-        (Some(cert), Some(key)) => {
-            match (std::fs::read_to_string(cert), std::fs::read_to_string(key)) {
-                (Ok(cert_file), Ok(key_file)) => {
-                    let identity = Identity::from_pem(cert_file, key_file);
-                    Some(identity)
-                }
-                _ => None,
-            }
-        }
-        (_, _) => None,
-    };
+    let server = server_builder(
+        PARSEABLE.options.tls_cert_path.as_deref(),
+        PARSEABLE.options.tls_key_path.as_deref(),
+        PARSEABLE.options.trusted_ca_certs_path.as_deref(),
+    );
 
-    let config = identity.map(|id| ServerTlsConfig::new().identity(id));
-
-    // rust is treating closures as different types
-    let err_map_fn = move |err| {
-        tracing::error!("Unable to start Flight Server on addr- {:?}", addr);
-        Box::new(err) as Box<dyn std::error::Error + Send>
-    };
-
-    // match on config to decide if we want to use tls or not
-    match config {
-        Some(config) => {
-            let server = match Server::builder().tls_config(config) {
-                Ok(server) => server,
-                Err(_) => Server::builder(),
-            };
-
-            server
+    async move {
+        let result = match server {
+            Ok(server) => server
                 .initial_stream_window_size(16 * 1024 * 1024)
                 .initial_connection_window_size(32 * 1024 * 1024)
                 .http2_adaptive_window(Some(true))
@@ -377,19 +356,36 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
                 .layer(GrpcWebLayer::new())
                 .add_service(svc)
                 .serve(addr)
-                .map_err(err_map_fn)
-        }
-        None => Server::builder()
-            .initial_stream_window_size(16 * 1024 * 1024)
-            .initial_connection_window_size(32 * 1024 * 1024)
-            .http2_adaptive_window(Some(true))
-            .accept_http1(true)
-            .layer(cors)
-            .layer(GrpcWebLayer::new())
-            .add_service(svc)
-            .serve(addr)
-            .map_err(err_map_fn),
+                .await
+                .map_err(Into::into),
+            Err(err) => Err(err),
+        };
+        result.map_err(|err| {
+            error!("Unable to start Flight Server on addr- {addr:?}: {err:#}");
+            err.into_boxed_dyn_error() as Box<dyn std::error::Error + Send>
+        })
     }
+}
+
+/// A server with TLS if the node has a certificate. If that cannot be used
+/// there is no server: clients of such a node do not expect plaintext. They get
+/// the same certificates as from the HTTP server.
+pub(crate) fn server_builder(
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    trusted: Option<&Path>,
+) -> anyhow::Result<Server> {
+    let (Some(cert), Some(key)) = (cert, key) else {
+        return Ok(Server::builder());
+    };
+    let mut chain = String::new();
+    for cert in server_certs(cert, trusted)? {
+        let cert = BASE64_STANDARD.encode(cert);
+        chain.extend(["-----BEGIN CERTIFICATE-----\n", &cert]);
+        chain.push_str("\n-----END CERTIFICATE-----\n");
+    }
+    let identity = Identity::from_pem(chain, std::fs::read(key)?);
+    Ok(Server::builder().tls_config(ServerTlsConfig::new().identity(identity))?)
 }
 
 #[cfg(test)]
@@ -425,6 +421,24 @@ mod flight_auth_tests {
         SESSIONS.get_or_init(|| RwLock::new(Sessions::default()));
         USER_GROUPS.get_or_init(|| RwLock::new(UserGroups::default()));
         ROLES.get_or_init(|| RwLock::new(Roles::default()));
+    }
+
+    #[test]
+    fn a_node_with_a_certificate_never_serves_plaintext() {
+        let certs = crate::utils::arrow::flight_test_certs::write();
+        let (cert, key) = (certs.path().join("node.pem"), certs.path().join("node.key"));
+        assert!(server_builder(None, None, None).is_ok());
+        assert!(server_builder(Some(&cert), Some(&key), None).is_ok());
+        let missing = certs.path().join("missing");
+        assert!(server_builder(Some(&missing), Some(&key), None).is_err());
+        assert!(server_builder(Some(&cert), Some(&missing), None).is_err());
+        assert!(server_builder(Some(&cert), Some(&cert), None).is_err());
+
+        // The HTTP server accepts comments in any encoding around it.
+        let mut commented = b"Subject: CN = M\xfcller\n".to_vec();
+        commented.extend(std::fs::read(&cert).unwrap());
+        std::fs::write(&cert, commented).unwrap();
+        assert!(server_builder(Some(&cert), Some(&key), None).is_ok());
     }
 
     fn session_cookie_request<T>(payload: T, session_id: Ulid) -> Request<T> {

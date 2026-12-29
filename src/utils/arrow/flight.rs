@@ -17,6 +17,8 @@
  */
 
 use crate::event::Event;
+use crate::handlers::http::base_path;
+use crate::handlers::http::cluster::utils::node_url;
 use crate::handlers::http::ingest::push_logs_unchecked;
 use crate::handlers::http::query::Query as QueryJson;
 use crate::parseable::PARSEABLE;
@@ -49,8 +51,12 @@ use serde_json::error::Category;
 use tonic::{Code, Request, Response, Status};
 
 use arrow_flight::FlightClient;
-// use http::Uri;
+use http::uri::Scheme;
+use rustls::ClientConfig;
 use tonic::transport::{Channel, Uri};
+use url::{Url, form_urlencoded::byte_serialize};
+
+use super::flight_tls;
 
 pub type DoGetStream = stream::BoxStream<'static, Result<FlightData, Status>>;
 
@@ -68,25 +74,49 @@ pub async fn run_do_get_rpc(
 
 /// Opens a connection to the Flight port of `im`.
 async fn connect(im: &IngestorMetadata) -> Result<FlightClient, Status> {
-    let url = im
-        .domain_name
-        .rsplit_once(':')
-        .ok_or(Status::failed_precondition(
-            "Ingester metadata is courupted",
-        ))?
-        .0;
-    let url = format!("{}:{}", url, im.flight_port);
-    let url = url
-        .parse::<Uri>()
-        .map_err(|_| Status::failed_precondition("Ingester metadata is courupted"))?;
+    let url = flight_address(im).ok_or_else(|| {
+        Status::failed_precondition("The record of the ingestor has no usable address")
+    })?;
+    let tls = if url.scheme() == Some(&Scheme::HTTPS) {
+        Some(flight_tls::node_config().await?)
+    } else {
+        None
+    };
+    connect_to(url, tls, &im.token).await
+}
+
+/// Where Flight listens on `im`, made of nothing but scheme, host and port. The
+/// address of its HTTP server lacks the port if that is the scheme's default.
+fn flight_address(im: &IngestorMetadata) -> Option<Uri> {
+    let url = Url::parse(&im.domain_name).ok()?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let port: u16 = im.flight_port.parse().ok()?;
+    format!("{scheme}://{}:{port}", url.host_str()?)
+        .parse()
+        .ok()
+}
+
+/// Connects to `url`, over TLS if there are settings for it.
+async fn connect_to(
+    url: Uri,
+    tls: Option<Arc<ClientConfig>>,
+    token: &str,
+) -> Result<FlightClient, Status> {
     // Without the adaptive window, which would start at 64 KB instead of these.
-    let channel = Channel::builder(url)
-        .initial_stream_window_size(16 * 1024 * 1024)
-        .initial_connection_window_size(32 * 1024 * 1024)
-        .tcp_nodelay(true)
-        .connect()
-        .await
-        .map_err(|err| Status::from_error(Box::new(err)))?;
+    let endpoint = |url| {
+        Channel::builder(url)
+            .initial_stream_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
+            .tcp_nodelay(true)
+    };
+    let channel = match tls {
+        Some(tls) => flight_tls::connect(url, tls, endpoint).await,
+        None => endpoint(url).connect().await,
+    }
+    .map_err(|err| Status::from_error(Box::new(err)))?;
 
     let client = FlightClient::new(channel);
     let inn = client
@@ -97,7 +127,7 @@ async fn connect(im: &IngestorMetadata) -> Result<FlightClient, Status> {
 
     let mut client = FlightClient::new_from_inner(inn);
 
-    client.add_header("authorization", &im.token)?;
+    client.add_header("authorization", token)?;
     Ok(client)
 }
 
@@ -216,7 +246,7 @@ pub async fn run_do_get_rpc_on_all(
     let answers: Vec<_> = stream::iter(ingestors)
         .map(|im| async move {
             let answer = recent_rows(&im, stream_name, ticket, whole_rows).await;
-            answer.map_err(|status| (node_name(&im), status))
+            answer.map_err(|status| (im, status))
         })
         .buffered(INGESTOR_FANOUT)
         .collect()
@@ -269,27 +299,38 @@ async fn recent_rows(
 }
 
 /// The address the cluster knows `im` by, without credentials: what an
-/// operator needs to find the node, or to remove it from the cluster.
-fn node_name(im: &IngestorMetadata) -> String {
-    match url::Url::parse(&im.domain_name) {
-        Ok(url) if url.has_host() => {
-            url[url::Position::BeforeHost..url::Position::AfterPort].into()
-        }
-        _ => format!("with id {}", im.node_id),
-    }
+/// operator needs to find the node, or to remove it from the cluster. That
+/// takes an address without a scheme for one with `http`.
+fn node_name(im: &IngestorMetadata) -> Option<String> {
+    let url = node_url(&im.domain_name)?;
+    Some(match url.scheme() {
+        "http" => url[url::Position::BeforeHost..url::Position::AfterPort].into(),
+        _ => url.into(),
+    })
 }
 
 /// Logs why each of `failed` failed. The client learns which nodes they are
 /// and what kind of failure it was, but not what the nodes or the network said.
-fn ingestors_failed(stream_name: &str, failed: &[(String, Status)]) -> Status {
+fn ingestors_failed(stream_name: &str, failed: &[(IngestorMetadata, Status)]) -> Status {
     let mut code = Code::Unavailable;
     let mut nodes = Vec::with_capacity(failed.len());
-    for (node, status) in failed {
+    for (im, status) in failed {
+        let (node, removal) = match node_name(im) {
+            Some(name) => {
+                let encoded: String = byte_serialize(name.as_bytes()).collect();
+                let removal = format!("with DELETE {}/cluster/{encoded} on a querier", base_path());
+                (name, removal)
+            }
+            None => (
+                format!("with id {}", im.node_id),
+                format!("by deleting its record {}", im.file_path()),
+            ),
+        };
         tracing::error!(
             stream = stream_name,
             code = ?status.code(),
             "Flight query failed: no recent rows from ingestor {node}: {}. \
-             If the node is gone for good, remove it from the cluster",
+             If the node is gone for good, remove it {removal}",
             causes(status)
         );
         let reason = match status.code() {

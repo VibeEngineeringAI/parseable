@@ -42,8 +42,14 @@ use tokio::{
 };
 use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
-use super::{into_flight_data, read_ingestors, run_do_get_rpc, run_do_get_rpc_on_all};
-use crate::handlers::http::modal::{IngestorMetadata, NodeType};
+use super::{flight_tls, into_flight_data, read_ingestors, run_do_get_rpc, run_do_get_rpc_on_all};
+use crate::{
+    handlers::{
+        airplane::server_builder,
+        http::modal::{IngestorMetadata, NodeType},
+    },
+    utils::arrow::flight_test_certs,
+};
 
 /// Answers every query with one row holding `value`, once `together` queries
 /// are waiting. Queries that `refuses` maps to a status get that instead.
@@ -152,6 +158,10 @@ impl FlightService for Ingestor {
 
 /// Starts `ingestor` on a free port.
 async fn start(ingestor: Ingestor) -> u16 {
+    start_on(Server::builder(), ingestor).await
+}
+
+async fn start_on(mut server: Server, ingestor: Ingestor) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let incoming = stream::unfold(listener, |listener| async {
@@ -159,7 +169,7 @@ async fn start(ingestor: Ingestor) -> u16 {
         Some((socket, listener))
     });
     tokio::spawn(
-        Server::builder()
+        server
             .add_service(FlightServiceServer::new(ingestor))
             .serve_with_incoming(incoming),
     );
@@ -178,6 +188,131 @@ fn metadata(port: u16) -> IngestorMetadata {
         None,
         NodeType::Ingestor,
     )
+}
+
+/// Nodes register the address of their HTTP server, as `Url` spells it.
+#[test]
+fn flight_has_its_own_port_on_the_host_of_the_node() {
+    let mut node = metadata(8002);
+    for (registered, flight) in [
+        (
+            "https://node.example:443",
+            Some("https://node.example:8002"),
+        ),
+        ("http://node.example:80", Some("http://node.example:8002")),
+        (
+            "https://node.example:8000",
+            Some("https://node.example:8002"),
+        ),
+        ("http://10.0.0.7:8000", Some("http://10.0.0.7:8002")),
+        (
+            "http://[2001:db8::7]:8000",
+            Some("http://[2001:db8::7]:8002"),
+        ),
+        (
+            "https://[2001:db8::7]:443",
+            Some("https://[2001:db8::7]:8002"),
+        ),
+        (
+            "https://user:pass@node.example:443",
+            Some("https://node.example:8002"),
+        ),
+        (
+            "http://user@node.example:8000/path",
+            Some("http://node.example:8002"),
+        ),
+        ("ftp://node.example:8000", None),
+    ] {
+        node.domain_name = url::Url::parse(registered).unwrap().to_string();
+        let address = super::flight_address(&node).map(|url| url.to_string());
+        let expected = flight.map(|url| format!("{url}/"));
+        assert_eq!(address, expected, "{registered}");
+    }
+    node.domain_name = "http://node.example/".into();
+    for port in ["", "65536", "8002/path", "1@other.example:8002"] {
+        node.flight_port = port.into();
+        assert_eq!(super::flight_address(&node), None, "{port}");
+    }
+}
+
+/// Certificates are verified, against the CA certificates of this node too,
+/// unless it is told to accept any.
+#[tokio::test]
+async fn https_ingestors_answer_over_tls() {
+    let certs = flight_test_certs::write();
+    let file = |name: &str| certs.path().join(name);
+    let server = server_builder(Some(&file("node.pem")), Some(&file("node.key")), None);
+    let port = start_on(server.unwrap(), Ingestor::new(5)).await;
+    let ask = async |host: &str, ca_certs: Option<&str>, skip_verify| {
+        let ca_certs = ca_certs.map(&file);
+        let config = flight_tls::client_config(ca_certs.as_deref(), skip_verify).unwrap();
+        let url = format!("https://{host}:{port}").parse().unwrap();
+        let mut client = super::connect_to(url, Some(config.into()), "token").await?;
+        super::do_get(&mut client, "{}").await
+    };
+    for (host, ca_certs, skip_verify, refused) in [
+        ("127.0.0.1", Some("ca"), false, None),
+        ("127.0.0.1", None, false, Some("UnknownIssuer")),
+        ("localhost", Some("ca"), false, Some("not valid for name")),
+        ("127.0.0.1", None, true, None),
+        ("localhost", None, true, None),
+    ] {
+        let answer = ask(host, ca_certs, skip_verify).await;
+        match refused {
+            None => assert_eq!(values(&answer.unwrap()), [5]),
+            Some(reason) => {
+                let status = answer.unwrap_err();
+                assert_eq!(status.code(), Code::Unavailable);
+                let causes = super::causes(&status);
+                assert!(causes.contains(reason), "{causes}");
+            }
+        }
+    }
+}
+
+/// The HTTP server also presents the certificates of the trusted directory, so
+/// the intermediate one can be there instead of in the certificate file.
+#[tokio::test]
+async fn https_ingestors_present_their_intermediate_certificates() {
+    let certs = flight_test_certs::write();
+    let file = |name: &str| certs.path().join(name);
+    let (cert, key, trusted) = (file("leaf.pem"), file("node.key"), file("intermediate"));
+    let config = Arc::new(flight_tls::client_config(Some(&file("ca")), false).unwrap());
+    for (trusted, answers) in [(None, false), (Some(trusted.as_path()), true)] {
+        let server = server_builder(Some(&cert), Some(&key), trusted).unwrap();
+        let port = start_on(server, Ingestor::new(5)).await;
+        let url = format!("https://127.0.0.1:{port}").parse().unwrap();
+        match super::connect_to(url, Some(config.clone()), "token").await {
+            Ok(mut client) => {
+                assert!(answers);
+                let rows = super::do_get(&mut client, "{}").await.unwrap();
+                assert_eq!(values(&rows), [5]);
+            }
+            Err(status) => {
+                let causes = super::causes(&status);
+                assert!(!answers && causes.contains("UnknownIssuer"), "{causes}");
+            }
+        }
+    }
+}
+
+/// The token must not reach the network in the clear, whoever listens there.
+#[tokio::test]
+async fn https_ingestors_are_never_asked_in_plaintext() {
+    crate::parseable::install_default_test_parseable();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut node = metadata(listener.local_addr().unwrap().port());
+    node.domain_name = node.domain_name.replace("http:", "https:");
+    let sent = async {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut sent = [0; 6];
+        client.read_exact(&mut sent).await.unwrap();
+        sent
+    };
+    let (sent, answer) = tokio::join!(sent, run_do_get_rpc(node, "{}".into()));
+    // A handshake record with a client hello in it.
+    assert_eq!((sent[0], sent[5]), (22, 1));
+    assert_eq!(answer.unwrap_err().code(), Code::Unavailable);
 }
 
 fn values(batches: &[RecordBatch]) -> Vec<i64> {
@@ -499,6 +634,95 @@ fn ingestors_with_unreadable_records_fail_the_query() {
         assert!(log.contains(reason), "{log}");
         assert!(log.contains(".parseable/ingestor.*.json"), "{log}");
         assert!(!log.contains("Basic") && !log.contains("secret"), "{log}");
+    }
+}
+
+/// A path that is wrong must show, as certificates are refused over it.
+#[test]
+fn a_missing_directory_of_trusted_certificates_is_logged() {
+    use crate::handlers::http::modal::ssl_acceptor::trusted_ca_certs;
+    let certs = flight_test_certs::write();
+    for (name, found) in [("ca", 1), ("missing", 0), ("node.pem", 0)] {
+        let path = certs.path().join(name);
+        let (trusted, log) = logged(|| trusted_ca_certs(Some(&path)).unwrap());
+        assert_eq!(trusted.len(), found);
+        let warned = log.contains("WARN") && log.contains(path.to_str().unwrap());
+        assert_eq!(warned, found == 0, "{log}");
+    }
+    let (trusted, log) = logged(|| trusted_ca_certs(None).unwrap());
+    assert!(trusted.is_empty() && log.is_empty(), "{log}");
+}
+
+/// The log has the request that removes a failed node, in the form that the
+/// route takes for its scheme. It works, also without the slash at the end.
+#[tokio::test]
+async fn failed_ingestors_can_be_removed_as_the_log_says() {
+    use crate::{handlers::http::cluster, parseable::PARSEABLE};
+    use actix_web::{App, http::StatusCode, test, web};
+    crate::parseable::install_default_test_parseable();
+    let app = App::new().route(
+        "/api/v1/cluster/{node_url}",
+        web::delete().to(cluster::remove_node),
+    );
+    let app = test::init_service(app).await;
+    for (registered, name, request) in [
+        (
+            "http://127.0.0.1:PORT/",
+            "127.0.0.1:PORT",
+            "127.0.0.1%3APORT",
+        ),
+        (
+            "http://user:pass@127.0.0.1:PORT/",
+            "127.0.0.1:PORT",
+            "127.0.0.1%3APORT",
+        ),
+        ("http://[::1]:PORT/", "[::1]:PORT", "%5B%3A%3A1%5D%3APORT"),
+        (
+            "https://127.0.0.1:PORT/",
+            "https://127.0.0.1:PORT/",
+            "https%3A%2F%2F127.0.0.1%3APORT%2F",
+        ),
+        (
+            "https://user:pass@127.0.0.1:PORT/",
+            "https://127.0.0.1:PORT/",
+            "https%3A%2F%2F127.0.0.1%3APORT%2F",
+        ),
+    ] {
+        for slash in ["%2F", ""] {
+            let port = closed_port().await;
+            let with_port = |text: &str| text.replace("PORT", &port.to_string());
+            let mut node = metadata(port);
+            node.node_id = format!("removed{}", ulid::Ulid::new()).to_lowercase();
+            node.domain_name = with_port(registered);
+            PARSEABLE.metastore.put_node_metadata(&node).await.unwrap();
+
+            let failure = Status::unavailable("private");
+            let failed = [(node.clone(), failure)];
+            let (status, log) = logged(|| super::ingestors_failed("logs", &failed));
+            let name = with_port(name);
+            assert!(
+                status
+                    .message()
+                    .ends_with(&format!("ingestor {name} is not available"))
+            );
+            let request = with_port(request);
+            assert!(
+                log.contains(&format!("DELETE /api/v1/cluster/{request} on")),
+                "{log}"
+            );
+            assert!(!log.contains("user") && !log.contains("pass"), "{log}");
+
+            let request = match request.strip_suffix("%2F") {
+                Some(request) => format!("{request}{slash}"),
+                None => request,
+            };
+            let request = test::TestRequest::delete().uri(&format!("/api/v1/cluster/{request}"));
+            let answer = test::call_service(&app, request.to_request()).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{registered}");
+            let store = PARSEABLE.storage().get_object_store();
+            let left = store.get_object(&node.file_path(), &None).await;
+            assert!(left.is_err(), "{registered}");
+        }
     }
 }
 

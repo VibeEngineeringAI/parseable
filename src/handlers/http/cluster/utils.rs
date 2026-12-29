@@ -203,6 +203,18 @@ pub async fn check_liveness(domain_name: &str) -> bool {
     req.is_ok()
 }
 
+/// The address of a node as nodes register it, whether or not `address` has a
+/// slash at the end or the default port of its scheme. Without credentials.
+pub fn node_url(address: &str) -> Option<Url> {
+    let mut url = Url::parse(address).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url)
+}
+
 pub fn to_url_string(str: String) -> String {
     // if the str is already a url i am guessing that it will end in '/'
     if str.starts_with("http://") || str.starts_with("https://") {

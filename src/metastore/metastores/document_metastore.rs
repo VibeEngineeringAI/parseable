@@ -73,6 +73,7 @@ use crate::{
         partition_path,
     },
     handlers::http::{
+        cluster::utils::node_url,
         modal::{Metadata, NodeMetadata, NodeType},
         users::USERS_ROOT_DIR,
     },
@@ -1637,7 +1638,11 @@ impl Metastore for $name {
             .filter_map(|elem| {
                 NodeMetadata::from_bytes(elem, options.flight_port, options.query_grpc_port).ok()
             })
-            .filter(|meta| meta.domain_name() == domain_name)
+            .filter(|meta| {
+                let registered = node_url(meta.domain_name());
+                meta.domain_name() == domain_name
+                    || registered.is_some_and(|url| url.as_str() == domain_name)
+            })
             .collect::<Vec<_>>();
 
         if node_metadatas.is_empty() {
