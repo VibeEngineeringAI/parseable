@@ -965,7 +965,12 @@ fn journal_and_prejournal_failure_sharing_directory_retry_exactly_once() {
     *restarted.journal_fault.lock().unwrap() = Some(JournalFault::SourceUnlink);
     assert!(restarted.prepare_parquet(false, false, &None).is_err());
     assert!(y_sources.iter().all(|p| p.exists()));
-    assert_eq!(capture_pairs(&restarted), (vec![], expected_pairs(false)));
+    // The sources of X have a journal, those of Y do not.
+    let unconverted = vec![(201, None), (202, None)];
+    assert_eq!(
+        capture_pairs(&restarted),
+        (unconverted, expected_pairs(false))
+    );
     restarted.prepare_parquet(false, false, &None).unwrap();
     restarted.prepare_parquet(false, false, &None).unwrap();
     assert_eq!(capture_pairs(&restarted), (vec![], expected_with_extra()));
@@ -1497,7 +1502,15 @@ fn deferred_startup_regroup_retries_unjournaled_rows_without_restart() {
         assert!(plan.staging_files.is_empty());
         plan.execute().unwrap();
         assert!(extra.exists());
-        assert_eq!(capture_pairs(&restarted), (vec![], expected_pairs(false)));
+        // Queries read it, unless a journal that nobody can read may own it.
+        let unconverted = match invalid_inventory {
+            true => vec![],
+            false => vec![(201, None), (202, None)],
+        };
+        assert_eq!(
+            capture_pairs(&restarted),
+            (unconverted, expected_pairs(false))
+        );
         // Also exercise init grouping while a parseable journal reserves the
         // shared directory, independently of the early startup error above.
         if !invalid_inventory {

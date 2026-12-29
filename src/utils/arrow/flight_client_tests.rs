@@ -482,6 +482,25 @@ async fn ingestors_say_which_files_their_answers_cover() {
     assert_eq!(answers.unwrap_err().code(), Code::Internal);
 }
 
+/// One that is starting has rows it cannot read yet, whatever it says about its
+/// schema. So it is not taken for one without rows, nor asked for more.
+#[tokio::test]
+async fn ingestors_that_are_starting_have_rows() {
+    for columns in [None, Some(Vec::new())] {
+        let ingestor = Ingestor {
+            columns,
+            ..Ingestor::refusing(|_| Some(Status::unavailable("Starting")))
+        };
+        let asked = ingestor.asked.clone();
+        let node = metadata(start(ingestor).await);
+        let status = rows_of(vec![node], "logs", "{}", Some("whole")).await;
+        let status = status.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(status.message().ends_with("is not available"), "{status}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+}
+
 /// The limit is for all datasets of a query together, and none waits for the
 /// answers to another.
 #[tokio::test]

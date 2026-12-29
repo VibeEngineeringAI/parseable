@@ -192,6 +192,9 @@ impl FlightService for AirServiceImpl {
             None => TimeRange::parse_query_time(&ticket.start_time, &ticket.end_time)
                 .map_err(|e| Status::internal(e.to_string()))?,
         };
+        if staged_rows.is_some() || PARSEABLE.options.mode == Mode::Ingest {
+            refuse_leftover_rows(&streams)?;
+        }
         // create a visitor to extract the table name
 
         let stream_name = streams
@@ -323,6 +326,24 @@ impl FlightService for AirServiceImpl {
             "do_exchange not implemented because we are only using flight for querying",
         ))
     }
+}
+
+/// Refuses to answer for a dataset with rows that an earlier run left and that
+/// this one does not read yet: they are nowhere else, so an answer without them
+/// would silently lack rows. The querier fails the query and names this node.
+/// Older queriers do so too, or get an answer without the rows of this node.
+fn refuse_leftover_rows(datasets: &[String]) -> Result<(), Status> {
+    for dataset in datasets {
+        if PARSEABLE
+            .get_stream(dataset, &None)
+            .is_ok_and(|stream| stream.has_leftover_rows())
+        {
+            return Err(Status::unavailable(format!(
+                "Starting: rows of {dataset} from before the restart cannot be read yet"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn can_answer_with_staged_rows() -> bool {

@@ -408,11 +408,11 @@ async fn rows_count_once_across_a_restart_in_the_middle_of_a_conversion() {
     assert_eq!(before.coverage.as_ref().unwrap().files.len(), 1);
 
     node.restart();
-    // The next one does not have them until they are recovered. Then they are
-    // in a file that its earlier answer must not hide.
-    let after = node.answer().await;
-    assert!(int64s(&after.rows).is_empty());
+    // The next one answers when it has them again.
+    assert!(node.stream.has_leftover_rows());
     node.stream.flush_and_convert(true, false, &None).unwrap();
+    let after = node.answer().await;
+    assert_eq!(int64s(&after.rows).len(), 10);
     node.upload().await;
     node.expect(&before, 10).await;
     node.expect(&after, 10).await;
@@ -435,6 +435,65 @@ async fn rows_count_once_across_a_restart_before_their_conversion() {
     node.expect(&before, 10).await;
     node.expect(&recovered, 10).await;
     node.expect(&node.answer().await, 20).await;
+}
+
+/// An answer without rows that are in staging would say that the files they get
+/// into are covered. So there is none until this run reads them.
+#[tokio::test]
+async fn rows_from_before_a_restart_are_waited_for() {
+    for unfinished in [false, true] {
+        let mut node = Ingestor::new().await;
+        assert!(!node.stream.has_leftover_rows());
+        node.push();
+        node.stream.flush(true).unwrap();
+        if unfinished {
+            for file in node.stream.arrow_files() {
+                std::fs::rename(&file, file.with_extension("arrows.part")).unwrap();
+            }
+        }
+        node.restart();
+        // The rows that the new run gets do not change that.
+        node.push();
+        for sql in ["select id from", "select no_such_column from"] {
+            let mut ticket = node.ticket(&format!("{sql} \"{}\"", node.name));
+            ticket["stagedRows"] = json!([node.range.0, node.range.1]);
+            let refused = ask(ticket).await.err().unwrap();
+            assert_eq!(refused.code(), tonic::Code::Unavailable);
+            assert!(refused.message().contains(&node.name));
+        }
+        let schema = Arc::new(schema().as_ref().clone());
+        assert!(node.stream.capture_staged_rows(&schema, |_| ()).is_err());
+        // The periodic sync does it for a stream that was not there at start,
+        // or that the startup sync failed for.
+        node.stream.flush_and_convert(false, false, &None).unwrap();
+        let answer = node.answer().await;
+        node.expect(&answer, 20).await;
+        node.convert();
+        node.upload().await;
+        node.expect(&answer, 20).await;
+        node.expect(&node.answer().await, 20).await;
+    }
+}
+
+/// A file that cannot be recovered at first may be later. Its rows stay out of
+/// the answers until it is uploaded, as earlier answers did not have them.
+#[tokio::test]
+async fn rows_that_are_recovered_late_are_read_from_the_store() {
+    let mut node = Ingestor::new().await;
+    node.push();
+    node.stream.flush(true).unwrap();
+    let file = node.stream.arrow_files().remove(0);
+    let elsewhere = node.staging.path().join("elsewhere");
+    std::fs::rename(&file, &elsewhere).unwrap();
+    node.restart();
+    let before = node.answer().await;
+    std::fs::rename(&elsewhere, file.with_extension("arrows.part")).unwrap();
+    node.stream.flush_and_convert(true, false, &None).unwrap();
+    let after = node.answer().await;
+    node.convert();
+    node.upload().await;
+    node.expect(&before, 10).await;
+    node.expect(&after, 10).await;
 }
 
 /// Manifests and listings do not spell all values as the files in staging.
@@ -461,10 +520,9 @@ async fn partition_values_that_stores_encode_count_once() {
     }
 }
 
-/// Rows of an earlier run that wait in a processing directory are in none of
-/// the answers of this one. An answer of the earlier run may have them.
+/// A crash can leave rows in a processing directory.
 #[tokio::test]
-async fn rows_left_by_an_earlier_run_are_read_from_the_store() {
+async fn rows_left_by_an_interrupted_conversion_are_waited_for() {
     let mut node = Ingestor::new().await;
     node.push();
     node.stream.flush(true).unwrap();
@@ -475,9 +533,12 @@ async fn rows_left_by_an_earlier_run_are_read_from_the_store() {
         std::fs::rename(&file, left.join(file.file_name().unwrap())).unwrap();
     }
     node.restart();
+    assert!(node.stream.has_leftover_rows());
+    node.stream.register_leftover_rows();
     let after = node.answer().await;
-    assert!(int64s(&after.rows).is_empty());
+    assert_eq!(int64s(&after.rows).len(), 10);
     node.stream.flush_and_convert(true, false, &None).unwrap();
+    node.expect(&after, 10).await;
     node.upload().await;
     node.expect(&before, 10).await;
     node.expect(&after, 10).await;

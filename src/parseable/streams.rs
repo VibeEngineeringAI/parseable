@@ -1334,6 +1334,9 @@ pub struct Stream {
     /// in-flight writer, schema stage, or background sync is fenced off and
     /// cannot recreate or repopulate `data_path`.
     deleted: std::sync::atomic::AtomicBool,
+    /// Set while there are files with rows of an earlier run that queries of
+    /// this run do not read yet, see [`Self::register_leftover_rows`].
+    leftover_rows: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     conversion_hook: Mutex<Option<ConversionHook>>,
     #[cfg(test)]
@@ -1984,6 +1987,7 @@ impl Stream {
             }
         });
 
+        let leftover_rows = Self::has_files_with_rows(&data_path);
         Arc::new(Self {
             stream_name: stream_name.clone(),
             metadata: RwLock::new(metadata),
@@ -2003,6 +2007,7 @@ impl Stream {
             journal_fault: Mutex::default(),
             ingestor_id,
             deleted: std::sync::atomic::AtomicBool::new(false),
+            leftover_rows: std::sync::atomic::AtomicBool::new(leftover_rows),
             #[cfg(test)]
             lifecycle_hook: Mutex::new(None),
             #[cfg(test)]
@@ -2293,7 +2298,11 @@ impl Stream {
     }
 
     fn inprocess_dirs(&self) -> Vec<PathBuf> {
-        let Ok(dir) = self.data_path.read_dir() else {
+        Self::inprocess_dirs_in(&self.data_path)
+    }
+
+    fn inprocess_dirs_in(data_path: &Path) -> Vec<PathBuf> {
+        let Ok(dir) = data_path.read_dir() else {
             return vec![];
         };
 
@@ -3125,11 +3134,17 @@ impl Stream {
     /// `capture_staging_sources` for a querier that reads the store by itself.
     /// Also returns the files that rows of the capture may get into later: the
     /// names of those that are not finished, and the number of the last one.
+    /// Fails while there are leftover rows: they are in none of these files,
+    /// and not in the capture.
     pub(crate) fn capture_staged_rows<T>(
         &self,
         schema: &Arc<Schema>,
         capture_parquet: impl FnOnce(&Path) -> T,
     ) -> Result<(StagingCapture, T, Vec<String>, FileNumber), StagingError> {
+        if self.has_leftover_rows() {
+            let err = "rows of an earlier run are not registered yet";
+            return Err(std::io::Error::other(err).into());
+        }
         let (capture, (parquet, unfinished)) = self.capture_staging_sources(schema, |path| {
             // Nothing is published meanwhile, so what is unfinished now has no
             // rows in the Parquet files that `capture_parquet` finds.
@@ -5847,9 +5862,43 @@ impl Stream {
         // observe the renamed file without its pending entry.
         if let Some(mem) = writer.mem.as_mut()
             && !mem.rekey_pending(path, &arrow_path)
+            && self.has_leftover_rows()
         {
             mem.register_recovered_pending(arrow_path, complete_len);
         }
+    }
+
+    fn has_files_with_rows(data_path: &Path) -> bool {
+        let root = data_path.read_dir().is_ok_and(|files| {
+            files.flatten().any(|file| {
+                let path = file.path();
+                match path.extension().and_then(|extension| extension.to_str()) {
+                    Some(ARROW_FILE_EXTENSION) => true,
+                    Some(PART_FILE_EXTENSION) => !Self::is_parquet_part_file(&path),
+                    _ => false,
+                }
+            })
+        });
+        root || !Self::arrow_files_in_dirs(&Self::inprocess_dirs_in(data_path)).is_empty()
+    }
+
+    /// Whether queries miss rows that an earlier run left in staging.
+    pub(crate) fn has_leftover_rows(&self) -> bool {
+        self.leftover_rows
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Lets queries read the rows that an earlier run left in staging. What
+    /// cannot be read now is not read before it is converted, either: answers
+    /// to queriers say that they had all rows of the files that come later.
+    pub(crate) fn register_leftover_rows(&self) {
+        self.recover_orphan_part_files();
+        if self.has_leftover_rows() {
+            self.register_untracked_root_arrow_files();
+            self.register_interrupted_arrow_files();
+        }
+        self.leftover_rows
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Registers pre-existing root `.arrows` files not yet tracked in
@@ -5956,6 +6005,43 @@ impl Stream {
         }
     }
 
+    /// Lets queries read the sources of conversions that a crash interrupted.
+    /// They wait in a processing directory to be converted again. The Parquet
+    /// file of those with a journal may be published, so they stay out.
+    fn register_interrupted_arrow_files(&self) {
+        let mut readable = Vec::new();
+        for path in self.inprocess_arrow_files() {
+            match File::open(&path).and_then(validated_complete_prefix_len) {
+                Ok(0) => {}
+                Ok(complete_len) => readable.push((path, complete_len)),
+                Err(err) => warn!(
+                    "Queries on stream {} do not read the invalid Arrow file {} before it is converted: {err}",
+                    self.stream_name,
+                    path.display()
+                ),
+            }
+        }
+        // Conversions claim directories under this lock before they look at
+        // what is pending. So they find all files here, or are found by it.
+        let registry = lock_conversion_claims(&self.conversion_claims);
+        if registry.journals_blocked {
+            return;
+        }
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mem) = writer.mem.as_mut() else {
+            return;
+        };
+        for (path, complete_len) in readable {
+            let is_claimed = path
+                .parent()
+                .is_none_or(|dir| registry.dirs.contains_key(dir));
+            let has_journal = registry.journal_sources.contains(&path);
+            if !is_claimed && !has_journal && !mem.has_pending_path(&path) && path.exists() {
+                mem.register_recovered_pending(path, complete_len);
+            }
+        }
+    }
+
     /// Takes the part lifecycle lock exclusively. It guards no data, and only
     /// a panicked recovery can poison it, which leaves no writer detached, so
     /// poisoning is ignored.
@@ -5981,8 +6067,7 @@ impl Stream {
     ) -> Result<StartupSyncPlan, StagingError> {
         self.defer_unowned_inprocess_dirs();
         let _ = self.resolve_conversion_journals(&tenant_id);
-        self.recover_orphan_part_files();
-        self.register_untracked_root_arrow_files();
+        self.register_leftover_rows();
         // Report what earlier runs left in quarantine.
         self.refresh_quarantine_gauges(&tenant_id);
         #[cfg(test)]
@@ -6045,11 +6130,12 @@ impl Stream {
         }
         // Init must resolve journals before orphan cleanup. Reuse that result
         // for conversion below instead of inventorying the root a second time.
-        let recovery = if init_signal {
+        // The same goes for a stream that was loaded after the startup sync, or
+        // that it failed for.
+        let recovery = if init_signal || self.has_leftover_rows() {
             self.defer_unowned_inprocess_dirs();
             let recovery = self.resolve_conversion_journals(tenant_id);
-            self.recover_orphan_part_files();
-            self.register_untracked_root_arrow_files();
+            self.register_leftover_rows();
             Some(recovery)
         } else {
             // If a prior transient write/seal failure retired a `.part` file
