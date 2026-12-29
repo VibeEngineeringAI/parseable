@@ -637,6 +637,22 @@ fn ingestors_with_unreadable_records_fail_the_query() {
     }
 }
 
+/// A path that is wrong must show, as certificates are refused over it.
+#[test]
+fn a_missing_directory_of_trusted_certificates_is_logged() {
+    use crate::handlers::http::modal::ssl_acceptor::trusted_ca_certs;
+    let certs = flight_test_certs::write();
+    for (name, found) in [("ca", 1), ("missing", 0), ("node.pem", 0)] {
+        let path = certs.path().join(name);
+        let (trusted, log) = logged(|| trusted_ca_certs(Some(&path)).unwrap());
+        assert_eq!(trusted.len(), found);
+        let warned = log.contains("WARN") && log.contains(path.to_str().unwrap());
+        assert_eq!(warned, found == 0, "{log}");
+    }
+    let (trusted, log) = logged(|| trusted_ca_certs(None).unwrap());
+    assert!(trusted.is_empty() && log.is_empty(), "{log}");
+}
+
 /// What `run` returns, and what it logs.
 fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone, Default)]

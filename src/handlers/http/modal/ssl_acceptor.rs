@@ -28,15 +28,22 @@ use rustls::{ServerConfig, pki_types::CertificateDer};
 /// The certificates in the files of `dir`, the directory of trusted ones.
 pub fn trusted_ca_certs(dir: Option<&Path>) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let mut certs = Vec::new();
-    if let Some(dir) = dir
-        && dir.is_dir()
-    {
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_file() {
-                let file = &mut BufReader::new(File::open(&path)?);
-                certs.append(&mut rustls_pemfile::certs(file).collect::<Result<_, _>>()?);
-            }
+    let Some(dir) = dir else {
+        return Ok(certs);
+    };
+    // No error, as that would keep nodes from starting that did so before.
+    if !dir.is_dir() {
+        tracing::warn!(
+            "No trusted CA certificates: {} is not a directory, or does not exist",
+            dir.display()
+        );
+        return Ok(certs);
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            let file = &mut BufReader::new(File::open(&path)?);
+            certs.append(&mut rustls_pemfile::certs(file).collect::<Result<_, _>>()?);
         }
     }
     Ok(certs)
