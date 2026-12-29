@@ -937,7 +937,8 @@ pub fn expand_generic_flattening(value: &Value) -> Result<Vec<Value>, JsonFlatte
 /// `generic_flattening(&value, budget)` that consumes `value`, charged to `budget` the same
 /// way. An object, or an array of objects, with no arrays nested anywhere inside is left
 /// unchanged by generic flattening, so it is returned as is instead of being copied, and
-/// checked and charged in a single walk.
+/// checked and charged in a single walk. Empty and singleton array fields are normalized
+/// in place so they do not force a copy of the whole batch.
 pub fn generic_flattening_owned(
     value: Value,
     budget: &mut FlattenBudget,
@@ -1056,27 +1057,88 @@ fn flattening_owned<const STRUCTURAL: bool>(
                 charge_array_free(len, budget)?;
                 Ok(vec![Value::Object(map)])
             }
-            None => flattening::<STRUCTURAL>(&Value::Object(map), budget),
+            None => {
+                let mut event = Value::Object(map);
+                charge_events::<STRUCTURAL>(&event, budget)?;
+                if normalize_single_row(&mut event) {
+                    Ok(vec![event])
+                } else {
+                    expand_generic_flattening(&event)
+                }
+            }
         },
         Value::Array(arr) => {
+            let prior_rows = budget.used().rows;
             for (index, item) in arr.iter().enumerate() {
                 let len = match item {
                     Value::Object(map) => array_free_charge::<STRUCTURAL>(map),
                     _ => None,
                 };
                 let Some(len) = len else {
-                    // The events before this one are charged already
+                    // Charge the entire batch before expanding any of its events.
                     for item in &arr[index..] {
                         charge_events::<STRUCTURAL>(item, budget)?;
                     }
-                    return expand_generic_flattening(&Value::Array(arr));
+                    return expand_owned_batch(arr, index, budget.used().rows - prior_rows);
                 };
                 charge_array_free(len, budget)?;
             }
             Ok(arr)
         }
-        value => flattening::<STRUCTURAL>(&value, budget),
+        value => {
+            charge_events::<STRUCTURAL>(&value, budget)?;
+            Ok(vec![value])
+        }
     }
+}
+
+// Top-level arrays splice events, so even an empty one must go through the expander.
+// Inside a record, [] means null and [x] is equivalent to x. These substitutions
+// preserve the expansion even when a later field needs the Cartesian product.
+fn normalize_single_row(event: &mut Value) -> bool {
+    match event {
+        Value::Object(map) => map.values_mut().all(|field| {
+            while let Value::Array(items) = field {
+                if items.len() > 1 {
+                    return false;
+                }
+                *field = items.pop().unwrap_or(Value::Null);
+            }
+            normalize_single_row(field)
+        }),
+        Value::Array(_) => false,
+        _ => true,
+    }
+}
+
+fn expand_owned_batch(
+    mut events: Vec<Value>,
+    start: usize,
+    row_count: usize,
+) -> Result<Vec<Value>, JsonFlattenError> {
+    let Some(offset) = events
+        .iter_mut()
+        .skip(start)
+        .position(|v| !normalize_single_row(v))
+    else {
+        return Ok(events);
+    };
+    // Keep the array-free prefix and any normalized rows. Only borrow an event
+    // for the duration of its expansion, so the rest of the batch can move.
+    let mut rows = Vec::with_capacity(row_count);
+    let mut remaining = events.into_iter();
+    rows.extend(remaining.by_ref().take(start + offset));
+    if let Some(first) = remaining.next() {
+        rows.extend(expand_generic_flattening(&first)?);
+    }
+    for mut event in remaining {
+        if normalize_single_row(&mut event) {
+            rows.push(event);
+        } else {
+            rows.extend(expand_generic_flattening(&event)?);
+        }
+    }
+    Ok(rows)
 }
 
 /// Returns the compact length of the output array if every row is a scalar object.
@@ -3709,5 +3771,44 @@ mod tests {
         );
         let message = JsonFlattenError::RowsPerRequestLimitExceeded(10).to_string();
         assert!(message.contains("Split the batch"), "{message}");
+    }
+
+    #[test]
+    fn owned_flattening_normalizes_only_field_arrays() {
+        let batch = json!([
+            {"a": [[]], "b": [[{"x": [1]}]]},
+            {"pre": ["first"], "nested": {"a": [], "b": [1, 2]}, "post": [3, 4]},
+            [], [[]], [{"a": [[], []]}, {"b": ["end"]}],
+            {"a": [], "b": [[false]]}
+        ]);
+        let mut owned = FlattenBudget::new(GENEROUS_LIMITS);
+        let mut borrowed = FlattenBudget::new(GENEROUS_LIMITS);
+        assert_eq!(
+            ordered(pipeline_flattening_owned(batch.clone(), &mut owned)),
+            ordered(pipeline_flattening(&batch, &mut borrowed)),
+        );
+        assert_eq!(owned.used(), borrowed.used());
+    }
+
+    #[test]
+    fn owned_flattening_moves_unchanged_rows_in_mixed_batches() {
+        let payload = "p".repeat(1024);
+        let row = json!({"payload": payload, "tags": [], "meta": {"env": ["prod"]}});
+        for split in [false, true] {
+            let mut items = vec![row.clone(); 256];
+            if split {
+                items[128]["tags"] = json!(["a", "b"]);
+            }
+            let batch = Value::Array(items);
+            let mut budget = FlattenBudget::new(GENEROUS_LIMITS);
+            let (rows, allocated) = parseable_test_util::measure(|| {
+                pipeline_flattening_owned(batch, &mut budget).unwrap()
+            });
+            assert_eq!(rows.len(), 256 + usize::from(split));
+            assert_eq!(rows.last().unwrap()["meta"]["env"], "prod");
+            // Only a split needs an output vector and copies of the split record.
+            let bound = if split { 32 * 1024 } else { 0 };
+            assert!(allocated.peak <= bound, "alloc regression: {allocated:?}");
+        }
     }
 }

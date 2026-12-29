@@ -1286,8 +1286,6 @@ fn to_data_full(
         // Per-record fallback: catches batches with mixed JSON types for the
         // same field, which the batch-level detect_schema_conflicts misses
         // because arrow's inference picks one winning type (string over bool).
-        // Internally short-circuits when this can't apply (single-record
-        // batches, or no field-name collision at the same type).
         super::rename_per_record_type_mismatches(
             value_arr,
             &raw_inferred_schema,
