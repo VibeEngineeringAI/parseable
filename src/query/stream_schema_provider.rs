@@ -96,7 +96,7 @@ use crate::{
 };
 
 use super::{
-    listing_table_builder::ListingTableBuilder,
+    listing_table_builder::{Listed, ListingTableBuilder},
     staged_rows::{CoveredFiles, StagedCoverage},
 };
 
@@ -1074,16 +1074,22 @@ impl StandardTableProvider {
         limit: Option<usize>,
         covered: Option<Arc<CoveredFiles>>,
     ) -> Result<(), DataFusionError> {
+        let store_url = ObjectStoreUrl::parse(glob_storage.store_url())?;
         ListingTableBuilder::new(self.stream.to_owned())
             .with_parquet_options(state.default_table_options().parquet)
             .populate_via_listing_with_cache(
                 glob_storage.clone(),
                 time_filters,
-                Some(&METADATA_CACHE),
+                // It may not know the date of a file that is not covered.
+                covered.is_none().then_some(&METADATA_CACHE),
             )
             .and_then(|builder| async {
                 // Files that turn out to be covered must not count for the limit.
                 let limit = limit.filter(|_| covered.is_none());
+                let covered = covered.map(|covered| Listed {
+                    covered,
+                    is_local: is_local_file_url(&store_url),
+                });
                 let table = builder.build(
                     self.schema.clone(),
                     |x| glob_storage.query_prefixes(x),
@@ -1561,7 +1567,7 @@ impl SelectedManifestFiles {
         }
 
         if let Some(covered) = covered {
-            selected.retain(|&index| !covered.contains(&file_at(index).file_path));
+            selected.retain(|&index| !covered.has_manifest_path(&file_at(index).file_path));
         }
 
         if let Some(len) = limit_truncation_len(
@@ -1930,8 +1936,9 @@ impl TableProvider for StandardTableProvider {
         let mut execution_plans = vec![];
         let glob_storage = PARSEABLE.storage.get_object_store();
 
-        // Of the request, so read after the ingestors answered.
-        let cache = self.cache_for_filters(filters);
+        let cache = self
+            .cache_for_filters(filters)
+            .filter(|_| covered.is_none());
         // An ingestor that says which files it covers left out the rows of all
         // that it had committed. They are in manifests read after its answer,
         // but not in shared ones, however early the rows wanted are.

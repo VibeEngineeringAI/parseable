@@ -46,6 +46,8 @@ struct Ingestor {
     /// The ids of the rows that were pushed are the numbers below this.
     rows: i64,
     range: (DateTime<Utc>, DateTime<Utc>),
+    /// For the custom partition, if there is one.
+    city: &'static str,
 }
 
 fn schema() -> Arc<Schema> {
@@ -111,6 +113,7 @@ impl Ingestor {
             format,
             rows: 0,
             range: (now - TimeDelta::minutes(30), now + TimeDelta::minutes(5)),
+            city: "a b",
         }
     }
 
@@ -131,7 +134,7 @@ impl Ingestor {
         let batch = RecordBatch::try_new(schema(), columns).unwrap();
         let partition = self.format.custom_partition.iter();
         let partition: HashMap<_, _> = partition
-            .map(|field| (field.clone(), "a b".to_owned()))
+            .map(|field| (field.clone(), self.city.to_owned()))
             .collect();
         let time = match self.format.time_partition {
             Some(_) => event_time,
@@ -159,6 +162,25 @@ impl Ingestor {
         let uploaded = store.upload_files_from_staging(&self.name, None).await;
         uploaded.unwrap();
         assert!(self.stream.parquet_files().is_empty());
+    }
+
+    /// Uploads the only Parquet file in staging and stops before the commit.
+    /// Without a manifest, queries list the store.
+    fn upload_uncommitted(&self) {
+        let [staged] = &self.stream.parquet_files()[..] else {
+            panic!("expected one file");
+        };
+        let key = crate::storage::object_storage::stream_relative_path(
+            &self.name,
+            staged.file_name().unwrap().to_str().unwrap(),
+            &self.format.custom_partition,
+            &None,
+        );
+        let store = PARSEABLE.storage().get_object_store();
+        let path = store.absolute_url(relative_path::RelativePath::new(&key));
+        let path = Path::new("/").join(path.to_string());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(staged, path).unwrap();
     }
 
     /// Starts again on the same staging directory. The rows are recovered by
@@ -314,24 +336,27 @@ async fn files_that_are_uploaded_but_still_staged_count_once() {
             node.upload().await;
             std::fs::hard_link(&kept, &staged).unwrap();
         } else {
-            // Without a manifest, queries list the store.
-            let key = crate::storage::object_storage::stream_relative_path(
-                &node.name,
-                staged.file_name().unwrap().to_str().unwrap(),
-                &None,
-                &None,
-            );
-            let store = PARSEABLE.storage().get_object_store();
-            let path = store.absolute_url(relative_path::RelativePath::new(&key));
-            let path = Path::new("/").join(path.to_string());
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::copy(&staged, path).unwrap();
+            node.upload_uncommitted();
             // It is there to be found.
             let nothing = Answer {
                 rows: vec![],
                 coverage: None,
             };
             node.expect(&nothing, 10).await;
+            // Also if it is older, and its day is not known to this node yet.
+            METADATA_CACHE.invalidate_stream(&node.name, &None);
+            let dates = METADATA_CACHE.stream_dates(&node.name, &None, || async {
+                Ok::<_, std::convert::Infallible>(vec![])
+            });
+            dates.await.unwrap();
+            let other = Answer {
+                rows: vec![],
+                coverage: Some(StagedCoverage {
+                    files: vec![],
+                    last: file_numbers::FileNumber::of(Ulid::new()),
+                }),
+            };
+            node.expect(&other, 10).await;
         }
         let answer = node.answer().await;
         assert_eq!(int64s(&answer.rows).len(), 10);
@@ -410,6 +435,30 @@ async fn rows_count_once_across_a_restart_before_their_conversion() {
     node.expect(&before, 10).await;
     node.expect(&recovered, 10).await;
     node.expect(&node.answer().await, 20).await;
+}
+
+/// Manifests and listings do not spell all values as the files in staging.
+#[tokio::test]
+async fn partition_values_that_stores_encode_count_once() {
+    for city in ["München", "São Paulo", "50%", "50%25", "tag#1", "a~b"] {
+        for committed in [false, true] {
+            let mut node = Ingestor::with(ObjectStoreFormat {
+                custom_partition: Some("city".to_owned()),
+                ..ObjectStoreFormat::default()
+            })
+            .await;
+            node.city = city;
+            node.push();
+            node.convert();
+            let answer = node.answer().await;
+            assert_eq!(answer.coverage.as_ref().unwrap().files.len(), 1);
+            match committed {
+                true => node.upload().await,
+                false => node.upload_uncommitted(),
+            }
+            node.expect(&answer, 10).await;
+        }
+    }
 }
 
 /// Rows of an earlier run that wait in a processing directory are in none of

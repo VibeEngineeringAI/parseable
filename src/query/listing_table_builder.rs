@@ -266,7 +266,7 @@ impl ListingTableBuilder {
         self,
         schema: Arc<Schema>,
         map: impl Fn(Vec<String>) -> Vec<ListingTableUrl>,
-        covered: Option<Arc<CoveredFiles>>,
+        covered: Option<Listed>,
     ) -> Result<Option<Arc<ListingTable>>, DataFusionError> {
         if self.listing.is_empty() {
             return Ok(None);
@@ -304,7 +304,14 @@ struct UnorderedParquetFormat {
     parquet: ParquetFormat,
     /// Files that are not read, as the query has their rows already. A listing
     /// also finds those that are uploaded and not in a manifest yet.
-    covered: Option<Arc<CoveredFiles>>,
+    covered: Option<Listed>,
+}
+
+/// Covered files, in a store that is listed.
+#[derive(Debug)]
+pub struct Listed {
+    pub covered: Arc<CoveredFiles>,
+    pub is_local: bool,
 }
 
 #[async_trait::async_trait]
@@ -373,7 +380,7 @@ impl FileFormat for UnorderedParquetFormat {
         state: &dyn Session,
         mut conf: FileScanConfig,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-        if let Some(covered) = &self.covered {
+        if let Some(Listed { covered, is_local }) = &self.covered {
             let unknown = Statistics::new_unknown(conf.file_schema());
             let file_groups = conf
                 .file_groups
@@ -381,7 +388,7 @@ impl FileFormat for UnorderedParquetFormat {
                 .map(|group| {
                     let files = group.iter();
                     files
-                        .filter(|file| !covered.contains(file.path().as_ref()))
+                        .filter(|file| !covered.has_listed_path(file.path(), *is_local))
                         .cloned()
                         .collect::<Vec<_>>()
                         .into()

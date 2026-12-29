@@ -49,11 +49,18 @@ impl StagedCoverage {
     }
 }
 
+/// The name of a staged file, and how object stores spell it.
+#[derive(Debug)]
+struct Name {
+    raw: String,
+    encoded: String,
+}
+
 /// [`StagedCoverage`] of all ingestors, for looking up files.
 #[derive(Debug, Default)]
 pub struct CoveredFiles {
     // By the part of the name after `.data.`, which is all but unique.
-    listed: HashMap<String, Vec<String>>,
+    listed: HashMap<String, Vec<Name>>,
     // By staging directory.
     last: HashMap<u64, u64>,
 }
@@ -63,12 +70,12 @@ impl CoveredFiles {
         let mut covered = Self::default();
         for StagedCoverage { files, last } in answers {
             for file in files {
-                // PERF-ALLOW(hot-loop-alloc): once per staged file, as the store spells it
-                let file = Path::from(file).to_string();
                 if let Some(id) = file_id(&file) {
                     // PERF-ALLOW(hot-loop-alloc): the key outlives the answer
                     let names = covered.listed.entry(id.to_owned()).or_default();
-                    names.push(file);
+                    // PERF-ALLOW(hot-loop-alloc): once per staged file
+                    let encoded = Path::from(file.as_str()).to_string();
+                    names.push(Name { raw: file, encoded });
                 }
             }
             covered
@@ -84,8 +91,25 @@ impl CoveredFiles {
         self.last.is_empty()
     }
 
-    /// Whether the rows of the file at `path` in the store are already known.
-    pub fn contains(&self, path: &str) -> bool {
+    /// Whether the rows of a file are already known, by its path in a manifest.
+    /// It has the name as it is in staging.
+    pub fn has_manifest_path(&self, path: &str) -> bool {
+        self.contains(path, |name| &name.raw)
+    }
+
+    /// The same by the path that listing the store gives. Object stores have
+    /// custom partition values with encoded characters in their keys. In a
+    /// local directory, files have their names as they are.
+    pub fn has_listed_path(&self, path: &Path, is_local: bool) -> bool {
+        self.contains(path.as_ref(), |name| match is_local {
+            true => &name.raw,
+            false => &name.encoded,
+        })
+    }
+
+    // Files of one conversion can have the same id if an older version made
+    // them. So `50%25` must not pass for the encoded `50%`.
+    fn contains(&self, path: &str, spelling: impl Fn(&Name) -> &str) -> bool {
         let Some(id) = file_id(path) else {
             return false;
         };
@@ -104,7 +128,7 @@ impl CoveredFiles {
             // An upload only replaces dots with slashes.
             let path = path.replace('/', ".");
             names.iter().any(|name| {
-                let directory = path.strip_suffix(name.as_str());
+                let directory = path.strip_suffix(spelling(name));
                 directory.is_some_and(|directory| directory.ends_with('.'))
             })
         })
@@ -148,9 +172,10 @@ mod tests {
                 },
             },
         ]);
-        let stored = |name: &str, parts| {
+        // As `stream_relative_path` has it.
+        let uploaded = |name: &str, parts| {
             let relative = name.replacen('.', "/", parts);
-            Path::from(format!("some/prefix/app.data.x/{relative}")).to_string()
+            format!("some/prefix/app.data.x/{relative}")
         };
         for (name, parts, expected) in [
             // Listed, with or without a custom partition.
@@ -171,10 +196,53 @@ mod tests {
             (staged(4, "", id(9, 100)), 3, false),
             (staged(4, "", Ulid::new()), 3, false),
         ] {
-            assert_eq!(covered.contains(&stored(&name, parts)), expected, "{name}");
+            // As `ObjectStorage::absolute_url` spells it for manifests, which is
+            // also what listing a local directory gives.
+            let raw = Path::parse(uploaded(&name, parts)).unwrap();
+            assert_eq!(covered.has_manifest_path(raw.as_ref()), expected, "{raw}");
+            assert_eq!(covered.has_listed_path(&raw, true), expected, "{raw}");
+            // As `to_object_store_path` spells the key for the upload.
+            let key = Path::from(uploaded(&name, parts));
+            assert_eq!(covered.has_listed_path(&key, false), expected, "{key}");
         }
-        assert!(!covered.contains("app/date=2020-01-01/old.parquet"));
-        assert!(!CoveredFiles::default().contains(&stored(&staged(4, "", id(7, 10)), 3)));
+        assert!(!covered.has_manifest_path("app/date=2020-01-01/old.parquet"));
+        let newer = uploaded(&staged(4, "", id(7, 10)), 3);
+        assert!(!CoveredFiles::default().has_manifest_path(&newer));
+    }
+
+    /// The names have an id that says nothing, as from an older version.
+    #[test]
+    fn values_that_object_stores_encode_are_told_apart() {
+        let values = [
+            "München",
+            "São Paulo",
+            "50%",
+            "50%25",
+            "50%2525",
+            "tag#1",
+            "tag%231",
+            "a.b",
+            "~x|y",
+        ];
+        let id = Ulid::new();
+        let name = |value: &str| {
+            format!("date=2026-01-02.hour=03.minute=04.city={value}.host.data.{id}.parquet")
+        };
+        let uploaded = |value| format!("app/{}", name(value).replacen('.', "/", 4));
+        for listed in values {
+            let covered = CoveredFiles::new([StagedCoverage {
+                files: vec![name(listed)],
+                last: FileNumber::of(Ulid::new()),
+            }]);
+            for value in values {
+                let raw = Path::parse(uploaded(value)).unwrap();
+                let key = Path::from(uploaded(value));
+                let expected = value == listed;
+                assert_eq!(covered.has_manifest_path(raw.as_ref()), expected, "{raw}");
+                assert_eq!(covered.has_listed_path(&raw, true), expected, "{raw}");
+                assert_eq!(covered.has_listed_path(&key, false), expected, "{key}");
+            }
+        }
     }
 
     #[test]
