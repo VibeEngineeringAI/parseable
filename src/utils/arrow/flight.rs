@@ -65,10 +65,10 @@ pub async fn run_do_get_rpc(
     let url = url
         .parse::<Uri>()
         .map_err(|_| Status::failed_precondition("Ingester metadata is courupted"))?;
+    // Without the adaptive window, which would start at 64 KB instead of these.
     let channel = Channel::builder(url)
         .initial_stream_window_size(16 * 1024 * 1024)
         .initial_connection_window_size(32 * 1024 * 1024)
-        .http2_adaptive_window(true)
         .tcp_nodelay(true)
         .connect()
         .await
@@ -386,6 +386,10 @@ fn encode_flight_batches(
         .map_err(|err| Status::unknown(err.to_string()));
     Ok(Response::new(Box::pin(encoded)))
 }
+
+#[cfg(test)]
+#[path = "flight_client_tests.rs"]
+mod client_tests;
 
 #[cfg(test)]
 mod tests {
