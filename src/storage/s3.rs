@@ -81,6 +81,13 @@ const AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: &str = "AWS_CONTAINER_CREDENTIALS_
 const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
 const AWS_ROLE_ARN: &str = "AWS_ROLE_ARN";
 const AWS_ROLE_SESSION_NAME: &str = "AWS_ROLE_SESSION_NAME";
+/// How long an unused connection stays open: from one periodic sync to the
+/// next, which otherwise starts with new TCP and TLS handshakes. Not much
+/// longer, as a store may close it in the meantime, and a conditional PUT sent
+/// at that moment fails without a retry.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
+const _: () = assert!(POOL_IDLE_TIMEOUT.as_secs() > crate::STORAGE_UPLOAD_INTERVAL.as_secs());
+const _: () = assert!(POOL_IDLE_TIMEOUT.as_secs() > crate::LOCAL_SYNC_INTERVAL.as_secs());
 
 #[derive(Debug, Clone, clap::Args)]
 #[command(
@@ -266,7 +273,7 @@ impl S3Config {
         let mut client_options = ClientOptions::default()
             .with_allow_http(true)
             .with_connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .with_pool_idle_timeout(Duration::from_secs(15))
+            .with_pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .with_pool_max_idle_per_host(128)
             .with_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
 
