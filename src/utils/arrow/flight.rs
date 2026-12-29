@@ -52,6 +52,7 @@ use arrow_flight::FlightClient;
 use http::uri::Scheme;
 use rustls::ClientConfig;
 use tonic::transport::{Channel, Uri};
+use url::Url;
 
 use super::flight_tls;
 
@@ -71,23 +72,29 @@ pub async fn run_do_get_rpc(
 
 /// Opens a connection to the Flight port of `im`.
 async fn connect(im: &IngestorMetadata) -> Result<FlightClient, Status> {
-    let url = im
-        .domain_name
-        .rsplit_once(':')
-        .ok_or(Status::failed_precondition(
-            "Ingester metadata is courupted",
-        ))?
-        .0;
-    let url = format!("{}:{}", url, im.flight_port);
-    let url = url
-        .parse::<Uri>()
-        .map_err(|_| Status::failed_precondition("Ingester metadata is courupted"))?;
+    let url = flight_address(im).ok_or_else(|| {
+        Status::failed_precondition("The record of the ingestor has no usable address")
+    })?;
     let tls = if url.scheme() == Some(&Scheme::HTTPS) {
         Some(flight_tls::node_config().await?)
     } else {
         None
     };
     connect_to(url, tls, &im.token).await
+}
+
+/// Where Flight listens on `im`, made of nothing but scheme, host and port. The
+/// address of its HTTP server lacks the port if that is the scheme's default.
+fn flight_address(im: &IngestorMetadata) -> Option<Uri> {
+    let url = Url::parse(&im.domain_name).ok()?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let port: u16 = im.flight_port.parse().ok()?;
+    format!("{scheme}://{}:{port}", url.host_str()?)
+        .parse()
+        .ok()
 }
 
 /// Connects to `url`, over TLS if there are settings for it.
@@ -292,7 +299,7 @@ async fn recent_rows(
 /// The address the cluster knows `im` by, without credentials: what an
 /// operator needs to find the node, or to remove it from the cluster.
 fn node_name(im: &IngestorMetadata) -> String {
-    match url::Url::parse(&im.domain_name) {
+    match Url::parse(&im.domain_name) {
         Ok(url) if url.has_host() => {
             url[url::Position::BeforeHost..url::Position::AfterPort].into()
         }

@@ -190,6 +190,51 @@ fn metadata(port: u16) -> IngestorMetadata {
     )
 }
 
+/// Nodes register the address of their HTTP server, as `Url` spells it.
+#[test]
+fn flight_has_its_own_port_on_the_host_of_the_node() {
+    let mut node = metadata(8002);
+    for (registered, flight) in [
+        (
+            "https://node.example:443",
+            Some("https://node.example:8002"),
+        ),
+        ("http://node.example:80", Some("http://node.example:8002")),
+        (
+            "https://node.example:8000",
+            Some("https://node.example:8002"),
+        ),
+        ("http://10.0.0.7:8000", Some("http://10.0.0.7:8002")),
+        (
+            "http://[2001:db8::7]:8000",
+            Some("http://[2001:db8::7]:8002"),
+        ),
+        (
+            "https://[2001:db8::7]:443",
+            Some("https://[2001:db8::7]:8002"),
+        ),
+        (
+            "https://user:pass@node.example:443",
+            Some("https://node.example:8002"),
+        ),
+        (
+            "http://user@node.example:8000/path",
+            Some("http://node.example:8002"),
+        ),
+        ("ftp://node.example:8000", None),
+    ] {
+        node.domain_name = url::Url::parse(registered).unwrap().to_string();
+        let address = super::flight_address(&node).map(|url| url.to_string());
+        let expected = flight.map(|url| format!("{url}/"));
+        assert_eq!(address, expected, "{registered}");
+    }
+    node.domain_name = "http://node.example/".into();
+    for port in ["", "65536", "8002/path", "1@other.example:8002"] {
+        node.flight_port = port.into();
+        assert_eq!(super::flight_address(&node), None, "{port}");
+    }
+}
+
 /// Certificates are verified, against the CA certificates of this node too,
 /// unless it is told to accept any.
 #[tokio::test]
