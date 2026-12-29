@@ -94,6 +94,21 @@ pub async fn run_do_get_rpc(
     Ok(response.try_collect().await?)
 }
 
+/// Asks every ingestor at once. Results are in the order of `ingestors`.
+pub async fn run_do_get_rpc_on_all(
+    ingestors: Vec<IngestorMetadata>,
+    ticket: &str,
+) -> Vec<Result<Vec<RecordBatch>, Status>> {
+    stream::iter(ingestors)
+        .map(|im| run_do_get_rpc(im, ticket.to_owned()))
+        .buffered(INGESTOR_FANOUT)
+        .collect()
+        .await
+}
+
+/// Ingestors asked at the same time by one query.
+const INGESTOR_FANOUT: usize = 16;
+
 /// Concatenates and aligns temporary batches returned by ingestors to the
 /// stream's persisted schema without mutating global stream staging.
 pub fn prepare_temporary_batch(

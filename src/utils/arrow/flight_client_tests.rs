@@ -18,12 +18,97 @@
 
 //! What the querier asks ingestors for, and how, against real sockets.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use tokio::{io::AsyncReadExt, net::TcpListener};
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_flight::{
+    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
+    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
+    flight_service_server::{FlightService, FlightServiceServer},
+};
+use futures::stream::{self, BoxStream};
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::Barrier};
+use tonic::{Request, Response, Status, Streaming, transport::Server};
 
-use super::run_do_get_rpc;
+use super::{into_flight_data, run_do_get_rpc, run_do_get_rpc_on_all};
 use crate::handlers::http::modal::{IngestorMetadata, NodeType};
+
+/// Answers every query with one row holding `value`, once `together` queries
+/// are waiting.
+struct Ingestor {
+    value: i64,
+    together: Arc<Barrier>,
+}
+
+type Answer<T> = Result<Response<T>, Status>;
+
+#[tonic::async_trait]
+impl FlightService for Ingestor {
+    type HandshakeStream = BoxStream<'static, Result<HandshakeResponse, Status>>;
+    type ListFlightsStream = BoxStream<'static, Result<FlightInfo, Status>>;
+    type DoGetStream = BoxStream<'static, Result<FlightData, Status>>;
+    type DoPutStream = BoxStream<'static, Result<PutResult, Status>>;
+    type DoActionStream = BoxStream<'static, Result<arrow_flight::Result, Status>>;
+    type ListActionsStream = BoxStream<'static, Result<ActionType, Status>>;
+    type DoExchangeStream = BoxStream<'static, Result<FlightData, Status>>;
+
+    async fn do_get(&self, _: Request<Ticket>) -> Answer<Self::DoGetStream> {
+        self.together.wait().await;
+        let value = Arc::new(Int64Array::from(vec![self.value])) as _;
+        let batch = RecordBatch::try_from_iter([("value", value)]).unwrap();
+        into_flight_data(vec![batch]).map_err(|status| *status)
+    }
+
+    async fn handshake(
+        &self,
+        _: Request<Streaming<HandshakeRequest>>,
+    ) -> Answer<Self::HandshakeStream> {
+        unimplemented!()
+    }
+    async fn list_flights(&self, _: Request<Criteria>) -> Answer<Self::ListFlightsStream> {
+        unimplemented!()
+    }
+    async fn poll_flight_info(&self, _: Request<FlightDescriptor>) -> Answer<PollInfo> {
+        unimplemented!()
+    }
+    async fn get_flight_info(&self, _: Request<FlightDescriptor>) -> Answer<FlightInfo> {
+        unimplemented!()
+    }
+    async fn get_schema(&self, _: Request<FlightDescriptor>) -> Answer<SchemaResult> {
+        unimplemented!()
+    }
+    async fn do_put(&self, _: Request<Streaming<FlightData>>) -> Answer<Self::DoPutStream> {
+        unimplemented!()
+    }
+    async fn do_action(&self, _: Request<Action>) -> Answer<Self::DoActionStream> {
+        unimplemented!()
+    }
+    async fn list_actions(&self, _: Request<Empty>) -> Answer<Self::ListActionsStream> {
+        unimplemented!()
+    }
+    async fn do_exchange(
+        &self,
+        _: Request<Streaming<FlightData>>,
+    ) -> Answer<Self::DoExchangeStream> {
+        unimplemented!()
+    }
+}
+
+/// Starts `ingestor` on a free port.
+async fn start(ingestor: Ingestor) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let incoming = stream::unfold(listener, |listener| async {
+        let socket = listener.accept().await.map(|(socket, _)| socket);
+        Some((socket, listener))
+    });
+    tokio::spawn(
+        Server::builder()
+            .add_service(FlightServiceServer::new(ingestor))
+            .serve_with_incoming(incoming),
+    );
+    port
+}
 
 fn metadata(port: u16) -> IngestorMetadata {
     IngestorMetadata::new(
@@ -37,6 +122,16 @@ fn metadata(port: u16) -> IngestorMetadata {
         None,
         NodeType::Ingestor,
     )
+}
+
+fn values(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            column.unwrap().values().to_vec()
+        })
+        .collect()
 }
 
 /// An ingestor may send this much before it hears back. With the default of
@@ -78,4 +173,27 @@ async fn ingestors_may_send_megabytes_ahead() {
     };
     let announced = tokio::time::timeout(Duration::from_secs(5), announced).await;
     assert!(announced.is_ok(), "the windows stayed at {windows:?} bytes");
+}
+
+#[tokio::test]
+async fn ingestors_are_asked_together_and_answer_in_order() {
+    // No ingestor answers before all three have been asked.
+    let together = Arc::new(Barrier::new(3));
+    let mut nodes = Vec::new();
+    for value in [3, 1, 2] {
+        let together = together.clone();
+        nodes.push(metadata(start(Ingestor { value, together }).await));
+    }
+    let unreachable = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    nodes.insert(1, metadata(unreachable));
+    let answers = run_do_get_rpc_on_all(nodes, "{}");
+    let answers = tokio::time::timeout(Duration::from_secs(20), answers)
+        .await
+        .expect("ingestors were asked one after the other");
+    assert!(answers[1].is_err());
+    let rows: Vec<_> = answers.into_iter().flatten().flatten().collect();
+    assert_eq!(values(&rows), [3, 1, 2]);
 }

@@ -42,7 +42,7 @@ use crate::query::{
 };
 use crate::utils::arrow::flight::{
     advertised_flight_schema, get_query_from_ticket, into_flight_data, prepare_temporary_batch,
-    run_do_get_rpc, send_to_ingester,
+    run_do_get_rpc_on_all, send_to_ingester,
 };
 use crate::utils::time::TimeRange;
 use crate::utils::user_auth_for_datasets;
@@ -209,10 +209,12 @@ impl FlightService for AirServiceImpl {
                 .map_err(|err| Status::failed_precondition(err.to_string()))?;
             let mut minute_result: Vec<RecordBatch> = vec![];
 
-            for im in ingester_metadatas {
-                if let Ok(mut batches) = run_do_get_rpc(im, out_ticket.clone()).await {
-                    minute_result.append(&mut batches);
-                }
+            for mut batches in run_do_get_rpc_on_all(ingester_metadatas, &out_ticket)
+                .await
+                .into_iter()
+                .flatten()
+            {
+                minute_result.append(&mut batches);
             }
             let mr = minute_result.iter().collect::<Vec<_>>();
             let rb = prepare_temporary_batch(&stream_name, mr)?;
