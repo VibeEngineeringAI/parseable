@@ -61,7 +61,11 @@ impl FlightService for Ingestor {
         let ticket = request.into_inner();
         self.asked.lock().unwrap().push(ticket.clone());
         if ticket.ticket == "unknown column" {
+            // The text of older ingestors, not the constant.
             return Err(Status::internal("Failed to parse query"));
+        }
+        if ticket.ticket == "too much" {
+            return Err(Status::internal("Query timed out"));
         }
         self.together.wait().await;
         let value = Arc::new(Int64Array::from(vec![self.value])) as _;
@@ -224,12 +228,17 @@ async fn ingestor_that_lacks_a_column_is_asked_for_whole_rows() {
     };
     let ingestor = metadata(start(ingestor).await);
     let ask =
-        |whole_rows| run_do_get_rpc_on_all(vec![ingestor.clone()], "unknown column", whole_rows);
-    assert!(ask(None).await[0].is_err());
-    let answers = ask(Some("{}")).await;
+        |ticket, whole_rows| run_do_get_rpc_on_all(vec![ingestor.clone()], ticket, whole_rows);
+    assert!(ask("unknown column", None).await[0].is_err());
+    let answers = ask("unknown column", Some("{}")).await;
     assert_eq!(values(answers[0].as_ref().unwrap()), [5]);
+    // It knows the columns but could not answer, so it is not asked for more.
+    assert!(ask("too much", Some("{}")).await[0].is_err());
     let asked: Vec<_> = asked.lock().unwrap().drain(..).map(|t| t.ticket).collect();
-    assert_eq!(asked, ["unknown column", "unknown column", "{}"]);
+    assert_eq!(
+        asked,
+        ["unknown column", "unknown column", "{}", "too much"]
+    );
 }
 
 #[tokio::test]

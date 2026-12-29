@@ -126,9 +126,10 @@ pub fn recent_rows_tickets(
 
 /// Asks every ingestor at once. Results are in the order of `ingestors`.
 ///
-/// `whole_rows` is asked of an ingestor that cannot answer `ticket`, such as
+/// `whole_rows` is asked of an ingestor that refuses `ticket` itself, such as
 /// one that has not seen a requested column yet: the caller goes on without
-/// the rows of an ingestor that fails.
+/// the rows of an ingestor that fails. One that is too busy or out of memory
+/// is not asked again, least of all for more.
 pub async fn run_do_get_rpc_on_all(
     ingestors: Vec<IngestorMetadata>,
     ticket: &str,
@@ -140,7 +141,7 @@ pub async fn run_do_get_rpc_on_all(
                 return run_do_get_rpc(im, ticket.to_owned()).await;
             };
             match run_do_get_rpc(im.clone(), ticket.to_owned()).await {
-                Err(status) if status.code() == Code::Internal => {
+                Err(status) if refuses_query(&status) => {
                     run_do_get_rpc(im, whole_rows.to_owned()).await
                 }
                 outcome => outcome,
@@ -149,6 +150,15 @@ pub async fn run_do_get_rpc_on_all(
         .buffered(INGESTOR_FANOUT)
         .collect()
         .await
+}
+
+/// What a node says, with [`Code::Internal`], when it cannot plan a query, for
+/// example because it does not know a column. Failures to run a query have the
+/// same code. Older nodes send this text too, so it must stay as it is.
+pub const QUERY_REFUSED: &str = "Failed to parse query";
+
+fn refuses_query(status: &Status) -> bool {
+    status.code() == Code::Internal && status.message() == QUERY_REFUSED
 }
 
 /// Ingestors asked at the same time by one query.
