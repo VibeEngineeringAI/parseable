@@ -67,6 +67,9 @@ pub const DEFAULT_VERSION: &str = "v4";
 
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
+/// More make actix-server panic. The default is one for each core.
+const MAX_WORKERS: usize = 512;
+
 #[async_trait]
 pub trait ParseableServer {
     /// configure the router
@@ -128,10 +131,12 @@ pub trait ParseableServer {
             transport::compressed(app).wrap(cross_origin_config())
         };
 
+        let num_workers = PARSEABLE.options.num_workers.as_usize().min(MAX_WORKERS);
+
         // Create the HTTP server
         let http_server = transport::http_server(create_app_fn)
             .disable_signals()
-            .workers(PARSEABLE.options.num_workers.as_usize())
+            .workers(num_workers)
             .keep_alive(KeepAlive::Timeout(Duration::from_secs(
                 PARSEABLE.options.keep_alive,
             )))
@@ -141,7 +146,7 @@ pub trait ParseableServer {
             .shutdown_timeout(health_check::HTTP_SHUTDOWN_DRAIN_TIMEOUT.as_secs());
         tracing::info!(
             "Starting server with-\nNum workers: {}\nKeep Alive: {}\nRequest timeout: {}\nConnection backlog: {}\nMax connections: {}",
-            PARSEABLE.options.num_workers,
+            num_workers,
             PARSEABLE.options.keep_alive,
             PARSEABLE.options.request_timeout,
             PARSEABLE.options.connection_backlog,
