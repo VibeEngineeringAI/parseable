@@ -20,7 +20,12 @@
 //! valid until 2126.
 
 /// The files `ca/ca.pem`, `node.pem` and `node.key` in a new directory.
+///
+/// Also picks the crypto of rustls as `main` does. Servers use the choice of
+/// the process, which rustls cannot make alone in builds with the `kafka`
+/// feature, as those contain two.
 pub(crate) fn write() -> tempfile::TempDir {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("ca")).unwrap();
     for (name, pem) in [
