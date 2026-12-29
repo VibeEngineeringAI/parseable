@@ -1025,6 +1025,17 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
         path: &RelativePath,
         tenant_id: &Option<String>,
     ) -> Result<Bytes, ObjectStorageError>;
+    /// Read an object that a listing made by the same caller just reported.
+    /// Stores that list ETags may answer from the body they last read under
+    /// that ETag; the result is as fresh as the listing either way.
+    async fn get_listed_object(
+        &self,
+        object: &ObjectMeta,
+        tenant_id: &Option<String>,
+    ) -> Result<Bytes, ObjectStorageError> {
+        self.get_object(RelativePath::new(object.location.as_ref()), tenant_id)
+            .await
+    }
     // TODO: make the filter function optional as we may want to get all objects
     async fn get_objects(
         &self,
@@ -1061,8 +1072,7 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
                 return None;
             }
             Some(async move {
-                let path = RelativePathBuf::from(object.location.as_ref());
-                self.get_object(&path, tenant_id)
+                self.get_listed_object(&object, tenant_id)
                     .await
                     .map(|bytes| (name, bytes))
             })
@@ -2853,14 +2863,16 @@ pub async fn commit_schema_to_storage(
         .await
         .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))?;
 
-    let new_schema = Schema::try_merge(vec![
-        schema,
-        serde_json::from_slice::<Schema>(&stream_schema)?,
-    ])
-    .map_err(|e| ObjectStorageError::Custom(e.to_string()))?;
+    let stored: Schema = serde_json::from_slice(&stream_schema)?;
+    let new_schema = Schema::try_merge(vec![schema, stored.clone()])
+        .map_err(|e| ObjectStorageError::Custom(e.to_string()))?;
 
     let stream = PARSEABLE.get_stream(stream_name, tenant_id).ok();
     persist_schema_and_update_memory(stream.as_deref(), &new_schema, async {
+        // A schema is staged with every minute of events, new fields or not.
+        if same_fields_in_any_order(&stored, &new_schema) {
+            return Ok(());
+        }
         PARSEABLE
             .metastore
             .put_schema(new_schema.clone(), stream_name, tenant_id)
@@ -2868,6 +2880,18 @@ pub async fn commit_schema_to_storage(
             .map_err(|e| ObjectStorageError::MetastoreError(Box::new(e.to_detail())))
     })
     .await
+}
+
+/// Whether two schemas describe the same data. Field order is immaterial, but
+/// nested types, nullability and field metadata all matter, so only the
+/// top-level ordering is normalized.
+pub(crate) fn same_fields_in_any_order(a: &Schema, b: &Schema) -> bool {
+    let sorted = |schema: &Schema| {
+        let mut fields = schema.fields.to_vec();
+        fields.sort_by(|a, b| a.name().cmp(b.name()));
+        fields
+    };
+    a.metadata == b.metadata && a.fields.len() == b.fields.len() && sorted(a) == sorted(b)
 }
 
 /// Update memory only after a successful upload, including schemas recovered
@@ -4689,6 +4713,57 @@ mod query_reload_tests {
                 .unwrap(),
             schema
         );
+    }
+
+    /// A stored schema is only written again for something new in it. Pretty
+    /// printing marks the stored bytes: any write replaces them.
+    #[tokio::test]
+    async fn staged_schema_without_news_is_not_uploaded_again() {
+        crate::parseable::install_default_test_parseable();
+        let name = format!("schema-news-{}", ulid::Ulid::new()).to_lowercase();
+        let path = schema_path(&name, &None);
+        let store = PARSEABLE.storage.get_object_store();
+        let field = |name: &str, nullable| Field::new(name, DataType::Utf8, nullable);
+        let stored = Schema::new(vec![field("a", true), field("b", true)]);
+        let marked = Bytes::from(serde_json::to_vec_pretty(&stored).unwrap());
+        store
+            .put_object(&path, marked.clone(), &None)
+            .await
+            .unwrap();
+
+        let reordered = Schema::new(vec![field("b", true), field("a", true)]);
+        for staged in [stored, reordered, Schema::new(vec![field("b", true)])] {
+            commit_schema_to_storage(&name, staged, &None)
+                .await
+                .unwrap();
+            assert_eq!(store.get_object(&path, &None).await.unwrap(), marked);
+        }
+
+        let wider = Schema::new(vec![field("c", true)]);
+        commit_schema_to_storage(&name, wider, &None).await.unwrap();
+        let written = store.get_object(&path, &None).await.unwrap();
+        let written: Schema = serde_json::from_slice(&written).unwrap();
+        assert_eq!(written.fields().len(), 3);
+    }
+
+    #[test]
+    fn only_the_order_of_fields_is_immaterial() {
+        let field = |nullable| Field::new("a", DataType::Utf8, nullable);
+        let other = Field::new("b", DataType::Utf8, true);
+        let schema = Schema::new(vec![field(true), other.clone()]);
+        assert!(same_fields_in_any_order(
+            &schema,
+            &Schema::new(vec![other.clone(), field(true)])
+        ));
+        let noted = field(true).with_metadata([("k".to_owned(), "v".to_owned())].into());
+        for changed in [field(false), noted, Field::new("a", DataType::Int64, true)] {
+            let changed = Schema::new(vec![changed, other.clone()]);
+            assert!(!same_fields_in_any_order(&schema, &changed));
+        }
+        assert!(!same_fields_in_any_order(
+            &schema,
+            &Schema::new(vec![other])
+        ));
     }
 
     #[tokio::test]

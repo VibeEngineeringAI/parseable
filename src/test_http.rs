@@ -106,3 +106,73 @@ pub(crate) async fn serve_raw(response: &'static str) -> TestServer {
     });
     server
 }
+
+/// A request as [`serve_keep_alive`] hands it to the responder.
+pub(crate) struct TestRequest {
+    pub method: String,
+    pub path: String,
+}
+
+/// Status, extra header lines (each ending in `\r\n`) and body.
+pub(crate) type TestResponse = (u16, String, String);
+
+/// Like [`serve`], but keeps connections open between requests as real servers
+/// do, so that [`TestServer::connections`] shows whether a client reuses them.
+pub(crate) async fn serve_keep_alive<F>(respond: F) -> TestServer
+where
+    F: Fn(&TestRequest) -> TestResponse + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = TestServer {
+        base_url: format!("http://{}/", listener.local_addr().unwrap()),
+        connections: connections.clone(),
+    };
+    let respond = Arc::new(respond);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            connections.fetch_add(1, Ordering::SeqCst);
+            let respond = respond.clone();
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                loop {
+                    let head_end = loop {
+                        if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        if matches!(socket.read_buf(&mut received).await, Ok(0) | Err(_)) {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&received[..head_end]).into_owned();
+                    let body_len = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                    while received.len() < head_end + body_len {
+                        if matches!(socket.read_buf(&mut received).await, Ok(0) | Err(_)) {
+                            return;
+                        }
+                    }
+                    received.drain(..head_end + body_len);
+                    let mut words = head.split_whitespace().map(str::to_owned);
+                    let request = TestRequest {
+                        method: words.next().unwrap_or_default(),
+                        path: words.next().unwrap_or_default(),
+                    };
+                    let (status, headers, body) = respond(&request);
+                    let response = format!(
+                        "HTTP/1.1 {status} Test\r\n{headers}content-length: {}\r\n\r\n{}",
+                        body.len(),
+                        if request.method == "HEAD" { "" } else { &body },
+                    );
+                    if socket.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    server
+}

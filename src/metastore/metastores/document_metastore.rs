@@ -91,7 +91,7 @@ use crate::{
         TARGETS_ROOT_DIRECTORY,
         object_storage::{
             alert_json_path, alert_state_json_path, filter_path, manifest_path, mttr_json_path,
-            outbound_http_policy_json_path, parseable_json_path, schema_path, stream_json_path,
+            outbound_http_policy_json_path, parseable_json_path, same_fields_in_any_order, schema_path, stream_json_path,
             to_bytes,
         },
     },
@@ -1451,16 +1451,7 @@ impl Metastore for $name {
         }
         let merged =
             Schema::try_merge(schemas).map_err(|e| ObjectStorageError::Custom(e.to_string()))?;
-        // Field order is immaterial, but nested types, nullability and field
-        // metadata all matter. Normalize only the top-level ordering.
-        let normalize = |schema: &Schema| {
-            let mut schema = schema.clone();
-            let mut fields = schema.fields.to_vec();
-            fields.sort_by(|a, b| a.name().cmp(b.name()));
-            schema.fields = fields.into();
-            schema
-        };
-        if canonical.as_ref().map(normalize) != Some(normalize(&merged)) {
+        if !canonical.is_some_and(|canonical| same_fields_in_any_order(&canonical, &merged)) {
             let path = RelativePathBuf::from_iter([
                 tenant_id.as_deref().filter(|t| !t.is_empty() && *t != crate::parseable::DEFAULT_TENANT).unwrap_or(""),
                 stream_name,

@@ -20,7 +20,6 @@ use arrow_array::RecordBatch;
 use arrow_flight::PollInfo;
 use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_schema::ArrowError;
-use serde_json::json;
 use std::net::SocketAddr;
 use std::time::Instant;
 use tonic::codec::CompressionEncoding;
@@ -41,8 +40,8 @@ use crate::query::{
     QUERY_SESSION, ReadOnlySql, RequestScopedStaging, execute_with_temporary_staging,
 };
 use crate::utils::arrow::flight::{
-    advertised_flight_schema, get_query_from_ticket, into_flight_data, prepare_temporary_batch,
-    run_do_get_rpc, send_to_ingester,
+    QUERY_REFUSED, advertised_flight_schema, get_query_from_ticket, into_flight_data,
+    prepare_temporary_batch, recent_rows_tickets, run_do_get_rpc_on_all, send_to_ingester,
 };
 use crate::utils::time::TimeRange;
 use crate::utils::user_auth_for_datasets;
@@ -188,31 +187,35 @@ impl FlightService for AirServiceImpl {
         // map payload to query
         let query = into_query(&ticket, sql, &session_state, time_range)
             .await
-            .map_err(|_| Status::internal("Failed to parse query"))?;
+            .map_err(|_| Status::internal(QUERY_REFUSED))?;
 
         let temporary_staging = if send_to_ingester(
             query.time_range.start.timestamp_millis(),
             query.time_range.end.timestamp_millis(),
         ) {
-            let sql = format!("select * from \"{}\"", stream_name);
-            let start_time = ticket.start_time.clone();
-            let end_time = ticket.end_time.clone();
-            let out_ticket = json!({
-                "query": sql,
-                "startTime": start_time,
-                "endTime": end_time
-            })
-            .to_string();
+            let stream = PARSEABLE
+                .get_stream(&stream_name, &None)
+                .map_err(|err| Status::failed_precondition(err.to_string()))?;
+            let (out_ticket, whole_rows) = recent_rows_tickets(
+                &ticket,
+                &stream_name,
+                &query.raw_logical_plan,
+                &stream.get_schema(),
+                stream.get_time_partition().as_deref(),
+            );
 
             let ingester_metadatas: Vec<NodeMetadata> = get_node_info(NodeType::Ingestor, &None)
                 .await
                 .map_err(|err| Status::failed_precondition(err.to_string()))?;
             let mut minute_result: Vec<RecordBatch> = vec![];
 
-            for im in ingester_metadatas {
-                if let Ok(mut batches) = run_do_get_rpc(im, out_ticket.clone()).await {
-                    minute_result.append(&mut batches);
-                }
+            for mut batches in
+                run_do_get_rpc_on_all(ingester_metadatas, &out_ticket, whole_rows.as_deref())
+                    .await
+                    .into_iter()
+                    .flatten()
+            {
+                minute_result.append(&mut batches);
             }
             let mr = minute_result.iter().collect::<Vec<_>>();
             let rb = prepare_temporary_batch(&stream_name, mr)?;
@@ -416,6 +419,7 @@ mod flight_auth_tests {
     use crate::storage::StreamType;
     use chrono::TimeDelta;
     use parking_lot::RwLock;
+    use serde_json::json;
     use std::collections::HashSet;
     use std::sync::Arc;
     use tonic::Code;

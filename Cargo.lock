@@ -4708,6 +4708,9 @@ name = "parseable"
 version = "3.2.5"
 dependencies = [
  "actix-cors",
+ "actix-http",
+ "actix-service",
+ "actix-tls",
  "actix-web",
  "actix-web-httpauth",
  "actix-web-lab",

@@ -20,6 +20,7 @@ use crate::event::Event;
 use crate::handlers::http::ingest::push_logs_unchecked;
 use crate::handlers::http::query::Query as QueryJson;
 use crate::parseable::PARSEABLE;
+use crate::query::referenced_columns::referenced_columns;
 use crate::query::stream_schema_provider::{extract_primary_filter, is_within_staging_window};
 use crate::{handlers::http::modal::IngestorMetadata, option::Mode};
 
@@ -32,12 +33,12 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use datafusion::common::Spans;
-use datafusion::logical_expr::BinaryExpr;
+use datafusion::logical_expr::{BinaryExpr, LogicalPlan};
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
 use arrow_flight::FlightClient;
 // use http::Uri;
@@ -65,10 +66,10 @@ pub async fn run_do_get_rpc(
     let url = url
         .parse::<Uri>()
         .map_err(|_| Status::failed_precondition("Ingester metadata is courupted"))?;
+    // Without the adaptive window, which would start at 64 KB instead of these.
     let channel = Channel::builder(url)
         .initial_stream_window_size(16 * 1024 * 1024)
         .initial_connection_window_size(32 * 1024 * 1024)
-        .http2_adaptive_window(true)
         .tcp_nodelay(true)
         .connect()
         .await
@@ -93,6 +94,75 @@ pub async fn run_do_get_rpc(
 
     Ok(response.try_collect().await?)
 }
+
+/// Tickets that ask an ingestor for the recent rows of `stream_name`: one for
+/// the columns that `plan` reads, and one for whole rows in case the ingestor
+/// cannot answer that. If the plan needs whole rows, the first asks for them.
+pub fn recent_rows_tickets(
+    query: &QueryJson,
+    stream_name: &str,
+    plan: &LogicalPlan,
+    schema: &Schema,
+    time_partition: Option<&str>,
+) -> (String, Option<String>) {
+    let ticket = |columns: &str| {
+        serde_json::json!({
+            "query": format!("select {columns} from \"{stream_name}\""),
+            "startTime": query.start_time,
+            "endTime": query.end_time
+        })
+        .to_string()
+    };
+    let Some(columns) = referenced_columns(plan, schema, time_partition) else {
+        return (ticket("*"), None);
+    };
+    let columns = columns
+        .iter()
+        .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (ticket(&columns), Some(ticket("*")))
+}
+
+/// Asks every ingestor at once. Results are in the order of `ingestors`.
+///
+/// `whole_rows` is asked of an ingestor that refuses `ticket` itself, such as
+/// one that has not seen a requested column yet: the caller goes on without
+/// the rows of an ingestor that fails. One that is too busy or out of memory
+/// is not asked again, least of all for more.
+pub async fn run_do_get_rpc_on_all(
+    ingestors: Vec<IngestorMetadata>,
+    ticket: &str,
+    whole_rows: Option<&str>,
+) -> Vec<Result<Vec<RecordBatch>, Status>> {
+    stream::iter(ingestors)
+        .map(|im| async move {
+            let Some(whole_rows) = whole_rows else {
+                return run_do_get_rpc(im, ticket.to_owned()).await;
+            };
+            match run_do_get_rpc(im.clone(), ticket.to_owned()).await {
+                Err(status) if refuses_query(&status) => {
+                    run_do_get_rpc(im, whole_rows.to_owned()).await
+                }
+                outcome => outcome,
+            }
+        })
+        .buffered(INGESTOR_FANOUT)
+        .collect()
+        .await
+}
+
+/// What a node says, with [`Code::Internal`], when it cannot plan a query, for
+/// example because it does not know a column. Failures to run a query have the
+/// same code. Older nodes send this text too, so it must stay as it is.
+pub const QUERY_REFUSED: &str = "Failed to parse query";
+
+fn refuses_query(status: &Status) -> bool {
+    status.code() == Code::Internal && status.message() == QUERY_REFUSED
+}
+
+/// Ingestors asked at the same time by one query.
+const INGESTOR_FANOUT: usize = 16;
 
 /// Concatenates and aligns temporary batches returned by ingestors to the
 /// stream's persisted schema without mutating global stream staging.
@@ -386,6 +456,10 @@ fn encode_flight_batches(
         .map_err(|err| Status::unknown(err.to_string()));
     Ok(Response::new(Box::pin(encoded)))
 }
+
+#[cfg(test)]
+#[path = "flight_client_tests.rs"]
+mod client_tests;
 
 #[cfg(test)]
 mod tests {

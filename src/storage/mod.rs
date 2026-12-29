@@ -42,6 +42,7 @@ use std::num::NonZeroUsize;
 mod azure_blob;
 pub mod field_stats;
 mod gcs;
+pub(crate) mod listed_bodies;
 mod localfs;
 #[cfg(any(unix, test))]
 pub(crate) use localfs::LocalFS;

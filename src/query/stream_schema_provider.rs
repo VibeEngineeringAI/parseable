@@ -1297,6 +1297,7 @@ fn partitioned_scan_files<T: ScanFile>(
                     };
             }
 
+            let tail_hint = parquet_tail_hint(file_size, columns);
             #[allow(unused_mut)]
             let mut file_path = item.into_file_path();
             #[cfg(windows)]
@@ -1308,7 +1309,8 @@ fn partitioned_scan_files<T: ScanFile>(
                 }
             }
 
-            let mut pf = PartitionedFile::new(file_path, file_size);
+            let mut pf =
+                PartitionedFile::new(file_path, file_size).with_metadata_size_hint(tail_hint);
             if let Some(file_stats) = file_stats {
                 pf = pf.with_statistics(Arc::new(file_stats));
             }
@@ -1386,6 +1388,30 @@ pub async fn collect_from_snapshot(
     .await?
     .into_files())
 }
+
+/// Bytes to fetch from the end of a Parquet file for its footer and page
+/// indexes in one request: whatever the manifest does not account for as
+/// column data, at most [`crate::query::PARQUET_METADATA_SIZE_HINT`].
+///
+/// Column chunk sizes include page headers and dictionaries, so the rest of
+/// the file always covers everything the reader needs before the first page. A
+/// column the manifest does not know only makes the hint larger. The hint is
+/// therefore never smaller than the metadata unless the fixed hint is too.
+fn parquet_tail_hint(file_size: u64, columns: &[Column]) -> usize {
+    let tail = columns
+        .iter()
+        .try_fold(file_size, |rest, column| {
+            rest.checked_sub(column.compressed_size)
+        })
+        // Sizes that exceed the file are not to be trusted at all.
+        .filter(|tail| *tail >= PARQUET_FOOTER_SIZE)
+        .and_then(|tail| usize::try_from(tail).ok())
+        .unwrap_or(crate::query::PARQUET_METADATA_SIZE_HINT);
+    tail.min(crate::query::PARQUET_METADATA_SIZE_HINT)
+}
+
+/// Metadata length and magic that end every Parquet file.
+const PARQUET_FOOTER_SIZE: u64 = 8;
 
 /// A manifest file entry handed to scan planning: owned, or borrowed from a
 /// manifest shared with the metadata or planning cache.
@@ -6330,6 +6356,9 @@ mod tests {
 
 #[cfg(test)]
 mod ordering_tests;
+
+#[cfg(test)]
+mod parquet_tail_tests;
 
 #[cfg(test)]
 mod exact_filter_tests;

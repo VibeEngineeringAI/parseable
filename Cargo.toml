@@ -113,6 +113,11 @@ parquet = "59.3.0"
 # Web server and HTTP-related
 actix-cors = "0.7.0"
 actix-web-lab = "0.26.0"
+# The types that `HttpServer` is generic over, and the encoder of `Compress`.
+actix-http = { version = "3.12.1", default-features = false, features = ["compress-zstd"] }
+actix-service = "2.0.3"
+# The connection type that TLS connections have in `HttpServer::on_connect`.
+actix-tls = { version = "3.5.0", default-features = false, features = ["accept", "rustls-0_23"] }
 actix-web = { version = "4.9.0", features = ["rustls-0_23"] }
 actix-web-httpauth = "0.8"
 actix-web-prometheus = { version = "0.1", default-features = false }
