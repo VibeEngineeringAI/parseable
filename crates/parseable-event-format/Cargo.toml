@@ -55,3 +55,8 @@ parseable-json = { path = "../parseable-json", features = ["test-support"] }
 parseable-staging = { path = "../parseable-staging", features = ["test-support"] }
 parseable-test-util = { path = "../parseable-test-util" }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
+
+[[example]]
+name = "arrow_ingest"
+path = "../../scripts/ingest-performance/arrow_ingest.rs"
+required-features = ["parseable-otel/test-support"]
