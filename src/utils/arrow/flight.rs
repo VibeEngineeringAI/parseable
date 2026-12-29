@@ -17,6 +17,8 @@
  */
 
 use crate::event::Event;
+use crate::handlers::http::base_path;
+use crate::handlers::http::cluster::utils::node_url;
 use crate::handlers::http::ingest::push_logs_unchecked;
 use crate::handlers::http::query::Query as QueryJson;
 use crate::parseable::PARSEABLE;
@@ -52,7 +54,7 @@ use arrow_flight::FlightClient;
 use http::uri::Scheme;
 use rustls::ClientConfig;
 use tonic::transport::{Channel, Uri};
-use url::Url;
+use url::{Url, form_urlencoded::byte_serialize};
 
 use super::flight_tls;
 
@@ -244,7 +246,7 @@ pub async fn run_do_get_rpc_on_all(
     let answers: Vec<_> = stream::iter(ingestors)
         .map(|im| async move {
             let answer = recent_rows(&im, stream_name, ticket, whole_rows).await;
-            answer.map_err(|status| (node_name(&im), status))
+            answer.map_err(|status| (im, status))
         })
         .buffered(INGESTOR_FANOUT)
         .collect()
@@ -297,27 +299,38 @@ async fn recent_rows(
 }
 
 /// The address the cluster knows `im` by, without credentials: what an
-/// operator needs to find the node, or to remove it from the cluster.
-fn node_name(im: &IngestorMetadata) -> String {
-    match Url::parse(&im.domain_name) {
-        Ok(url) if url.has_host() => {
-            url[url::Position::BeforeHost..url::Position::AfterPort].into()
-        }
-        _ => format!("with id {}", im.node_id),
-    }
+/// operator needs to find the node, or to remove it from the cluster. That
+/// takes an address without a scheme for one with `http`.
+fn node_name(im: &IngestorMetadata) -> Option<String> {
+    let url = node_url(&im.domain_name)?;
+    Some(match url.scheme() {
+        "http" => url[url::Position::BeforeHost..url::Position::AfterPort].into(),
+        _ => url.into(),
+    })
 }
 
 /// Logs why each of `failed` failed. The client learns which nodes they are
 /// and what kind of failure it was, but not what the nodes or the network said.
-fn ingestors_failed(stream_name: &str, failed: &[(String, Status)]) -> Status {
+fn ingestors_failed(stream_name: &str, failed: &[(IngestorMetadata, Status)]) -> Status {
     let mut code = Code::Unavailable;
     let mut nodes = Vec::with_capacity(failed.len());
-    for (node, status) in failed {
+    for (im, status) in failed {
+        let (node, removal) = match node_name(im) {
+            Some(name) => {
+                let encoded: String = byte_serialize(name.as_bytes()).collect();
+                let removal = format!("with DELETE {}/cluster/{encoded} on a querier", base_path());
+                (name, removal)
+            }
+            None => (
+                format!("with id {}", im.node_id),
+                format!("by deleting its record {}", im.file_path()),
+            ),
+        };
         tracing::error!(
             stream = stream_name,
             code = ?status.code(),
             "Flight query failed: no recent rows from ingestor {node}: {}. \
-             If the node is gone for good, remove it from the cluster",
+             If the node is gone for good, remove it {removal}",
             causes(status)
         );
         let reason = match status.code() {

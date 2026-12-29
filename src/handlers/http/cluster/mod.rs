@@ -1326,7 +1326,9 @@ pub async fn get_node_info<T: Metadata + DeserializeOwned>(
 /// if the node is not live, remove the node from the cluster
 /// remove the node metadata from the object store
 pub async fn remove_node(node_url: Path<String>) -> Result<impl Responder, PostError> {
-    let domain_name = to_url_string(node_url.into_inner());
+    let domain_name = utils::node_url(&to_url_string(node_url.into_inner()))
+        .ok_or_else(|| PostError::Invalid(anyhow::anyhow!("This is not the address of a node")))?
+        .to_string();
 
     if check_liveness(&domain_name).await {
         return Err(PostError::Invalid(anyhow::anyhow!(

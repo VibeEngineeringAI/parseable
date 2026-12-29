@@ -653,6 +653,79 @@ fn a_missing_directory_of_trusted_certificates_is_logged() {
     assert!(trusted.is_empty() && log.is_empty(), "{log}");
 }
 
+/// The log has the request that removes a failed node, in the form that the
+/// route takes for its scheme. It works, also without the slash at the end.
+#[tokio::test]
+async fn failed_ingestors_can_be_removed_as_the_log_says() {
+    use crate::{handlers::http::cluster, parseable::PARSEABLE};
+    use actix_web::{App, http::StatusCode, test, web};
+    crate::parseable::install_default_test_parseable();
+    let app = App::new().route(
+        "/api/v1/cluster/{node_url}",
+        web::delete().to(cluster::remove_node),
+    );
+    let app = test::init_service(app).await;
+    for (registered, name, request) in [
+        (
+            "http://127.0.0.1:PORT/",
+            "127.0.0.1:PORT",
+            "127.0.0.1%3APORT",
+        ),
+        (
+            "http://user:pass@127.0.0.1:PORT/",
+            "127.0.0.1:PORT",
+            "127.0.0.1%3APORT",
+        ),
+        ("http://[::1]:PORT/", "[::1]:PORT", "%5B%3A%3A1%5D%3APORT"),
+        (
+            "https://127.0.0.1:PORT/",
+            "https://127.0.0.1:PORT/",
+            "https%3A%2F%2F127.0.0.1%3APORT%2F",
+        ),
+        (
+            "https://user:pass@127.0.0.1:PORT/",
+            "https://127.0.0.1:PORT/",
+            "https%3A%2F%2F127.0.0.1%3APORT%2F",
+        ),
+    ] {
+        for slash in ["%2F", ""] {
+            let port = closed_port().await;
+            let with_port = |text: &str| text.replace("PORT", &port.to_string());
+            let mut node = metadata(port);
+            node.node_id = format!("removed{}", ulid::Ulid::new()).to_lowercase();
+            node.domain_name = with_port(registered);
+            PARSEABLE.metastore.put_node_metadata(&node).await.unwrap();
+
+            let failure = Status::unavailable("private");
+            let failed = [(node.clone(), failure)];
+            let (status, log) = logged(|| super::ingestors_failed("logs", &failed));
+            let name = with_port(name);
+            assert!(
+                status
+                    .message()
+                    .ends_with(&format!("ingestor {name} is not available"))
+            );
+            let request = with_port(request);
+            assert!(
+                log.contains(&format!("DELETE /api/v1/cluster/{request} on")),
+                "{log}"
+            );
+            assert!(!log.contains("user") && !log.contains("pass"), "{log}");
+
+            let request = match request.strip_suffix("%2F") {
+                Some(request) => format!("{request}{slash}"),
+                None => request,
+            };
+            let request = test::TestRequest::delete().uri(&format!("/api/v1/cluster/{request}"));
+            let answer = test::call_service(&app, request.to_request()).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{registered}");
+            let store = PARSEABLE.storage().get_object_store();
+            let left = store.get_object(&node.file_path(), &None).await;
+            assert!(left.is_err(), "{registered}");
+        }
+    }
+}
+
 /// What `run` returns, and what it logs.
 fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone, Default)]
