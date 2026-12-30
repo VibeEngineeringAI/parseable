@@ -203,57 +203,10 @@ pub trait EventFormat: Sized {
     ) -> Result<Event, AnyError>;
 }
 
-pub fn get_existing_field_names(
-    inferred_schema: Arc<Schema>,
-    existing_schema: Option<&HashMap<String, Arc<Field>>>,
-) -> HashSet<String> {
-    let mut existing_field_names = HashSet::new();
-
-    let Some(existing_schema) = existing_schema else {
-        return existing_field_names;
-    };
-    for field in inferred_schema.fields.iter() {
-        if existing_schema.contains_key(field.name()) {
-            existing_field_names.insert(field.name().to_owned());
-        }
-    }
-
-    existing_field_names
-}
-
-pub fn override_existing_timestamp_fields(
-    existing_schema: &HashMap<String, Arc<Field>>,
-    inferred_schema: Arc<Schema>,
-) -> Arc<Schema> {
-    let timestamp_field_names: HashSet<String> = existing_schema
-        .values()
-        .filter_map(|field| {
-            if let DataType::Timestamp(TimeUnit::Millisecond, None) = field.data_type() {
-                Some(field.name().to_owned())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let updated_fields: Vec<Arc<Field>> = inferred_schema
-        .fields()
-        .iter()
-        .map(|field| {
-            if timestamp_field_names.contains(field.name()) {
-                Arc::new(Field::new(
-                    field.name(),
-                    DataType::Timestamp(TimeUnit::Millisecond, None),
-                    field.is_nullable(),
-                ))
-            } else {
-                field.clone()
-            }
-        })
-        .collect();
-
-    Arc::new(Schema::new(updated_fields))
-}
-
+/// The final types of the fields of `inferred_schema`, given the records it was inferred from.
+///
+/// A scalar column that the stream already has keeps the type it is stored with; the values only
+/// decide the types of new fields, see `override_data_types`.
 pub fn update_field_type_in_schema(
     inferred_schema: Arc<Schema>,
     existing_schema: Option<&HashMap<String, Arc<Field>>>,
@@ -262,27 +215,26 @@ pub fn update_field_type_in_schema(
     schema_version: SchemaVersion,
     infer_timestamp: bool,
 ) -> Arc<Schema> {
-    let mut updated_schema = inferred_schema.clone();
-    let existing_field_names = get_existing_field_names(inferred_schema.clone(), existing_schema);
-
-    if let Some(existing_schema) = existing_schema {
-        // overriding known timestamp fields which were inferred as string fields
-        updated_schema = override_existing_timestamp_fields(existing_schema, updated_schema);
-    }
-
-    if let Some(log_records) = log_records {
-        updated_schema =
-            override_data_types(updated_schema, log_records, schema_version, infer_timestamp);
-    }
+    let updated_schema = match log_records {
+        Some(log_records) => override_data_types(
+            inferred_schema,
+            existing_schema,
+            log_records,
+            schema_version,
+            infer_timestamp,
+        ),
+        None => inferred_schema,
+    };
 
     let Some(time_partition) = time_partition else {
         return updated_schema;
     };
 
+    let is_new = |name: &str| existing_schema.is_none_or(|schema| !schema.contains_key(name));
     let needs_rebuild = updated_schema.fields().iter().any(|field| {
         !field.is_nullable()
             || (field.name() == time_partition
-                && !existing_field_names.contains(field.name())
+                && is_new(field.name())
                 && field.data_type() == &DataType::Utf8)
     });
     if !needs_rebuild {
@@ -295,7 +247,7 @@ pub fn update_field_type_in_schema(
         .map(|field| {
             // time_partition field not present in existing schema with string type data as timestamp
             if field.name() == time_partition
-                && !existing_field_names.contains(field.name())
+                && is_new(field.name())
                 && field.data_type() == &DataType::Utf8
             {
                 let new_data_type = DataType::Timestamp(TimeUnit::Millisecond, None);
@@ -341,8 +293,13 @@ pub fn override_data_type(
     Arc::new(Schema::new(updated_schema))
 }
 
-/// Applies `override_data_type` for every record of `log_records` in turn, in a
-/// single pass: the same result as
+/// Gives the fields that `existing_schema` has with a scalar type that type, as
+/// the records were made to fit it before their schema was inferred again. A
+/// column of a stream never changes its type, whatever its values look like.
+/// Nested fields stay as inferred, as they can bring new children.
+///
+/// For the other fields, applies `override_data_type` for every record of
+/// `log_records` in turn, in a single pass: the same result as
 /// `log_records.iter().fold(schema, |s, r| override_data_type(s, r.clone(), ..))`
 /// without cloning a record or rebuilding the schema per record.
 ///
@@ -353,6 +310,7 @@ pub fn override_data_type(
 /// records leave the schema as it is.
 pub fn override_data_types(
     inferred_schema: Arc<Schema>,
+    existing_schema: Option<&HashMap<String, Arc<Field>>>,
     log_records: &[Value],
     schema_version: SchemaVersion,
     infer_timestamp: bool,
@@ -361,6 +319,7 @@ pub fn override_data_types(
         inferred_name: &'a str,
         name: String,
         time_named: bool,
+        stored: bool,
         data_type: DataType,
     }
     let mut objects = log_records.iter().filter_map(Value::as_object);
@@ -373,18 +332,25 @@ pub fn override_data_types(
         .map(|field| {
             let mut name = field.name().to_string();
             normalize_field_name(&mut name);
+            let stored_type = existing_schema
+                .and_then(|schema| schema.get(&name))
+                .map(|field| field.data_type())
+                .filter(|data_type| json::is_known_scalar_type(data_type));
             FieldState {
                 inferred_name: field.name(),
-                time_named: schema_version == SchemaVersion::V1
+                stored: stored_type.is_some(),
+                time_named: stored_type.is_none()
+                    && schema_version == SchemaVersion::V1
                     && infer_timestamp
                     && field.data_type() == &DataType::Utf8
                     && is_time_field_name(&name),
                 name,
-                data_type: field.data_type().clone(),
+                data_type: stored_type.unwrap_or(field.data_type()).clone(),
             }
         })
         .collect();
-    for field in &mut fields {
+    let mut new_fields: Vec<_> = fields.iter_mut().filter(|field| !field.stored).collect();
+    for field in &mut new_fields {
         field.data_type = overridden_data_type(
             &field.name,
             || field.time_named,
@@ -395,7 +361,7 @@ pub fn override_data_types(
         );
     }
     for map in objects {
-        for field in &mut fields {
+        for field in &mut new_fields {
             field.data_type = overridden_data_type(
                 &field.name,
                 || field.time_named,
@@ -1699,7 +1665,7 @@ mod tests {
                     let expected = records.iter().fold(schema.clone(), |schema, record| {
                         override_data_type(schema, record.clone(), version, infer)
                     });
-                    let actual = override_data_types(schema.clone(), records, version, infer);
+                    let actual = override_data_types(schema.clone(), None, records, version, infer);
                     assert_eq!(
                         actual, expected,
                         "records {records:?}, version {version:?}, infer {infer}"
@@ -1719,7 +1685,8 @@ mod tests {
             }
         }
         // No object record: the schema is returned untouched, metadata included.
-        let untouched = override_data_types(schema.clone(), &[json!(1)], SchemaVersion::V1, true);
+        let untouched =
+            override_data_types(schema.clone(), None, &[json!(1)], SchemaVersion::V1, true);
         assert!(Arc::ptr_eq(&untouched, &schema));
     }
 
