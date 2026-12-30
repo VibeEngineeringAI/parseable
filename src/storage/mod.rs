@@ -16,6 +16,7 @@
  *
  */
 
+use datafusion::datasource::listing::ListingTableUrl;
 use object_store::path::Path;
 use relative_path::RelativePath;
 use serde::{Deserialize, Serialize};
@@ -611,6 +612,17 @@ impl ObjectStorageError {
 
 pub fn to_object_store_path(path: &RelativePath) -> Path {
     Path::from(path.as_str())
+}
+
+/// The URL to list what is at or below `key` in the store at `store_url`. Keys have special
+/// characters encoded already, and a URL is decoded once, so this encodes their `%` again.
+pub(crate) fn listing_url(mut store_url: url::Url, key: &str) -> ListingTableUrl {
+    store_url
+        .path_segments_mut()
+        .expect("store URLs have a path")
+        .pop_if_empty()
+        .extend(key.split('/').filter(|part| !part.is_empty()));
+    ListingTableUrl::try_new(store_url, None).expect("keys are valid paths")
 }
 
 /// Append `.partial` to the file name of a local path. Used by hot-tier

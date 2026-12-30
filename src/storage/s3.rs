@@ -69,6 +69,7 @@ use super::{
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
     STREAM_METADATA_FILE_NAME,
     listed_bodies::{self, StoreScope},
+    listing_url,
     metrics_layer::MetricLayer,
     object_storage::{max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix},
     partial_path, to_object_store_path,
@@ -1383,10 +1384,7 @@ impl ObjectStorage for S3 {
     fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl> {
         prefixes
             .into_iter()
-            .map(|prefix| {
-                let path = format!("s3://{}/{}", self.bucket, prefix);
-                ListingTableUrl::parse(path).unwrap()
-            })
+            .map(|prefix| listing_url(self.store_url(), &prefix))
             .collect()
     }
 

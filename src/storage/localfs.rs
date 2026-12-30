@@ -1285,7 +1285,12 @@ impl ObjectStorage for LocalFS {
             .into_iter()
             .filter_map(|prefix| {
                 let path = self.root.join(prefix.trim_start_matches('/'));
-                ListingTableUrl::parse(path.to_string_lossy()).ok()
+                let url = match path.is_dir() {
+                    true => url::Url::from_directory_path(path),
+                    false => url::Url::from_file_path(path),
+                };
+                // `ListingTableUrl::parse` would take `*`, `?` and `[` for a pattern.
+                ListingTableUrl::try_new(url.ok()?, None).ok()
             })
             .collect()
     }

@@ -359,7 +359,7 @@ pub(super) fn validate_staging_parquet_with_schema(
         };
         let location = object_store::path::Path::from_absolute_path(&leased)
             .map_err(|error| capture_error(&original, error))?;
-        let mut file = PartitionedFile::new(location.to_string(), size).with_extension(lease);
+        let mut file = super::file_at(location, size).with_extension(lease);
         if let Some(stats) =
             table_schema.and_then(|schema| certified_timestamp_statistics(&metadata, schema))
         {
@@ -473,6 +473,19 @@ mod tests {
             })
             .sum();
         (count, sum)
+    }
+
+    #[tokio::test]
+    async fn staged_files_are_read_from_a_directory_whose_name_keys_would_encode() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("München 50%");
+        fs::create_dir(&staging).unwrap();
+        write_file(&staging, "city=50%.parquet", vec![1, 2, 3]);
+        let context = SessionContext::new();
+        let files = take_files(capture_staging_parquet(&staging).unwrap());
+        let scan = plan(&context, files).await;
+        let batches = collect(scan, context.task_ctx()).await.unwrap();
+        assert_eq!(count_sum(&batches), (3, 6));
     }
 
     #[tokio::test]
