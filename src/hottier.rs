@@ -16,6 +16,10 @@
  *
  */
 
+mod adopt;
+
+pub(crate) use adopt::{UploadedFile, keep_uploaded_files};
+
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -293,31 +297,7 @@ pub async fn hottier_runtime(
             }
             HotTierMessage::KillTask((tenant_id, stream)) => {
                 if let Some(htm) = GLOBAL_HOTTIER.get() {
-                    htm.abort_stream_tasks(&stream, &tenant_id).await;
-                    let path = if let Some(tenant_id) = tenant_id.as_ref() {
-                        htm.hot_tier_path.join(tenant_id).join(&stream)
-                    } else {
-                        htm.hot_tier_path.join(&stream)
-                    };
-                    let _ = fs::remove_dir_all(path)
-                        .await
-                        .map_err(|e| {
-                            error!(
-                                stream = %stream,
-                                tenant = ?tenant_id,
-                                error = ?e
-                            );
-                            e
-                        })
-                        .map_err(|e| {
-                            error!(
-                                stream=?stream,
-                                tenant_id=?tenant_id,
-                                error=?e,
-                                "kill task"
-                            )
-                        });
-                    htm.invalidate_state(&stream, &tenant_id).await;
+                    htm.remove_stream(&stream, &tenant_id).await;
                 }
             }
             HotTierMessage::StartAll => {
@@ -522,6 +502,23 @@ impl HotTierManager {
         query_guard._tenant_admission = admission;
         drop(registration_guard);
         Ok(query_guard)
+    }
+
+    /// Stop the hot tier of a stream and delete its files.
+    async fn remove_stream(&self, stream: &str, tenant_id: &Option<String>) {
+        self.abort_stream_tasks(stream, tenant_id).await;
+        // Uploads put files into the hot tier, too. Those that got this far
+        // finish first, and later ones find that the state is gone.
+        let state = self.get_or_load_state(stream, tenant_id).await.ok();
+        let _sync = match &state {
+            Some(state) => Some(state.sync.lock().await),
+            None => None,
+        };
+        let path = self.stream_root(stream, tenant_id);
+        if let Err(error) = fs::remove_dir_all(path).await {
+            error!(%stream, ?tenant_id, ?error, "failed to delete the hot tier of a stream");
+        }
+        self.invalidate_state(stream, tenant_id).await;
     }
 
     /// Drop cached state for a stream (used after delete).
@@ -1232,19 +1229,25 @@ impl HotTierManager {
             .expect("hot-tier download semaphore remains open")
     }
 
+    /// The bucket of a file, by which its stream accounts for it.
+    fn minute_key(&self, stream_root: &Path, path: &str) -> Option<String> {
+        let local_path = self.hot_tier_path.join(path);
+        let minute = planner::minute_ancestor(&local_path)
+            .and_then(|minute| minute.strip_prefix(stream_root).ok());
+        if minute.is_none() {
+            error!(file = %path, "invalid hot-tier minute path");
+        }
+        minute.map(|minute| minute.to_string_lossy().into_owned())
+    }
+
     async fn prepare_work_item(
         &self,
         context: DownloadContext,
         item: WorkItem,
     ) -> Result<PreparedWork, DownloadOutcome> {
-        let local_path = self.hot_tier_path.join(&item.path);
-        let Some(minute) = planner::minute_ancestor(&local_path)
-            .and_then(|path| path.strip_prefix(&context.stream_root).ok())
-        else {
-            error!(file = %item.path, "invalid hot-tier minute path");
+        let Some(minute) = self.minute_key(&context.stream_root, &item.path) else {
             return Err(DownloadOutcome::failed(0));
         };
-        let minute = minute.to_string_lossy().into_owned();
         let permits = self.reserve_download_bytes(item.size).await;
         let reservation = self
             .reserve_item(
@@ -1358,7 +1361,7 @@ impl HotTierManager {
         runtime.mark_bucket_inflight(minute);
         let reclaim_target = required_reclaim(
             runtime.free_bytes(quota),
-            disk_budget.deficit(item.size),
+            disk_budget.deficit(item.disk_size),
             item.size,
         );
         let mut reclaim = ReclaimBudget::new(reclaim_target);
@@ -1409,7 +1412,7 @@ impl HotTierManager {
             evicted = evicted.saturating_add(removed);
             reclaim.record_eviction(removed);
         }
-        if let Some(reservation) = disk_budget.try_reserve(&item.path, item.size)
+        if let Some(reservation) = disk_budget.try_reserve(&item.path, item.disk_size)
             && runtime.try_reserve(&item.path, item.size, quota)
         {
             return Ok(Some((evicted, reservation)));
@@ -2075,6 +2078,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=02/new.parquet".to_owned(),
             size: 275,
+            disk_size: 275,
         };
         let budget = disk_budget();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -2132,6 +2136,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=01/new.parquet".to_owned(),
             size: 100,
+            disk_size: 100,
         };
 
         let evicted = manager
@@ -2203,6 +2208,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=00/cached.parquet".to_owned(),
             size: 50,
+            disk_size: 50,
         };
         let budget = DiskBudget::new(
             DiskUtil {
@@ -2275,6 +2281,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=02/new.parquet".to_owned(),
             size: 100,
+            disk_size: 100,
         };
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let manager = HotTierManager::new(root, sender);
