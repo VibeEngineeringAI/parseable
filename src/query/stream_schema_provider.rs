@@ -582,6 +582,24 @@ impl ParquetCachePolicy {
     }
 }
 
+/// The file at `path`, as a manifest spells it: with the plain names of its directories.
+///
+/// Local files have these names on disk. Uploads to an object store encode special characters
+/// in keys, which `PartitionedFile::new` does too.
+fn manifest_scan_file(path: String, size: u64, is_local: bool) -> PartitionedFile {
+    if is_local && let Ok(location) = object_store::path::Path::parse(&path) {
+        return file_at(location, size);
+    }
+    PartitionedFile::new(path, size)
+}
+
+/// The file at a location that must not be encoded again.
+fn file_at(location: object_store::path::Path, size: u64) -> PartitionedFile {
+    let mut file = PartitionedFile::new("", size);
+    file.object_meta.location = location;
+    file
+}
+
 fn is_local_file_url(object_store_url: &ObjectStoreUrl) -> bool {
     object_store_url.as_str().starts_with("file:")
 }
@@ -887,13 +905,13 @@ impl StandardTableProvider {
         limit: Option<usize>,
         state: &dyn Session,
     ) -> Result<(), DataFusionError> {
-        let is_hot_tier = source == ParquetScanSource::HotTier;
+        let is_local = is_local_file_url(&object_store_url);
         let (interior_files, boundary_files) = exact_filter_plan.split_files(files, &self.schema);
         if !interior_files.is_empty() {
             let (partitioned_files, statistics, _) = self.partitioned_files(
                 interior_files,
                 state.config_options().execution.target_partitions,
-                is_hot_tier,
+                is_local,
                 time_column,
             );
             // Interior files provably satisfy every exact time bound without
@@ -916,7 +934,7 @@ impl StandardTableProvider {
             let (partitioned_files, statistics, _) = self.partitioned_files(
                 boundary_files,
                 state.config_options().execution.target_partitions,
-                is_hot_tier,
+                is_local,
                 time_column,
             );
             self.create_parquet_physical_plan(
@@ -1146,7 +1164,7 @@ impl StandardTableProvider {
         &self,
         manifest_files: Vec<T>,
         target_partitions: usize,
-        _is_hot_tier: bool,
+        is_local: bool,
         time_column: &str,
     ) -> (
         Vec<Vec<PartitionedFile>>,
@@ -1158,7 +1176,7 @@ impl StandardTableProvider {
             &self.tenant_id,
             manifest_files,
             target_partitions,
-            _is_hot_tier,
+            is_local,
             time_column,
         )
     }
@@ -1199,7 +1217,7 @@ pub fn partitioned_files(
     tenant_id: &Option<String>,
     manifest_files: Vec<File>,
     target_partitions: usize,
-    _is_hot_tier: bool,
+    is_local: bool,
     time_column: &str,
 ) -> (
     Vec<Vec<PartitionedFile>>,
@@ -1211,7 +1229,7 @@ pub fn partitioned_files(
         tenant_id,
         manifest_files,
         target_partitions,
-        _is_hot_tier,
+        is_local,
         time_column,
     )
 }
@@ -1223,7 +1241,7 @@ fn partitioned_scan_files<T: ScanFile>(
     tenant_id: &Option<String>,
     manifest_files: Vec<T>,
     target_partitions: usize,
-    _is_hot_tier: bool,
+    is_local: bool,
     time_column: &str,
 ) -> (
     Vec<Vec<PartitionedFile>>,
@@ -1369,15 +1387,15 @@ fn partitioned_scan_files<T: ScanFile>(
             let mut file_path = item.into_file_path();
             #[cfg(windows)]
             {
-                if !_is_hot_tier && PARSEABLE.storage.name() == "drive" {
+                if is_local && PARSEABLE.storage.name() == "drive" {
                     file_path = object_store::path::Path::from_absolute_path(file_path)
                         .unwrap()
                         .to_string();
                 }
             }
 
-            let mut pf =
-                PartitionedFile::new(file_path, file_size).with_metadata_size_hint(tail_hint);
+            let mut pf = manifest_scan_file(file_path, file_size, is_local)
+                .with_metadata_size_hint(tail_hint);
             if let Some(file_stats) = file_stats {
                 pf = pf.with_statistics(Arc::new(file_stats));
             }
@@ -6466,6 +6484,9 @@ mod ordering_tests;
 
 #[cfg(test)]
 mod parquet_tail_tests;
+
+#[cfg(test)]
+mod partition_path_tests;
 
 #[cfg(test)]
 mod exact_filter_tests;

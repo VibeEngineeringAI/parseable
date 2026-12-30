@@ -65,6 +65,7 @@ use super::{
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
     STREAM_METADATA_FILE_NAME,
     listed_bodies::{self, StoreScope},
+    listing_url,
     metrics_layer::MetricLayer,
     object_storage::{
         UploadBuffering, max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix,
@@ -1158,13 +1159,7 @@ impl ObjectStorage for BlobStore {
     fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl> {
         prefixes
             .into_iter()
-            .map(|prefix| {
-                let path = format!(
-                    "https://{}.blob.core.windows.net/{}/{}",
-                    self.account, self.container, prefix
-                );
-                ListingTableUrl::parse(path).unwrap()
-            })
+            .map(|prefix| listing_url(self.store_url(), &prefix))
             .collect()
     }
 
