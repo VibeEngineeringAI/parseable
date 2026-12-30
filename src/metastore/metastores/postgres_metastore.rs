@@ -155,6 +155,8 @@ impl PostgresMetastore {
             let mut distinct = Vec::new();
             let mut lookups = HashMap::new();
             let mut versions = HashMap::new();
+            // What this node wrote itself and only has to decode.
+            let mut written = HashMap::new();
             for path in group {
                 if results.contains_key(path) {
                     continue;
@@ -165,6 +167,9 @@ impl PostgresMetastore {
                 let lookup = DECODED_MANIFEST_CACHE.lookup(&scope, stream, tenant, path);
                 if let Some(ManifestValidator::PostgresVersion(v)) = lookup.validator() {
                     versions.insert(path.clone(), *v);
+                } else if let Some((v, body)) = self.written_manifest(path) {
+                    versions.insert(path.clone(), v);
+                    written.insert(path.clone(), body);
                 }
                 lookups.insert(path.as_str(), lookup);
             }
@@ -176,7 +181,8 @@ impl PostgresMetastore {
                 for row in rows {
                     let lookup = &lookups[row.path.as_str()];
                     let validator = ManifestValidator::PostgresVersion(row.version);
-                    let manifest = match row.body {
+                    // SQL only leaves out the body of the version it was given.
+                    let manifest = match row.body.or_else(|| written.remove(&row.path)) {
                         None => lookup
                             .validated(&validator)
                             .ok_or_else(|| missing_body(&row.path, row.version))?,
@@ -194,6 +200,14 @@ impl PostgresMetastore {
         Ok(results)
     }
 
+    /// The version and body of a manifest as this node wrote it last. Only
+    /// valid if the row still has that version.
+    fn written_manifest(&self, path: &str) -> Option<(i64, Bytes)> {
+        let scope = crate::metastore::decoded_manifest_cache::Scope::new(self.storage.clone());
+        let written = crate::metastore::written_manifests::get(&scope, path)?;
+        Some((written.version.parse().ok()?, written.body))
+    }
+
     /// A hot-tier inventory uses at most one pooled connection at a time.
     /// Each manifest chunk releases its connection before decoding begins.
     /// Rows that still have the version in `known` are returned without their
@@ -206,7 +220,7 @@ impl PostgresMetastore {
         known: &SourceInventory,
     ) -> Result<SourceInventory, MetastoreError> {
         let mut result = SourceInventory::new();
-        let versions: HashMap<_, _> = known
+        let mut versions: HashMap<_, _> = known
             .iter()
             .filter_map(|(path, files)| Some((path.clone(), files.version.as_ref()?.parse().ok()?)))
             .collect();
@@ -230,6 +244,15 @@ impl PostgresMetastore {
                 })
                 .map(|object| object.location.to_string())
                 .collect();
+            let mut written = HashMap::new();
+            for path in &paths {
+                if let Some((version, body)) = self.written_manifest(path)
+                    && versions.get(path) != Some(&version)
+                {
+                    versions.insert(path.clone(), version);
+                    written.insert(path.clone(), body);
+                }
+            }
             let mut read = 0;
             let chunks = self
                 .storage
@@ -242,7 +265,8 @@ impl PostgresMetastore {
                     if row.path != paths[read] {
                         return Err(ObjectStorageError::NoSuchKey(paths[read].clone()).into());
                     }
-                    let files = match (row.body, known.get(&row.path)) {
+                    let body = row.body.or_else(|| written.remove(&row.path));
+                    let files = match (body, known.get(&row.path)) {
                         (Some(body), _) => Arc::new(ManifestFiles::new(
                             Some(row.version.to_string()),
                             decode_manifest_blocking(body).await?,
@@ -1398,6 +1422,22 @@ mod contract_tests {
                 for (key, files) in &again {
                     assert_eq!(Arc::ptr_eq(files, &inventory[key]), key != path, "{key}");
                 }
+                // A manifest this node wrote is not transferred again: what comes
+                // back is the marker recorded for its version. That ends when
+                // the row changes.
+                let encode = |version: &str| crate::catalog::manifest::encode_manifest(
+                    &Manifest { version: version.into(), ..Manifest::default() }).unwrap();
+                let version = documents.put_object_versioned(RelativePath::new(path), encode("stored"), &None).await.unwrap();
+                let scope = crate::metastore::decoded_manifest_cache::Scope::new(store.storage.clone());
+                crate::metastore::written_manifests::record(&scope, path, version.clone(), &encode("marker"));
+                let version_of = |manifests: HashMap<String, Option<Manifest>>| manifests[path].as_ref().unwrap().version.clone();
+                crate::metastore::decoded_manifest_cache::DECODED_MANIFEST_CACHE.evict_under_pressure();
+                assert_eq!(version_of(store.manifest_batch(&duplicate, &None).await.unwrap().unwrap()), "marker");
+                let own = store.get_manifest_inventory("batch", &None, &dates, &again).await.unwrap();
+                assert_eq!(own[path].version, version);
+                documents.put_object(RelativePath::new(path), encode("elsewhere"), &None).await.unwrap();
+                assert_eq!(version_of(store.manifest_batch(&duplicate, &None).await.unwrap().unwrap()), "elsewhere");
+                assert_ne!(store.get_manifest_inventory("batch", &None, &dates, &own).await.unwrap()[path].version, version);
                 let large_paths: Vec<_> = (0..3).map(|i| format!("large/date=2026-01-01/{i}.manifest.json")).collect();
                 for (i, key) in large_paths.iter().enumerate() {
                     let size = if i == 2 { 1 } else { 5 * 1024 * 1024 };

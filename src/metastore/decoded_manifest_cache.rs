@@ -14,6 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::{
     MetastoreError,
     metadata_cache::{Evicted, StreamKey},
+    written_manifests,
 };
 use crate::catalog::manifest::{Manifest, decode_manifest_blocking};
 
@@ -380,14 +381,26 @@ pub(crate) async fn read_object_manifest(
             // When a strong ETag is already cached, issue a conditional
             // If-None-Match GET first so unchanged manifests (including those
             // revalidated inside the staging window) return 304 Not Modified
-            // with zero body transfer and zero zstd/JSON decode.
-            if let Some(validator @ ManifestValidator::CloudEtag(etag)) = lookup.validator()
-                && let Some(cached) = lookup.validated(validator)
-            {
+            // with zero body transfer and zero zstd/JSON decode. A manifest
+            // that this node wrote itself only has to be decoded.
+            let written = written_manifests::get(&scope, path.as_str());
+            let known = match (lookup.validator(), &written) {
+                (Some(ManifestValidator::CloudEtag(etag)), _) => Some(etag),
+                (_, Some(written)) => Some(&written.version),
+                _ => None,
+            };
+            if let Some(etag) = known {
                 match storage.get_metadata_if_none_match(path, etag, tenant).await {
                     Ok(ConditionalGetMetadata::NotModified) => {
                         record_manifest_get(tenant, None);
-                        return Ok(Some(cached));
+                        let validator = ManifestValidator::CloudEtag(etag.clone());
+                        if let Some(cached) = lookup.validated(&validator) {
+                            return Ok(Some(cached));
+                        }
+                        if let Some(written) = written {
+                            let decoded = lookup.decode(Some(validator), written.body);
+                            return Ok(Some(decoded.await?));
+                        }
                     }
                     Ok(ConditionalGetMetadata::Modified(object)) => {
                         record_manifest_get(tenant, Some(object.bytes.len() as u64));

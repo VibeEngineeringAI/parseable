@@ -256,19 +256,19 @@ impl Gcs {
         path: &RelativePath,
         resource: PutPayload,
         tenant_id: &Option<String>,
-    ) -> Result<(), ObjectStorageError> {
+    ) -> Result<Option<String>, ObjectStorageError> {
         let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let resp = self.client.put(&to_object_store_path(path), resource).await;
         increment_object_store_calls_by_date("PUT", &Utc::now().date_naive().to_string(), tenant);
         match resp {
-            Ok(_) => {
+            Ok(written) => {
                 increment_files_scanned_in_object_store_calls_by_date(
                     "PUT",
                     1,
                     &Utc::now().date_naive().to_string(),
                     tenant,
                 );
-                Ok(())
+                Ok(written.e_tag)
             }
             Err(err) => Err(err.into()),
         }
@@ -746,11 +746,20 @@ impl ObjectStorage for Gcs {
         resource: Bytes,
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError> {
-        self._put_object(path, resource.into(), tenant_id)
-            .await
-            .map_err(|err| ObjectStorageError::ConnectionError(Box::new(err)))?;
+        self.put_object_versioned(path, resource, tenant_id).await?;
 
         Ok(())
+    }
+
+    async fn put_object_versioned(
+        &self,
+        path: &RelativePath,
+        resource: Bytes,
+        tenant_id: &Option<String>,
+    ) -> Result<Option<String>, ObjectStorageError> {
+        self._put_object(path, resource.into(), tenant_id)
+            .await
+            .map_err(|err| ObjectStorageError::ConnectionError(Box::new(err)))
     }
 
     async fn delete_prefix(

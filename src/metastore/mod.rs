@@ -25,6 +25,7 @@ pub mod decoded_manifest_cache;
 pub mod metadata_cache;
 pub mod metastore_traits;
 pub mod metastores;
+pub(crate) mod written_manifests;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MetastoreErrorDetail {
@@ -249,11 +250,15 @@ mod boundary_tests {
                     ("upload_single_parquet_file", "upload_multipart")
                         | ("upload_single_parquet_file", "delete_object")
                         | ("compensate_uploaded_parquet", "delete_object")
+                        // One primitive in terms of the other, for stores
+                        // that do not report versions.
+                        | ("put_object_versioned", "put_object")
                 );
             if !allowed
                 && matches!(
                     token.as_str(),
                     "put_object"
+                        | "put_object_versioned"
                         | "upload_file"
                         | "put_metadata_conditional"
                         | "delete_metadata_conditional"

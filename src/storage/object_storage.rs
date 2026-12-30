@@ -1107,6 +1107,17 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
         resource: Bytes,
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError>;
+    /// Like [`ObjectStorage::put_object`], and returns the ETag of what was
+    /// written, if the store says.
+    async fn put_object_versioned(
+        &self,
+        path: &RelativePath,
+        resource: Bytes,
+        tenant_id: &Option<String>,
+    ) -> Result<Option<String>, ObjectStorageError> {
+        self.put_object(path, resource, tenant_id).await?;
+        Ok(None)
+    }
     async fn delete_prefix(
         &self,
         path: &RelativePath,

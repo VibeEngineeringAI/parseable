@@ -467,7 +467,7 @@ impl S3 {
         path: &RelativePath,
         resource: PutPayload,
         tenant_id: &Option<String>,
-    ) -> Result<(), ObjectStorageError> {
+    ) -> Result<Option<String>, ObjectStorageError> {
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let resp = self.client.put(&to_object_store_path(path), resource).await;
         increment_object_store_calls_by_date(
@@ -476,14 +476,14 @@ impl S3 {
             tenant_str,
         );
         match resp {
-            Ok(_) => {
+            Ok(written) => {
                 increment_files_scanned_in_object_store_calls_by_date(
                     "PUT",
                     1,
                     &Utc::now().date_naive().to_string(),
                     tenant_str,
                 );
-                Ok(())
+                Ok(written.e_tag)
             }
             Err(err) => Err(err.into()),
         }
@@ -994,11 +994,20 @@ impl ObjectStorage for S3 {
         resource: Bytes,
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError> {
-        self._put_object(path, resource.into(), tenant_id)
-            .await
-            .map_err(|err| ObjectStorageError::ConnectionError(Box::new(err)))?;
+        self.put_object_versioned(path, resource, tenant_id).await?;
 
         Ok(())
+    }
+
+    async fn put_object_versioned(
+        &self,
+        path: &RelativePath,
+        resource: Bytes,
+        tenant_id: &Option<String>,
+    ) -> Result<Option<String>, ObjectStorageError> {
+        self._put_object(path, resource.into(), tenant_id)
+            .await
+            .map_err(|err| ObjectStorageError::ConnectionError(Box::new(err)))
     }
 
     async fn delete_prefix(
@@ -2559,6 +2568,90 @@ mod wire_tests {
         other.schema_objects("logs", &None).await.unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 3);
     }
+    /// A manifest this node wrote comes back from memory, but only while the
+    /// store still has the version it was written as.
+    #[tokio::test]
+    async fn own_manifest_is_read_back_without_its_body() {
+        use bytes::Bytes;
+        use relative_path::RelativePath;
+
+        use crate::{
+            catalog::manifest::Manifest,
+            hottier::SourceInventory,
+            metastore::{
+                decoded_manifest_cache::Scope, metastore_traits::Metastore,
+                metastores::object_store_metastore::ObjectStoreMetastore, written_manifests,
+            },
+        };
+
+        let manifest = |version: &str| {
+            let manifest = Manifest {
+                version: version.to_owned(),
+                files: vec![],
+            };
+            serde_json::to_string(&manifest).unwrap()
+        };
+        let path = "logs/date=2026-01-01/a.manifest.json";
+        let written = Arc::new(AtomicUsize::new(1));
+        let gets = Arc::new(Mutex::new(vec![]));
+        let server = {
+            let (written, gets, other) = (written.clone(), gets.clone(), manifest("other"));
+            serve_keep_alive(move |request| {
+                let version = written.load(Ordering::SeqCst);
+                let e_tag = format!("etag: \"{version}\"\r\n");
+                if request.method == "PUT" {
+                    return (200, e_tag, String::new());
+                }
+                if request.path.ends_with("/a.manifest.json") {
+                    let status = if version == 1 { 304 } else { 200 };
+                    gets.lock().unwrap().push(status);
+                    let body = if version == 1 { "" } else { &other };
+                    return (status, e_tag, body.to_owned());
+                }
+                let listing = format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{path}</Key>\
+                     <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                     <ETag>&quot;{version}&quot;</ETag><Size>9</Size></Contents></ListBucketResult>"
+                );
+                (200, String::new(), listing)
+            })
+            .await
+        };
+        let store = ObjectStoreMetastore {
+            storage: config(&server.base_url).construct_client(),
+        };
+        let body = Bytes::from(manifest("own"));
+        let e_tag = store
+            .storage
+            .put_object_versioned(RelativePath::new(path), body.clone(), &None)
+            .await
+            .unwrap();
+        assert_eq!(e_tag.as_deref(), Some("\"1\""));
+        written_manifests::record(&Scope::new(store.storage.clone()), path, e_tag, &body);
+
+        let read = || async {
+            let now = chrono::Utc::now();
+            let url = Some(path.to_owned());
+            let manifest = store.get_manifest("logs", now, now, url, &None).await;
+            manifest.unwrap().unwrap().version
+        };
+        let dates = ["date=2026-01-01".to_owned()];
+        let list = || async {
+            let known = SourceInventory::new();
+            let inventory = store.get_manifest_inventory("logs", &None, &dates, &known);
+            inventory.await.unwrap()[path].version.clone().unwrap()
+        };
+        let requests = || std::mem::take(&mut *gets.lock().unwrap());
+
+        assert_eq!((list().await.as_str(), requests()), ("1", vec![]));
+        assert_eq!((read().await.as_str(), requests()), ("own", vec![304]));
+
+        // Another node, or this one after a restart, wrote it.
+        written.store(2, Ordering::SeqCst);
+        assert_eq!((list().await.as_str(), requests()), ("2", vec![200]));
+        assert_eq!((read().await.as_str(), requests()), ("other", vec![200]));
+    }
+
     /// The hot tier lists the manifests of its dates on every pass, but reads
     /// only those that the listing shows to have changed since the last one.
     #[tokio::test]

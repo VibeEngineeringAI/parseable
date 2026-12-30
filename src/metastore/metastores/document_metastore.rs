@@ -1127,7 +1127,9 @@ impl Metastore for $name {
         known: &SourceInventory,
     ) -> Result<SourceInventory, MetastoreError> {
         postgres_manifest_inventory!($local_listing, self, stream_name, tenant_id, dates, known, {
+            use crate::storage::listed_bodies::strong_e_tag;
             let inventory_limit = Arc::new(tokio::sync::Semaphore::new(16));
+            let scope = &crate::metastore::decoded_manifest_cache::Scope::new(self.storage.clone());
             let date_futures = dates.iter().map(|date| {
                 let stream = stream_name.to_string();
                 let tenant = tenant_id.clone();
@@ -1182,12 +1184,21 @@ impl Metastore for $name {
                                 let listed = object
                                     .e_tag
                                     .as_deref()
-                                    .and_then(crate::storage::listed_bodies::strong_e_tag);
+                                    .and_then(strong_e_tag);
                                 if let Some(unchanged) = known
                                     .get(&path)
                                     .filter(|files| listed.is_some() && files.version.as_deref() == listed)
                                 {
                                     return Ok::<_, MetastoreError>((path, unchanged.clone()));
+                                }
+                                if let Some(written) = crate::metastore::written_manifests::get(scope, &path)
+                                    .filter(|written| {
+                                        listed.is_some() && strong_e_tag(&written.version) == listed
+                                    })
+                                {
+                                    let manifest = decode_manifest_blocking(written.body).await?;
+                                    let version = listed.map(str::to_owned);
+                                    return Ok((path, Arc::new(ManifestFiles::new(version, manifest))));
                                 }
                                 let _permit = inventory_limit
                                     .acquire_owned()
@@ -1278,13 +1289,20 @@ impl Metastore for $name {
 
         let encoded = encode_manifest_blocking(manifest).await?;
 
-        let result = self.storage.put_object(&path, encoded, tenant_id).await;
+        let result = self
+            .storage
+            .put_object_versioned(&path, encoded.clone(), tenant_id)
+            .await;
+        let version = result.as_ref().ok().cloned().flatten();
+        let scope = crate::metastore::decoded_manifest_cache::Scope::new(self.storage.clone());
+        crate::metastore::written_manifests::record(&scope, path.as_str(), version, &encoded);
         crate::metastore::metadata_cache::METADATA_CACHE.invalidate_manifest(
             stream_name,
             tenant_id,
             path.as_str(),
         );
-        Ok(result?)
+        result?;
+        Ok(())
     }
 
     async fn delete_manifest(
