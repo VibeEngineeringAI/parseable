@@ -16,12 +16,16 @@
  *
  */
 
+mod adopt;
+
+pub(crate) use adopt::{UploadedFile, keep_uploaded_files};
+
 use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex, OnceLock,
+        Arc, Mutex as StdMutex, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -272,7 +276,8 @@ pub struct HotTierManager {
     hot_tier_path: &'static Path,
     tenant_gates: AsyncMutex<HashMap<String, Arc<AsyncRwLock<bool>>>>,
     state_cache: AsyncRwLock<HashMap<StreamKey, Arc<StreamSyncState>>>,
-    state_init_locks: AsyncMutex<HashMap<StreamKey, Arc<AsyncMutex<()>>>>,
+    /// Alive for as long as somebody holds or waits for them.
+    state_init_locks: AsyncMutex<HashMap<StreamKey, Weak<AsyncMutex<()>>>>,
     tasks: AsyncRwLock<HashMap<StreamKey, StreamTasks>>,
     sender: mpsc::UnboundedSender<HotTierMessage>,
 }
@@ -293,31 +298,7 @@ pub async fn hottier_runtime(
             }
             HotTierMessage::KillTask((tenant_id, stream)) => {
                 if let Some(htm) = GLOBAL_HOTTIER.get() {
-                    htm.abort_stream_tasks(&stream, &tenant_id).await;
-                    let path = if let Some(tenant_id) = tenant_id.as_ref() {
-                        htm.hot_tier_path.join(tenant_id).join(&stream)
-                    } else {
-                        htm.hot_tier_path.join(&stream)
-                    };
-                    let _ = fs::remove_dir_all(path)
-                        .await
-                        .map_err(|e| {
-                            error!(
-                                stream = %stream,
-                                tenant = ?tenant_id,
-                                error = ?e
-                            );
-                            e
-                        })
-                        .map_err(|e| {
-                            error!(
-                                stream=?stream,
-                                tenant_id=?tenant_id,
-                                error=?e,
-                                "kill task"
-                            )
-                        });
-                    htm.invalidate_state(&stream, &tenant_id).await;
+                    htm.remove_stream(&stream, &tenant_id).await;
                 }
             }
             HotTierMessage::StartAll => {
@@ -427,16 +408,20 @@ impl HotTierManager {
         .await;
     }
 
-    /// Lazy-load and cache reconstructible local state for a (tenant, stream) pair.
+    /// The lock under which the state of a stream is loaded, and its hot tier
+    /// deleted. Everyone gets the same one while anyone has it.
     async fn state_init_lock(&self, key: &StreamKey) -> Arc<AsyncMutex<()>> {
-        self.state_init_locks
-            .lock()
-            .await
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        let mut locks = self.state_init_locks.lock().await;
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
     }
 
+    /// Lazy-load and cache reconstructible local state for a (tenant, stream) pair.
     async fn get_or_load_state(
         &self,
         stream: &str,
@@ -482,11 +467,7 @@ impl HotTierManager {
             runtime: AsyncMutex::new(runtime),
             ..StreamSyncState::default()
         });
-        self.state_cache
-            .write()
-            .await
-            .insert(key.clone(), state.clone());
-        self.state_init_locks.lock().await.remove(&key);
+        self.state_cache.write().await.insert(key, state.clone());
         Ok(state)
     }
 
@@ -524,6 +505,27 @@ impl HotTierManager {
         Ok(query_guard)
     }
 
+    /// Stop the hot tier of a stream and delete its files.
+    async fn remove_stream(&self, stream: &str, tenant_id: &Option<String>) {
+        self.abort_stream_tasks(stream, tenant_id).await;
+        let key: StreamKey = (tenant_id.clone(), stream.to_owned());
+        // Uploads put files into the hot tier, too. Those that have its state
+        // finish first, and then find that it is gone. The others cannot load
+        // it before the directory is gone, and with it the configuration.
+        let init_lock = self.state_init_lock(&key).await;
+        let _init_guard = init_lock.lock().await;
+        let state = self.state_cache.read().await.get(&key).cloned();
+        let _sync = match &state {
+            Some(state) => Some(state.sync.lock().await),
+            None => None,
+        };
+        let path = self.stream_root(stream, tenant_id);
+        if let Err(error) = fs::remove_dir_all(path).await {
+            error!(%stream, ?tenant_id, ?error, "failed to delete the hot tier of a stream");
+        }
+        self.invalidate_state(stream, tenant_id).await;
+    }
+
     /// Drop cached state for a stream (used after delete).
     pub async fn invalidate_state(&self, stream: &str, tenant_id: &Option<String>) {
         let key: StreamKey = (tenant_id.clone(), stream.to_owned());
@@ -552,10 +554,6 @@ impl HotTierManager {
 
         self.state_cache
             .write()
-            .await
-            .retain(|(state_tenant, _), _| state_tenant != &tenant);
-        self.state_init_locks
-            .lock()
             .await
             .retain(|(state_tenant, _), _| state_tenant != &tenant);
 
@@ -1232,19 +1230,25 @@ impl HotTierManager {
             .expect("hot-tier download semaphore remains open")
     }
 
+    /// The bucket of a file, by which its stream accounts for it.
+    fn minute_key(&self, stream_root: &Path, path: &str) -> Option<String> {
+        let local_path = self.hot_tier_path.join(path);
+        let minute = planner::minute_ancestor(&local_path)
+            .and_then(|minute| minute.strip_prefix(stream_root).ok());
+        if minute.is_none() {
+            error!(file = %path, "invalid hot-tier minute path");
+        }
+        minute.map(|minute| minute.to_string_lossy().into_owned())
+    }
+
     async fn prepare_work_item(
         &self,
         context: DownloadContext,
         item: WorkItem,
     ) -> Result<PreparedWork, DownloadOutcome> {
-        let local_path = self.hot_tier_path.join(&item.path);
-        let Some(minute) = planner::minute_ancestor(&local_path)
-            .and_then(|path| path.strip_prefix(&context.stream_root).ok())
-        else {
-            error!(file = %item.path, "invalid hot-tier minute path");
+        let Some(minute) = self.minute_key(&context.stream_root, &item.path) else {
             return Err(DownloadOutcome::failed(0));
         };
-        let minute = minute.to_string_lossy().into_owned();
         let permits = self.reserve_download_bytes(item.size).await;
         let reservation = self
             .reserve_item(
@@ -1358,7 +1362,7 @@ impl HotTierManager {
         runtime.mark_bucket_inflight(minute);
         let reclaim_target = required_reclaim(
             runtime.free_bytes(quota),
-            disk_budget.deficit(item.size),
+            disk_budget.deficit(item.disk_size),
             item.size,
         );
         let mut reclaim = ReclaimBudget::new(reclaim_target);
@@ -1409,7 +1413,7 @@ impl HotTierManager {
             evicted = evicted.saturating_add(removed);
             reclaim.record_eviction(removed);
         }
-        if let Some(reservation) = disk_budget.try_reserve(&item.path, item.size)
+        if let Some(reservation) = disk_budget.try_reserve(&item.path, item.disk_size)
             && runtime.try_reserve(&item.path, item.size, quota)
         {
             return Ok(Some((evicted, reservation)));
@@ -2075,6 +2079,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=02/new.parquet".to_owned(),
             size: 275,
+            disk_size: 275,
         };
         let budget = disk_budget();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -2132,6 +2137,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=01/new.parquet".to_owned(),
             size: 100,
+            disk_size: 100,
         };
 
         let evicted = manager
@@ -2203,6 +2209,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=00/cached.parquet".to_owned(),
             size: 50,
+            disk_size: 50,
         };
         let budget = DiskBudget::new(
             DiskUtil {
@@ -2275,6 +2282,7 @@ mod tests {
             timestamp: Utc::now(),
             path: "logs/date=2026-07-16/hour=12/minute=02/new.parquet".to_owned(),
             size: 100,
+            disk_size: 100,
         };
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let manager = HotTierManager::new(root, sender);

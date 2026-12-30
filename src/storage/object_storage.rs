@@ -27,6 +27,7 @@ use crate::handlers::http::fetch_schema;
 use crate::handlers::http::modal::ingest_server::INGESTOR_EXPECT;
 use crate::handlers::http::modal::ingest_server::INGESTOR_META;
 use crate::handlers::http::users::{FILTER_DIR, USERS_ROOT_DIR};
+use crate::hottier::{UploadedFile, keep_uploaded_files};
 use crate::metrics::increment_parquets_stored_by_date;
 use crate::metrics::increment_parquets_stored_size_by_date;
 use crate::metrics::{EVENTS_STORAGE_SIZE_DATE, LIFETIME_EVENTS_STORAGE_SIZE, STORAGE_SIZE};
@@ -1967,7 +1968,12 @@ async fn sync_staged_stream(
 ) -> Result<StreamSync, ObjectStorageError> {
     let stream_name = stream.stream_name.clone();
     let phase = limits
-        .stream_sync(upload_staged_parquet(&storage, stream, &tenant_id, limits))
+        .stream_sync(upload_staged_parquet(
+            &storage,
+            stream.clone(),
+            &tenant_id,
+            limits,
+        ))
         .await?;
     let (upload_context, uploaded_files) = match phase {
         UploadPhase::Published {
@@ -1977,6 +1983,15 @@ async fn sync_staged_stream(
         UploadPhase::Retired => return Ok(StreamSync::Synced),
         UploadPhase::Unregistered => return Ok(StreamSync::Skipped),
     };
+
+    // Before the stats, which can take long enough for the next hot-tier pass
+    // to download the files, and before staging loses them.
+    let kept = uploaded_files.files().iter().map(|file| UploadedFile {
+        staged: file.file_path.clone(),
+        path: file.manifest_file.file_path.clone(),
+        size: file.manifest_file.file_size,
+    });
+    keep_uploaded_files(&stream, &tenant_id, kept).await;
 
     // Calculate stats after snapshot update so uploads are visible before stats work starts.
     calculate_stats_for_uploaded_files(
@@ -1996,7 +2011,7 @@ async fn sync_staged_stream(
 }
 
 /// Whether `stream` is still the live, non-deleting instance registered under its name.
-fn is_registered(stream: &Arc<Stream>, tenant_id: &Option<String>) -> bool {
+pub(crate) fn is_registered(stream: &Arc<Stream>, tenant_id: &Option<String>) -> bool {
     !stream.is_deleting()
         && PARSEABLE
             .get_stream(&stream.stream_name, tenant_id)

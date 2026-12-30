@@ -12,6 +12,9 @@ pub struct WorkItem {
     pub timestamp: DateTime<Utc>,
     pub path: String,
     pub size: u64,
+    /// The disk space it still needs: `size` for a download, and nothing for a
+    /// link to a file that is there already.
+    pub disk_size: u64,
 }
 
 #[derive(Debug, Default)]
@@ -60,6 +63,7 @@ pub fn build_work<'a>(
                 timestamp,
                 path: path.to_owned(),
                 size,
+                disk_size: size,
             });
         }
     }
@@ -170,6 +174,7 @@ mod tests {
                 path,
                 size,
                 timestamp,
+                ..
             },
         ] = plan.items.as_slice()
         else {
