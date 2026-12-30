@@ -294,7 +294,7 @@ impl Lookup<'_> {
         let validator = object
             .version
             .e_tag
-            .filter(|e| !e.is_empty() && !e.starts_with("W/"))
+            .filter(|e_tag| strong_e_tag(e_tag).is_some())
             .map(ManifestValidator::CloudEtag);
         self.decode(validator, object.bytes).await
     }

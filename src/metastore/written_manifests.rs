@@ -33,6 +33,7 @@ use bytes::Bytes;
 use indexmap::IndexMap;
 
 use super::decoded_manifest_cache::Scope;
+use crate::storage::listed_bodies::strong_e_tag;
 
 /// Manifests are compressed, and only those of the current day are written.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -87,10 +88,11 @@ pub(crate) fn get(scope: &Scope, path: &str) -> Option<WrittenManifest> {
 }
 
 /// Records that the store accepted `body` for `path` as `version`. Without a
-/// version, as after a failed write, nothing is known about the manifest.
+/// version, as after a failed write, or with an ETag that other contents may
+/// have as well, nothing is known about the manifest.
 pub(crate) fn record(scope: &Scope, path: &str, version: Option<String>, body: &Bytes) {
     let key = (scope.clone(), path.to_owned());
-    match version {
+    match version.filter(|version| strong_e_tag(version).is_some()) {
         Some(version) => {
             let body = Bytes::copy_from_slice(body);
             lock().insert(key, WrittenManifest { version, body }, MAX_BYTES);

@@ -2652,6 +2652,59 @@ mod wire_tests {
         assert_eq!((read().await.as_str(), requests()), ("other", vec![200]));
     }
 
+    /// Asked about a tag that is not strong, the store may say that nothing has
+    /// changed while another node has written the manifest.
+    #[tokio::test]
+    async fn own_manifest_with_a_weak_tag_is_read_in_full() {
+        use bytes::Bytes;
+        use relative_path::RelativePath;
+
+        use crate::metastore::{
+            decoded_manifest_cache::Scope, metastore_traits::Metastore,
+            metastores::object_store_metastore::ObjectStoreMetastore, written_manifests,
+        };
+
+        let path = "logs/date=2026-01-01/a.manifest.json";
+        let manifest = |version: &str| format!(r#"{{"version":"{version}","files":[]}}"#);
+        for (e_tag, read) in [
+            (r#""1""#, "own"),
+            (r#"W/"1""#, "other"),
+            (r#""""#, "other"),
+            ("*", "other"),
+        ] {
+            let other = manifest("other");
+            let server = serve_keep_alive(move |request| {
+                let conditional = request.head.to_lowercase().contains("if-none-match:");
+                let (status, body) = match request.method.as_str() {
+                    "GET" if conditional => (304, ""),
+                    "GET" => (200, other.as_str()),
+                    _ => (200, ""),
+                };
+                (status, format!("etag: {e_tag}\r\n"), body.to_owned())
+            })
+            .await;
+            let store = ObjectStoreMetastore {
+                storage: config(&server.base_url).construct_client(),
+            };
+            let body = Bytes::from(manifest("own"));
+            let written = store
+                .storage
+                .put_object_versioned(RelativePath::new(path), body.clone(), &None)
+                .await
+                .unwrap();
+            assert_eq!(written.as_deref(), Some(e_tag));
+            written_manifests::record(&Scope::new(store.storage.clone()), path, written, &body);
+
+            // The second one finds what the first one left in the cache.
+            for _ in 0..2 {
+                let now = chrono::Utc::now();
+                let url = Some(path.to_owned());
+                let manifest = store.get_manifest("logs", now, now, url, &None).await;
+                assert_eq!(manifest.unwrap().unwrap().version, read, "{e_tag}");
+            }
+        }
+    }
+
     /// The hot tier lists the manifests of its dates on every pass, but reads
     /// only those that the listing shows to have changed since the last one.
     #[tokio::test]
