@@ -2409,6 +2409,138 @@ mod tests {
     }
 
     #[test]
+    fn bloodcracker_worker_metrics() {
+        use crate::protobuf_stream::{Signal, flatten_request, max_record_bytes};
+        use NumberDataPointValue::{AsDouble, AsInt};
+        use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
+        use parseable_json::flatten::{FlattenBudget, FlattenLimits};
+        use prost::Message;
+
+        let mut series = std::collections::BTreeMap::new();
+        for (time, timestamp, reverse, samples) in [
+            (
+                2_123_456_789,
+                "1970-01-01T00:00:02.123456789Z",
+                false,
+                [("alpha", 1.25, 0), ("beta", 2.5, 17)],
+            ),
+            (
+                3_123_456_789,
+                "1970-01-01T00:00:03.123456789Z",
+                true,
+                [("beta", 3.75, 21), ("alpha", 0.5, 4)],
+            ),
+        ] {
+            let point = |worker, value| {
+                let mut attributes = vec![
+                    string_attribute("worker_id", worker),
+                    string_attribute("pool", "cpu"),
+                ];
+                if reverse {
+                    attributes.reverse();
+                }
+                NumberDataPoint {
+                    attributes,
+                    start_time_unix_nano: 1_000_000_000,
+                    time_unix_nano: time,
+                    value: Some(value),
+                    ..Default::default()
+                }
+            };
+            let scope = |name: &str, metric_name: &str, data| ScopeMetrics {
+                scope: Some(InstrumentationScope {
+                    name: name.into(),
+                    ..Default::default()
+                }),
+                metrics: vec![Metric {
+                    name: metric_name.into(),
+                    data: Some(data),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let gauge = metric::Data::Gauge(Gauge {
+                data_points: samples
+                    .iter()
+                    .map(|&(id, rate, _)| point(id, AsDouble(rate)))
+                    .collect(),
+            });
+            let sum = metric::Data::Sum(Sum {
+                data_points: samples
+                    .iter()
+                    .map(|&(id, _, count)| point(id, AsInt(count)))
+                    .collect(),
+                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                is_monotonic: true,
+            });
+            let request = ExportMetricsServiceRequest {
+                resource_metrics: vec![ResourceMetrics {
+                    scope_metrics: vec![
+                        scope("bloodcracker.speed", "worker_rate", gauge),
+                        scope("bloodcracker.work", "worker_attempts", sum),
+                    ],
+                    ..Default::default()
+                }],
+            };
+            let body = bytes::Bytes::from(request.encode_to_vec());
+            let decoded = ExportMetricsServiceRequest::decode(body.clone()).expect("valid OTLP");
+            let mut expected = Vec::new();
+            flatten_metrics_into(&decoded.resource_metrics, false, &mut expected)
+                .expect("collect decoded rows");
+            let mut rows = Vec::new();
+            flatten_request(
+                &body,
+                Signal::Metrics,
+                max_record_bytes(body.len()),
+                &mut FlattenBudget::new(FlattenLimits::DEFAULT),
+                false,
+                &mut rows,
+            )
+            .expect("stream worker metrics");
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows, expected);
+
+            for (worker, rate, count) in samples {
+                for (name, scope, kind, value) in [
+                    (
+                        "worker_rate",
+                        "bloodcracker.speed",
+                        "gauge",
+                        Value::from(rate),
+                    ),
+                    (
+                        "worker_attempts",
+                        "bloodcracker.work",
+                        "sum",
+                        Value::from(count),
+                    ),
+                ] {
+                    let row = rows
+                        .iter()
+                        .find(|row| row["worker_id"] == worker && row["metric_name"] == name)
+                        .unwrap_or_else(|| panic!("missing {name} for {worker}"));
+                    assert_eq!(row["pool"], "cpu");
+                    assert_eq!(row["scope_name"], scope);
+                    assert_eq!(row["metric_type"], kind);
+                    assert_eq!(row["data_point_value"], value);
+                    assert_eq!(row["time_unix_nano"], timestamp);
+                    assert_eq!(
+                        row["start_time_unix_nano"],
+                        "1970-01-01T00:00:01.000000000Z"
+                    );
+                    if kind == "sum" {
+                        assert_eq!(row["is_monotonic"], true);
+                        assert_eq!(row["aggregation_temporality"], 2);
+                    }
+                    let hash = row[SERIES_HASH_COLUMN].as_u64().expect("series hash");
+                    assert_eq!(*series.entry((worker, name)).or_insert(hash), hash);
+                }
+            }
+            assert_eq!(series.values().unique().count(), 4);
+        }
+    }
+
+    #[test]
     fn summary_and_exponential_histogram_rows_keep_data_point_flags() {
         let named = |name: &str, data| Metric {
             name: name.to_string(),
