@@ -58,7 +58,7 @@ use std::sync::PoisonError;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions, remove_file, write},
-    io::{Read, Write},
+    io::{self, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -1337,6 +1337,8 @@ pub struct Stream {
     /// Set while there are files with rows of an earlier run that queries of
     /// this run do not read yet, see [`Self::register_leftover_rows`].
     leftover_rows: std::sync::atomic::AtomicBool,
+    /// Held while they are registered, and taken before all other locks.
+    leftover_registration: Mutex<()>,
     #[cfg(test)]
     conversion_hook: Mutex<Option<ConversionHook>>,
     #[cfg(test)]
@@ -1359,6 +1361,8 @@ pub(crate) enum LifecyclePhase {
     RecoveryWaitingForFlush,
     /// Part recovery selected these orphan candidates.
     RecoveryCandidates(Vec<PathBuf>),
+    /// The sources of interrupted conversions were read, not registered yet.
+    InterruptedRead,
     /// The caller knows whether there are leftover rows.
     LeftoverRowsChecked,
     /// Startup preparation recovered parts and is about to flush.
@@ -1989,7 +1993,8 @@ impl Stream {
             }
         });
 
-        let leftover_rows = Self::has_files_with_rows(&data_path);
+        // What cannot be listed may have rows.
+        let leftover_rows = Self::has_files_with_rows(&data_path).unwrap_or(true);
         Arc::new(Self {
             stream_name: stream_name.clone(),
             metadata: RwLock::new(metadata),
@@ -2010,6 +2015,7 @@ impl Stream {
             ingestor_id,
             deleted: std::sync::atomic::AtomicBool::new(false),
             leftover_rows: std::sync::atomic::AtomicBool::new(leftover_rows),
+            leftover_registration: Mutex::new(()),
             #[cfg(test)]
             lifecycle_hook: Mutex::new(None),
             #[cfg(test)]
@@ -2300,11 +2306,7 @@ impl Stream {
     }
 
     fn inprocess_dirs(&self) -> Vec<PathBuf> {
-        Self::inprocess_dirs_in(&self.data_path)
-    }
-
-    fn inprocess_dirs_in(data_path: &Path) -> Vec<PathBuf> {
-        let Ok(dir) = data_path.read_dir() else {
+        let Ok(dir) = self.data_path.read_dir() else {
             return vec![];
         };
 
@@ -5681,6 +5683,16 @@ impl Stream {
     /// a recovered part to its `.arrows` name before the rename exposes it to
     /// conversion, and is released when a part is discarded.
     fn recover_orphan_part_files(&self) {
+        if let Err(err) = self.try_recover_orphan_part_files() {
+            warn!(
+                "Cannot look for orphaned .part files of stream {}: {err}",
+                self.stream_name
+            );
+        }
+    }
+
+    /// Fails only if the directory cannot be listed.
+    fn try_recover_orphan_part_files(&self) -> io::Result<()> {
         #[cfg(test)]
         self.lifecycle_phase(LifecyclePhase::RecoveryStarted);
         // Ingestion and shutdown flushes can run concurrently with startup
@@ -5691,12 +5703,8 @@ impl Stream {
         // remain, and they are skipped below.
         let _lifecycle = self.lock_part_lifecycle_for_recovery();
 
-        let Ok(dir) = self.data_path.read_dir() else {
-            return;
-        };
-        let listed: Vec<PathBuf> = dir
-            .flatten()
-            .map(|entry| entry.path())
+        let listed: Vec<PathBuf> = Self::list(&self.data_path)?
+            .into_iter()
             .filter(|path| {
                 path.extension()
                     .is_some_and(|ext| ext == PART_FILE_EXTENSION)
@@ -5715,7 +5723,7 @@ impl Stream {
                         "Writer lock poisoned; skipping .part recovery for stream {} - {poisoned}",
                         self.stream_name
                     );
-                    return;
+                    return Ok(());
                 }
             };
             let active = writer.active_part_paths();
@@ -5826,6 +5834,7 @@ impl Stream {
                 }
             }
         }
+        Ok(())
     }
 
     /// Renames a validated orphan part to a free `.arrows` name. The name is
@@ -5896,18 +5905,43 @@ impl Stream {
         }
     }
 
-    fn has_files_with_rows(data_path: &Path) -> bool {
-        let root = data_path.read_dir().is_ok_and(|files| {
-            files.flatten().any(|file| {
-                let path = file.path();
-                match path.extension().and_then(|extension| extension.to_str()) {
-                    Some(ARROW_FILE_EXTENSION) => true,
-                    Some(PART_FILE_EXTENSION) => !Self::is_parquet_part_file(&path),
-                    _ => false,
-                }
-            })
+    /// What is in `directory`, which is nothing if it is gone or a file.
+    /// Unlike other listings here, it does not take an error for that.
+    fn list(directory: &Path) -> io::Result<Vec<PathBuf>> {
+        use io::ErrorKind::{NotADirectory, NotFound};
+        match directory.read_dir() {
+            Ok(entries) => entries.map(|entry| Ok(entry?.path())).collect(),
+            Err(err) if matches!(err.kind(), NotFound | NotADirectory) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn is_arrow_file(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|extension| extension == ARROW_FILE_EXTENSION)
+    }
+
+    /// [`Self::inprocess_arrow_files`], or why they cannot be listed.
+    fn list_inprocess_arrow_files(data_path: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for path in Self::list(data_path)? {
+            let name = path.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(|name| name.starts_with(INPROCESS_DIR_PREFIX)) {
+                files.extend(Self::list(&path)?);
+            }
+        }
+        files.retain(|path| Self::is_arrow_file(path));
+        Ok(files)
+    }
+
+    fn has_files_with_rows(data_path: &Path) -> io::Result<bool> {
+        let in_root = Self::list(data_path)?.iter().any(|path| {
+            let is_part = path
+                .extension()
+                .is_some_and(|extension| extension == PART_FILE_EXTENSION);
+            Self::is_arrow_file(path) || is_part && !Self::is_parquet_part_file(path)
         });
-        root || !Self::arrow_files_in_dirs(&Self::inprocess_dirs_in(data_path)).is_empty()
+        Ok(in_root || !Self::list_inprocess_arrow_files(data_path)?.is_empty())
     }
 
     /// Whether queries miss rows that an earlier run left in staging.
@@ -5919,17 +5953,47 @@ impl Stream {
         leftover_rows
     }
 
-    /// Lets queries read the rows that an earlier run left in staging. What
-    /// cannot be read now is not read before it is converted, either: answers
-    /// to queriers say that they had all rows of the files that come later.
-    pub(crate) fn register_leftover_rows(&self) {
-        self.recover_orphan_part_files();
-        if self.has_leftover_rows() {
-            self.register_untracked_root_arrow_files();
-            self.register_interrupted_arrow_files();
+    /// Resolves journals, and then lets queries read the rows that an earlier
+    /// run left in staging. Returns the result for the journals.
+    pub(crate) fn recover_leftover_rows(
+        &self,
+        tenant_id: &Option<String>,
+    ) -> Result<(), StagingError> {
+        self.defer_unowned_inprocess_dirs();
+        let recovery = self.resolve_conversion_journals(tenant_id);
+        self.register_leftover_rows();
+        recovery
+    }
+
+    /// A file that cannot be read now is not read before it is converted,
+    /// either: answers to queriers say that they had all rows of the files that
+    /// come later. If it is not even known which files there are, the rows
+    /// stay leftover and the next sync tries again.
+    ///
+    /// One caller at a time, as nothing may be registered once another one lets
+    /// queries go on. Lock order: `leftover_registration` -> everything that
+    /// recovery and registration take, where nothing takes it in turn.
+    fn register_leftover_rows(&self) {
+        let _registration = self
+            .leftover_registration
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let recovered = self.try_recover_orphan_part_files();
+        if !self.has_leftover_rows() {
+            return;
         }
-        self.leftover_rows
-            .store(false, std::sync::atomic::Ordering::Release);
+        let registered = recovered
+            .and_then(|()| self.register_untracked_root_arrow_files())
+            .and_then(|()| self.register_interrupted_arrow_files());
+        match registered {
+            Ok(()) => self
+                .leftover_rows
+                .store(false, std::sync::atomic::Ordering::Release),
+            Err(err) => warn!(
+                "Queries on stream {} are refused, as rows from before the restart cannot be listed: {err}",
+                self.stream_name
+            ),
+        }
     }
 
     /// Registers pre-existing root `.arrows` files not yet tracked in
@@ -5942,8 +6006,8 @@ impl Stream {
     /// `flush`/`seal_detached` and `move_arrow_files` from creating, renaming,
     /// or moving root `.arrows` files while we validate them outside `writer`,
     /// guaranteeing zero missing-file races and zero double-counting with
-    /// Parquet conversion.
-    fn register_untracked_root_arrow_files(&self) {
+    /// Parquet conversion. Fails only if the files cannot be listed.
+    fn register_untracked_root_arrow_files(&self) -> io::Result<()> {
         let _lifecycle = self.lock_part_lifecycle_for_recovery();
         let _root_move = self
             .root_move_lock
@@ -5957,16 +6021,18 @@ impl Stream {
                     "Writer lock poisoned; skipping root .arrows registration for stream {} - {poisoned}",
                     self.stream_name
                 );
-                return;
+                return Ok(());
             }
         };
         if !memory_enabled {
-            return;
+            return Ok(());
         }
 
-        let root_files = self.arrow_files();
+        let mut root_files = Self::list(&self.data_path)?;
+        root_files.retain(|path| Self::is_arrow_file(path));
+        let root_files = Self::order_arrow_files(root_files);
         if root_files.is_empty() {
-            return;
+            return Ok(());
         }
 
         let untracked: Vec<PathBuf> = {
@@ -5977,11 +6043,11 @@ impl Stream {
                         "Writer lock poisoned; skipping root .arrows registration for stream {} - {poisoned}",
                         self.stream_name
                     );
-                    return;
+                    return Ok(());
                 }
             };
             let Some(mem) = writer.mem.as_ref() else {
-                return;
+                return Ok(());
             };
             root_files
                 .into_iter()
@@ -5990,7 +6056,7 @@ impl Stream {
         };
 
         if untracked.is_empty() {
-            return;
+            return Ok(());
         }
 
         let mut validated = Vec::with_capacity(untracked.len());
@@ -6010,7 +6076,7 @@ impl Stream {
         }
 
         if validated.is_empty() {
-            return;
+            return Ok(());
         }
 
         let mut writer = match self.writer.lock() {
@@ -6020,7 +6086,7 @@ impl Stream {
                     "Writer lock poisoned; skipping root .arrows registration for stream {} - {poisoned}",
                     self.stream_name
                 );
-                return;
+                return Ok(());
             }
         };
         if let Some(mem) = writer.mem.as_mut() {
@@ -6034,14 +6100,16 @@ impl Stream {
                 }
             }
         }
+        Ok(())
     }
 
     /// Lets queries read the sources of conversions that a crash interrupted.
     /// They wait in a processing directory to be converted again. The Parquet
-    /// file of those with a journal may be published, so they stay out.
-    fn register_interrupted_arrow_files(&self) {
+    /// file of those with a journal may be published, so they stay out. Fails
+    /// if the files cannot be listed, or the journals were not looked for yet.
+    fn register_interrupted_arrow_files(&self) -> io::Result<()> {
         let mut readable = Vec::new();
-        for path in self.inprocess_arrow_files() {
+        for path in Self::list_inprocess_arrow_files(&self.data_path)? {
             match File::open(&path).and_then(validated_complete_prefix_len) {
                 Ok(0) => {}
                 Ok(complete_len) => readable.push((path, complete_len)),
@@ -6052,15 +6120,22 @@ impl Stream {
                 ),
             }
         }
+        #[cfg(test)]
+        self.lifecycle_phase(LifecyclePhase::InterruptedRead);
         // Conversions claim directories under this lock before they look at
         // what is pending. So they find all files here, or are found by it.
         let registry = lock_conversion_claims(&self.conversion_claims);
+        if !registry.inventory_initialized {
+            return Err(io::Error::other("journals are not resolved yet"));
+        }
+        // A corrupt journal must not block queries for good. The files are read
+        // from the store once it is dealt with.
         if registry.journals_blocked {
-            return;
+            return Ok(());
         }
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(mem) = writer.mem.as_mut() else {
-            return;
+            return Ok(());
         };
         for (path, complete_len) in readable {
             let is_claimed = path
@@ -6071,6 +6146,7 @@ impl Stream {
                 mem.register_recovered_pending(path, complete_len);
             }
         }
+        Ok(())
     }
 
     /// Takes the part lifecycle lock exclusively. It guards no data, and only
@@ -6096,9 +6172,7 @@ impl Stream {
         self: &Arc<Self>,
         tenant_id: Option<String>,
     ) -> Result<StartupSyncPlan, StagingError> {
-        self.defer_unowned_inprocess_dirs();
-        let _ = self.resolve_conversion_journals(&tenant_id);
-        self.register_leftover_rows();
+        let _ = self.recover_leftover_rows(&tenant_id);
         // Report what earlier runs left in quarantine.
         self.refresh_quarantine_gauges(&tenant_id);
         #[cfg(test)]
@@ -6164,10 +6238,7 @@ impl Stream {
         // The same goes for a stream that was loaded after the startup sync, or
         // that it failed for.
         let recovery = if init_signal || self.has_leftover_rows() {
-            self.defer_unowned_inprocess_dirs();
-            let recovery = self.resolve_conversion_journals(tenant_id);
-            self.register_leftover_rows();
-            Some(recovery)
+            Some(self.recover_leftover_rows(tenant_id))
         } else {
             // If a prior transient write/seal failure retired a `.part` file
             // into `mem.pending`, recover it on the next periodic cycle so
@@ -12878,6 +12949,7 @@ mod tests {
             LifecyclePhase::RecoveryStarted => "RecoveryStarted",
             LifecyclePhase::RecoveryWaitingForFlush => "RecoveryWaitingForFlush",
             LifecyclePhase::RecoveryCandidates(_) => "RecoveryCandidates",
+            LifecyclePhase::InterruptedRead => "InterruptedRead",
             LifecyclePhase::LeftoverRowsChecked => "LeftoverRowsChecked",
             LifecyclePhase::StartupRecovered => "StartupRecovered",
             LifecyclePhase::RecoveryPublishing(_) => "RecoveryPublishing",

@@ -2758,3 +2758,84 @@ fn same_minute_ingestion_after_restart_coexists_with_recovered_rows_without_coll
         assert_clean_residue(&restarted);
     }
 }
+
+/// The files in a processing directory may have a journal, and a Parquet file
+/// that queries read already.
+#[test]
+fn interrupted_files_are_not_registered_before_their_journals_are_known() {
+    let dir = TempDir::new().unwrap();
+    let stream = fixture(&dir, Case::default());
+    crash_initial(&stream, Case::default());
+    clear_hook(&stream);
+    let restarted = fresh(Arc::clone(&stream.options));
+    drop(stream);
+    assert!(restarted.has_leftover_rows());
+    restarted.register_leftover_rows();
+    assert_eq!(
+        capture_pairs(&restarted),
+        (vec![], expected_pairs(false)),
+        "the Parquet file only"
+    );
+    // So queries have to wait for the next sync, which looks for journals.
+    assert!(restarted.has_leftover_rows());
+    restarted.recover_leftover_rows(&None).unwrap();
+    assert!(!restarted.has_leftover_rows());
+    assert_eq!(capture_pairs(&restarted), (vec![], expected_pairs(false)));
+}
+
+/// Once one caller lets queries go on, another must not register files that
+/// they did not see: the conversion would count them as answered.
+#[test]
+fn leftover_rows_are_registered_by_one_caller_at_a_time() {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+    let long = Duration::from_secs(20);
+    let dir = TempDir::new().unwrap();
+    let stream = fixture(&dir, Case::default());
+    push_extra(&stream);
+    let left = stream.data_path.join("processing_1");
+    fs::create_dir(&left).unwrap();
+    for file in stream.arrow_files() {
+        fs::rename(&file, left.join(file.file_name().unwrap())).unwrap();
+    }
+    let restarted = fresh(Arc::clone(&stream.options));
+    drop(stream);
+    let sources = restarted.inprocess_arrow_files();
+    assert!(!sources.is_empty());
+
+    let (paused_tx, paused_rx) = channel();
+    let (resume_tx, resume_rx) = channel();
+    let resume_rx = Mutex::new(resume_rx);
+    *restarted.lifecycle_hook.lock().unwrap() = Some(Arc::new(move |phase| {
+        if phase == LifecyclePhase::InterruptedRead {
+            paused_tx.send(()).unwrap();
+            resume_rx.lock().unwrap().recv_timeout(long).unwrap();
+        }
+    }));
+    let recover = || {
+        let (stream, (done_tx, done_rx)) = (Arc::clone(&restarted), channel());
+        std::thread::spawn(move || {
+            stream.recover_leftover_rows(&None).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+    };
+    let first = recover();
+    paused_rx.recv_timeout(long).unwrap();
+    // The second one cannot read the files, and would do without them.
+    *restarted.lifecycle_hook.lock().unwrap() = None;
+    let elsewhere = dir.path().join("elsewhere");
+    fs::rename(&left, &elsewhere).unwrap();
+    let second = recover();
+    let waits = second.recv_timeout(Duration::from_millis(500));
+    assert_eq!(waits, Err(RecvTimeoutError::Timeout));
+    assert!(restarted.has_leftover_rows());
+    fs::rename(&elsewhere, &left).unwrap();
+    resume_tx.send(()).unwrap();
+    first.recv_timeout(long).unwrap();
+    assert!(!restarted.has_leftover_rows());
+    second.recv_timeout(long).unwrap();
+    let writer = restarted.writer.lock().unwrap();
+    let pending = writer.mem.as_ref().unwrap();
+    assert!(sources.iter().all(|file| pending.has_pending_path(file)));
+}

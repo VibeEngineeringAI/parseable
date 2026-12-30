@@ -493,6 +493,49 @@ async fn rows_that_are_left_after_the_first_look_are_waited_for() {
     }
 }
 
+/// Something that cannot be listed may have rows, until it can be.
+#[tokio::test]
+async fn directories_that_cannot_be_listed_are_waited_for() {
+    let unlisted = |path: &Path| std::os::unix::fs::symlink(path, path).unwrap();
+    for interrupted in [false, true] {
+        let mut node = Ingestor::new().await;
+        node.push();
+        node.stream.flush(true).unwrap();
+        let data_path = node.stream.data_path.clone();
+        let elsewhere = node.staging.path().join("elsewhere");
+        let hidden = match interrupted {
+            true => {
+                let left = data_path.join("processing_1");
+                std::fs::create_dir(&left).unwrap();
+                for file in node.stream.arrow_files() {
+                    std::fs::rename(&file, left.join(file.file_name().unwrap())).unwrap();
+                }
+                left
+            }
+            false => data_path,
+        };
+        std::fs::rename(&hidden, &elsewhere).unwrap();
+        unlisted(&hidden);
+        node.restart();
+        assert!(node.stream.has_leftover_rows());
+        // One more try does not help, and does not change that.
+        let _ = node.stream.recover_leftover_rows(&None);
+        let mut ticket = node.ticket(&format!("select id from \"{}\"", node.name));
+        ticket["stagedRows"] = json!([node.range.0, node.range.1]);
+        let refused = ask(ticket).await.err().unwrap();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+
+        std::fs::remove_file(&hidden).unwrap();
+        std::fs::rename(&elsewhere, &hidden).unwrap();
+        node.stream.recover_leftover_rows(&None).unwrap();
+        let answer = node.answer().await;
+        assert_eq!(int64s(&answer.rows).len(), 10);
+        node.convert();
+        node.upload().await;
+        node.expect(&answer, 10).await;
+    }
+}
+
 /// A file that cannot be recovered at first may be later. Its rows stay out of
 /// the answers until it is uploaded, as earlier answers did not have them.
 #[tokio::test]
@@ -580,7 +623,7 @@ async fn rows_left_by_an_interrupted_conversion_are_waited_for() {
     }
     node.restart();
     assert!(node.stream.has_leftover_rows());
-    node.stream.register_leftover_rows();
+    node.stream.recover_leftover_rows(&None).unwrap();
     let after = node.answer().await;
     assert_eq!(int64s(&after.rows).len(), 10);
     node.stream.flush_and_convert(true, false, &None).unwrap();
