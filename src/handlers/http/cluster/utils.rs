@@ -23,7 +23,10 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use http::header;
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::{io, time::Duration};
+use tokio::net::TcpStream;
 use tracing::error;
 use url::Url;
 
@@ -181,12 +184,17 @@ pub fn merge_queried_stats(stats: Vec<QueriedStats>) -> Result<QueriedStats, Pri
     ))
 }
 
-pub async fn check_liveness(domain_name: &str) -> bool {
-    let uri = match Url::parse(&format!(
+/// Where the node at `domain_name` says that it is alive.
+fn liveness_url(domain_name: &str) -> Result<Url, url::ParseError> {
+    Url::parse(&format!(
         "{}{}/liveness",
         domain_name,
         base_path_without_preceding_slash()
-    )) {
+    ))
+}
+
+pub async fn check_liveness(domain_name: &str) -> bool {
+    let uri = match liveness_url(domain_name) {
         Ok(uri) => uri,
         Err(err) => {
             error!("Node Indentifier Failed To Parse: {}", err);
@@ -201,6 +209,84 @@ pub async fn check_liveness(domain_name: &str) -> bool {
         .await;
 
     req.is_ok()
+}
+
+/// What is at the address of a node.
+#[derive(Debug)]
+pub enum NodeState {
+    Live,
+    /// Something may run there, but asking it failed, for this reason.
+    Unclear(String),
+    /// Nothing is there.
+    Gone,
+}
+
+/// Whether the node at `node` can be taken for gone. That it does not answer,
+/// which is all [`check_liveness`] says, is not enough: so does a live node
+/// whose certificate this one refuses.
+///
+/// A node is gone if nothing accepts a connection at its address. That is
+/// asked separately, as the error of the call does not tell a host that is
+/// down from one that hangs during the TLS handshake.
+pub async fn node_state(client: &Client, node: &Url, connect_timeout: Duration) -> NodeState {
+    let call = match liveness_url(node.as_str()) {
+        Ok(url) => client.get(url).send().await,
+        Err(err) => return NodeState::Unclear(err.to_string()),
+    };
+    let Err(err) = call else {
+        return NodeState::Live;
+    };
+    let accepts = if err.is_connect() {
+        accepts_connections(node, connect_timeout).await
+    } else {
+        Ok(true)
+    };
+    match accepts {
+        Ok(true) => NodeState::Unclear(format!("{:#}", anyhow::Error::from(err.without_url()))),
+        Ok(false) => NodeState::Gone,
+        Err(err) => NodeState::Unclear(format!("this node cannot connect to it: {err}")),
+    }
+}
+
+/// Whether anything accepts connections at the host and port of `node`. An
+/// error says nothing about that host, such as one for too many open files.
+async fn accepts_connections(node: &Url, timeout: Duration) -> io::Result<bool> {
+    let host = node.host_str().unwrap_or_default();
+    let host = host.trim_matches(['[', ']']);
+    let port = node.port_or_known_default().unwrap_or_default();
+    let addresses = match tokio::net::lookup_host((host, port)).await {
+        Ok(addresses) => addresses,
+        // Of the resolver, not of the system: the name has no address.
+        Err(err) if err.raw_os_error().is_none() => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let attempts =
+        addresses.map(|address| tokio::time::timeout(timeout, TcpStream::connect(address)));
+    let mut unanswered = false;
+    let mut failure = None;
+    for attempt in futures::future::join_all(attempts).await {
+        match attempt {
+            Ok(Ok(_)) => return Ok(true),
+            Ok(Err(err)) if !says_nothing_is_there(&err) => failure = Some(err),
+            Ok(Err(_)) | Err(_) => unanswered = true,
+        }
+    }
+    // An address of a kind that this node cannot use, such as IPv6, does not
+    // matter next to one that it could try.
+    match failure {
+        Some(err) if !unanswered => Err(err),
+        _ => Ok(false),
+    }
+}
+
+fn says_nothing_is_there(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
 }
 
 /// The address of a node as nodes register it, whether or not `address` has a
@@ -222,4 +308,124 @@ pub fn to_url_string(str: String) -> String {
     }
 
     format!("http://{str}/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{intra_cluster_client, test_http, utils::arrow::flight_test_certs};
+    use std::fs;
+    use tokio::net::{TcpListener, TcpSocket};
+
+    const PATIENCE: Duration = Duration::from_millis(300);
+
+    /// Why the node at `address` cannot be asked, or whether it is there.
+    async fn state(client: &Client, address: &str) -> Result<bool, String> {
+        match node_state(client, &node_url(address).unwrap(), PATIENCE).await {
+            NodeState::Live => Ok(true),
+            NodeState::Gone => Ok(false),
+            NodeState::Unclear(reason) => Err(reason),
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_to_nodes_trust_the_directory_of_ca_certificates() {
+        let node = test_http::serve_tls().await;
+        let certs = flight_test_certs::write();
+        let dir = |name: &str| certs.path().join(name);
+        // One file that is a certificate, and one that only looks like it.
+        fs::create_dir(dir("mixed")).unwrap();
+        fs::copy(dir("ca/ca.pem"), dir("mixed/ca.pem")).unwrap();
+        let no_certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        fs::write(dir("mixed/none.pem"), no_certificate).unwrap();
+        fs::create_dir(dir("broken")).unwrap();
+        let broken = no_certificate.replace("AAAA", "A?A");
+        fs::write(dir("broken/broken.pem"), broken).unwrap();
+
+        for (ca_certs, skip_verify, trusted) in [
+            (Some("ca"), false, true),
+            (Some("mixed"), false, true),
+            (Some("broken"), false, false),
+            (Some("missing"), false, false),
+            (None, false, false),
+            (None, true, true),
+        ] {
+            let client = intra_cluster_client(ca_certs.map(dir).as_deref(), skip_verify);
+            match state(&client, &node.base_url).await {
+                Ok(live) => assert!(live && trusted, "{ca_certs:?}"),
+                Err(reason) => {
+                    assert!(!trusted && reason.contains("UnknownIssuer"), "{reason}");
+                }
+            }
+        }
+    }
+
+    /// Something answers in all of these cases, and it may be the node.
+    #[tokio::test]
+    async fn nodes_that_accept_connections_are_not_gone() {
+        let client = Client::builder()
+            .connect_timeout(PATIENCE)
+            .timeout(PATIENCE * 2)
+            .build()
+            .unwrap();
+        // Accepts connections, as the system does for it, and says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hanging = silent.local_addr().unwrap();
+        let hangs_up = test_http::serve(|_| None).await;
+        let https = test_http::serve_tls().await;
+        let other_name = https.base_url.replace("127.0.0.1", "localhost");
+        for (address, reason) in [
+            (format!("http://{hanging}/"), "timed out"),
+            (format!("https://{hanging}/"), "timed out"),
+            (hangs_up.base_url.clone(), "connection closed"),
+            (https.base_url.clone(), "UnknownIssuer"),
+            (https.base_url.replace("https", "http"), ""),
+        ] {
+            let failure = state(&client, &address).await.unwrap_err();
+            assert!(failure.contains(reason), "{address}: {failure}");
+        }
+        let certs = flight_test_certs::write();
+        let client = intra_cluster_client(Some(&certs.path().join("ca")), false);
+        let failure = state(&client, &other_name).await.unwrap_err();
+        assert!(failure.contains("not valid for name"), "{failure}");
+    }
+
+    #[tokio::test]
+    async fn nodes_without_anything_at_their_address_are_gone() {
+        let client = Client::builder().connect_timeout(PATIENCE).build().unwrap();
+        // The host is up, but the port is closed.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_address = closed.local_addr().unwrap();
+        drop(closed);
+        // Its queue is full, so the system drops what else arrives, as
+        // happens to all packets for a host that is down.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let full = socket.listen(0).unwrap();
+        let full_address = full.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(connection) =
+            tokio::time::timeout(PATIENCE, TcpStream::connect(full_address)).await
+        {
+            waiting.push(connection.unwrap());
+        }
+        for scheme in ["http", "https"] {
+            for host in [
+                closed_address.to_string(),
+                full_address.to_string(),
+                "node.invalid:8000".to_owned(),
+            ] {
+                let address = format!("{scheme}://{host}/");
+                assert_eq!(state(&client, &address).await, Ok(false), "{address}");
+            }
+        }
+    }
+
+    /// Too many open files, for one, say nothing about the other node.
+    #[test]
+    fn failures_of_this_node_do_not_make_others_gone() {
+        let system_error = |code| says_nothing_is_there(&io::Error::from_raw_os_error(code));
+        assert!(system_error(libc::ECONNREFUSED) && system_error(libc::EHOSTUNREACH));
+        assert!(!system_error(libc::EMFILE) && !system_error(libc::EACCES));
+    }
 }

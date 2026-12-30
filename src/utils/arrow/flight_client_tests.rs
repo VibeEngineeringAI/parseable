@@ -45,10 +45,7 @@ use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
 use super::{RecentRowsRequest, flight_tls, read_ingestors, run_do_get_rpc, run_do_get_rpc_on_all};
 use crate::{
-    handlers::{
-        airplane::server_builder,
-        http::modal::{IngestorMetadata, NodeType},
-    },
+    handlers::http::modal::{IngestorMetadata, NodeType, ssl_acceptor::server_builder},
     query::staged_rows::StagedCoverage,
     utils::arrow::flight_test_certs,
 };

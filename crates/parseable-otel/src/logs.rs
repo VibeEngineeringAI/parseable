@@ -182,6 +182,16 @@ fn value_category_index(value: &Value) -> Option<usize> {
     }
 }
 
+/// Gives back the spare capacity of a converted body that is moved into a row.
+/// `row_bytes` counts string capacity, and an integer's or array's text is built
+/// in a larger buffer. The text of a string body is exact already.
+fn fit_string(mut value: Value) -> Value {
+    if let Value::String(text) = &mut value {
+        text.shrink_to_fit();
+    }
+    value
+}
+
 /// Most memory the JSON text bodies of one log record may be parsed into: one
 /// chunk of rows. JSON text of typical logs parses into about 8 bytes per byte,
 /// so a body of a MiB or two of such text is parsed. A body that would take more
@@ -494,25 +504,26 @@ fn flatten_log_record_into(
         }
         budget.charge_event(body_cost)?;
 
-        for ((key, value), parsed) in body_json.iter().zip(&parsed_bodies) {
-            // Always insert the original body field as is
-            log_record_json.insert(key.clone(), value.clone());
-
-            if let Some(parsed) = parsed {
-                for flattened_value in expand_generic_flattening(parsed)? {
-                    if let Value::Object(flattened_obj) = flattened_value {
-                        for (inner_key, inner_value) in flattened_obj {
-                            let prefixed_key = format!("{key}_{inner_key}");
-                            log_record_json.insert(prefixed_key, inner_value);
-                        }
-                    }
-                }
-            }
-        }
-
         // Fallback: scan body only when severity_number is unset
         if log_category.is_none() {
             log_category = Some(body_category(&body_json));
+        }
+
+        for ((key, value), parsed) in body_json.into_iter().zip(parsed_bodies) {
+            let Some(parsed) = parsed else {
+                log_record_json.insert(key, fit_string(value));
+                continue;
+            };
+            // Keep the original before its expanded fields, in row order.
+            log_record_json.insert(key.clone(), fit_string(value));
+            for flattened_value in expand_generic_flattening(&parsed)? {
+                if let Value::Object(flattened_obj) = flattened_value {
+                    for (inner_key, inner_value) in flattened_obj {
+                        let prefixed_key = format!("{key}_{inner_key}");
+                        log_record_json.insert(prefixed_key, inner_value);
+                    }
+                }
+            }
         }
     }
 
@@ -769,11 +780,10 @@ impl ScalarLog {
             budget.charge_event(FlattenCost::default())?;
             let value = match &body.value {
                 Some(OtelValue::StringValue(text)) => Some(Value::String(text.clone())),
-                // The flattener clones the converted body value into the row,
-                // giving even an integer's decimal string exact capacity.
+                // Exact capacity, as the flattener gives the body of its rows
                 _ => collect_json_from_values(&record.body, "body")
-                    .get("body")
-                    .cloned(),
+                    .remove("body")
+                    .map(fit_string),
             };
             if let Some(value) = value {
                 category =

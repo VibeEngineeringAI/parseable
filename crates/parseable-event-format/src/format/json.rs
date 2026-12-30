@@ -52,7 +52,7 @@ use parseable_json::{
     flatten::{
         FlattenBudget, FlattenCost, err_unsafe_character, is_unsafe_in_file_name, string_json_len,
     },
-    strict::{FlatRowSink, parse_flat_rows},
+    strict::{CompactKey, FlatRowSink, parse_flat_rows},
 };
 
 pub struct Event {
@@ -438,6 +438,7 @@ struct DirectColumn<'a> {
     /// Length of the field's name as a JSON string. Not measured for a
     /// column of `add_unnamed`, whose rows are not measured either.
     key_len: usize,
+    compact_key: Option<CompactKey>,
 }
 
 /// The columns of a batch that is built row by row
@@ -473,11 +474,19 @@ impl<'a> DirectColumns<'a> {
         if self.by_name.insert(field.name().as_str(), column).is_some() {
             return None;
         }
+        let compact_key = CompactKey::new(field.name());
+        let key_len = if compact_key.is_some() {
+            // A cached key is short and contains no bytes to escape.
+            field.name().len() + 2
+        } else {
+            string_json_len(field.name())?
+        };
         self.columns.push(DirectColumn {
             field,
             builder,
             rows: 0,
-            key_len: string_json_len(field.name())?,
+            key_len,
+            compact_key,
         });
         Some(column)
     }
@@ -503,6 +512,7 @@ impl<'a> DirectColumns<'a> {
             builder,
             rows: 0,
             key_len: 0,
+            compact_key: None,
         });
         Some(self.columns.len() - 1)
     }
@@ -731,7 +741,7 @@ pub fn try_parse_flat_json_bytes_to_recordbatch(
     };
     let mut sink = FlatBatchSink {
         stream_schema,
-        columns: DirectColumns::with_capacity(16),
+        columns: DirectColumns::with_capacity(stream_schema.len().min(16)),
         expected_rows,
         row_len: 0,
         rows_len: 0,
@@ -803,6 +813,23 @@ fn float_json_len(value: f64) -> usize {
 impl FlatRowSink for FlatBatchSink<'_> {
     type Column = usize;
 
+    #[inline]
+    fn predicted_key(&self) -> Option<(&CompactKey, usize)> {
+        let column = *self.columns.order.get(self.columns.position)?;
+        Some((self.columns.columns[column].compact_key.as_ref()?, column))
+    }
+
+    #[inline]
+    fn take_predicted(&mut self, column: usize) -> Option<()> {
+        self.columns.take_key(column)?;
+        // `"key":`
+        self.row_len = self
+            .row_len
+            .checked_add(self.columns.columns[column].key_len)?
+            .checked_add(1)?;
+        Some(())
+    }
+
     fn key(&mut self, key: &str) -> Option<usize> {
         let column = match self.columns.find(key) {
             Some(column) => column,
@@ -819,12 +846,7 @@ impl FlatRowSink for FlatBatchSink<'_> {
                 self.columns.add(field, self.expected_rows)?
             }
         };
-        self.columns.take_key(column)?;
-        // `"key":`
-        self.row_len = self
-            .row_len
-            .checked_add(self.columns.columns[column].key_len)?
-            .checked_add(1)?;
+        self.take_predicted(column)?;
         Some(column)
     }
 
@@ -1264,8 +1286,6 @@ fn to_data_full(
         // Per-record fallback: catches batches with mixed JSON types for the
         // same field, which the batch-level detect_schema_conflicts misses
         // because arrow's inference picks one winning type (string over bool).
-        // Internally short-circuits when this can't apply (single-record
-        // batches, or no field-name collision at the same type).
         super::rename_per_record_type_mismatches(
             value_arr,
             &raw_inferred_schema,
@@ -3356,6 +3376,40 @@ mod direct_batch_tests {
             text.truncate(end);
         }
         text
+    }
+
+    #[test]
+    fn predicted_keys_preserve_validation_and_accounting() {
+        let mut schema = stream_schema();
+        for name in ["a", "ab", "b", "a\":1,\"b", "a\"b", "a\\n", "a\n", "雪"] {
+            schema.insert(
+                name.into(),
+                Arc::new(Field::new(name, DataType::Float64, true)),
+            );
+        }
+        let limits = FlattenLimits::DEFAULT;
+        for body in [
+            r#"[{"a":1,"b":2},{"a":3,"b":4},{"b":5,"a":6}]"#,
+            r#"[{"a":1},{"ab":2},{"a":3},{"\u0061":4},{"a" : 5}]"#,
+            r#"[{"雪":1},{"雪":2},{"雪":3},{"雪":4}]"#,
+            r#"[{"a\":1,\"b":1},{"a":1,"b":2},{"a":2,"b":3}]"#,
+            r#"[{"a\\n":1},{"a\n":2},{"a\\n":3},{"a\n":4}]"#,
+        ] {
+            assert!(check_body(body.as_bytes(), &schema, limits), "{body}");
+        }
+        for body in [
+            r#"[{"a":1,"b":2},{"b":null,"b":2},{"a":3,"b":4}]"#,
+            r#"[{"a":1,"b":2},{"\u0062":1,"b":2},{"a":3,"b":4}]"#,
+            r#"[{"a\"b":1},{"a"b":2},{"a":3,"b":4}]"#,
+            "[{\"a\\n\":1},{\"a\n\":2},{\"a\":3,\"b\":4}]",
+            r#"[{"a":1},{"a"x:2},{"a":3,"b":4}]"#,
+        ] {
+            assert!(!check_body(body.as_bytes(), &schema, limits), "{body}");
+        }
+        let body = br#"[{"a":1,"ab":2},{"a":3,"ab":4},{"a":5,"ab":6}]"#;
+        for end in 0..body.len() {
+            assert!(!check_body(&body[..end], &schema, limits));
+        }
     }
 
     #[test]

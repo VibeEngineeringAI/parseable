@@ -1402,14 +1402,8 @@ impl ColumnBuilder {
             return write_hex_id(builder, id);
         }
         if id.len() <= 16 {
-            let mut buf = [0u8; 32];
-            for (i, &byte) in id.iter().enumerate() {
-                let pair = HEX_PAIRS[usize::from(byte)].as_bytes();
-                buf[i * 2] = pair[0];
-                buf[i * 2 + 1] = pair[1];
-            }
-            let hex_str = std::str::from_utf8(&buf[..id.len() * 2]).ok()?;
-            builder.append_value_n(hex_str, count);
+            let mut buf = [[0; 2]; 16];
+            builder.append_value_n(hex_id(id, &mut buf)?, count);
             return Some(());
         }
         for _ in 0..count {
@@ -1505,21 +1499,12 @@ impl ColumnBuilder {
     }
 }
 
+/// Encode a span or trace ID on the stack so Arrow only has to extend its
+/// value buffer once per ID. Short or empty IDs keep their original length.
 #[inline]
-fn write_hex_id(builder: &mut StringBuilder, id: &[u8]) -> Option<()> {
-    use std::fmt::Write;
-    for &byte in id {
-        builder.write_str(HEX_PAIRS[usize::from(byte)]).ok()?;
-    }
-    // Commits the offset for the digits written since the previous value.
-    builder.append_value("");
-    Some(())
-}
-
-/// Two ASCII hex digits per byte. Validate UTF-8 once at compile time.
-const HEX_PAIRS: [&str; 256] = {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    const BYTES: [[u8; 2]; 256] = {
+fn hex_id<'a>(id: &[u8], buf: &'a mut [[u8; 2]; 16]) -> Option<&'a str> {
+    const HEX_PAIRS: [[u8; 2]; 256] = {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut pairs = [[0; 2]; 256];
         let mut i = 0;
         while i < 256 {
@@ -1528,21 +1513,43 @@ const HEX_PAIRS: [&str; 256] = {
         }
         pairs
     };
-    let mut table = [""; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = match std::str::from_utf8(&BYTES[i]) {
-            Ok(pair) => pair,
-            Err(_) => panic!("hex digits are ASCII"),
-        };
-        i += 1;
+    let pairs = buf.get_mut(..id.len())?;
+    for (pair, &byte) in pairs.iter_mut().zip(id) {
+        *pair = HEX_PAIRS[usize::from(byte)];
     }
-    table
-};
+    std::str::from_utf8(pairs.as_flattened()).ok()
+}
+
+#[inline]
+fn write_hex_id(builder: &mut StringBuilder, id: &[u8]) -> Option<()> {
+    use std::fmt::Write;
+    let mut buf = [[0; 2]; 16];
+    // Preserve non-standard, oversized IDs without allocating or splitting
+    // one ID into multiple Arrow values.
+    let mut rest = id;
+    while rest.len() > 16 {
+        let (chunk, tail) = rest.split_at(16);
+        builder.write_str(hex_id(chunk, &mut buf)?).ok()?;
+        rest = tail;
+    }
+    builder.append_value(hex_id(rest, &mut buf)?);
+    Some(())
+}
+
+struct Column<'a> {
+    field: &'a Arc<Field>,
+    builder: ColumnBuilder,
+    /// Quoted key, colon and comma in compact JSON.
+    key_len: u64,
+    /// Slot that followed this one the last time [`Columns::slot_after`] looked.
+    /// Only a guess: it is checked by name before use.
+    next: usize,
+}
 
 struct Columns<'a> {
     schema: &'a HashMap<String, Arc<Field>>,
-    columns: rustc_hash::FxHashMap<&'a str, (&'a Arc<Field>, ColumnBuilder, u64)>,
+    columns: Vec<Column<'a>>,
+    slots: rustc_hash::FxHashMap<&'a str, usize>,
     allow_lists: bool,
 }
 
@@ -1550,18 +1557,19 @@ impl<'a> Columns<'a> {
     fn new(schema: &'a HashMap<String, Arc<Field>>, allow_lists: bool) -> Self {
         Self {
             schema,
-            columns: Default::default(),
+            columns: Vec::new(),
+            slots: Default::default(),
             allow_lists,
         }
     }
 
     /// Resolves `key` strictly against the known stream schema (never dynamically
-    /// creating columns for unseen keys) and pads sparse gaps with nulls.
+    /// creating columns for unseen keys). Slots stay valid until `finish`.
     #[inline]
-    fn at(&mut self, key: &'a str, row: usize) -> Option<(&mut ColumnBuilder, u64)> {
+    fn slot(&mut self, key: &'a str) -> Option<usize> {
         use std::collections::hash_map::Entry;
-        let (_, column, key_len) = match self.columns.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
+        match self.slots.entry(key) {
+            Entry::Occupied(entry) => Some(*entry.get()),
             Entry::Vacant(entry) => {
                 if key.starts_with('@') || key == parseable_common::DEFAULT_TIMESTAMP_KEY {
                     return None;
@@ -1570,39 +1578,83 @@ impl<'a> Columns<'a> {
                 if field.name() != key || !field.is_nullable() {
                     return None;
                 }
-                entry.insert((
+                let slot = self.columns.len();
+                self.columns.push(Column {
                     field,
-                    ColumnBuilder::new(field, self.allow_lists)?,
-                    string_json_len(key)? as u64 + 2,
-                ))
+                    builder: ColumnBuilder::new(field, self.allow_lists)?,
+                    key_len: string_json_len(key)? as u64 + 2,
+                    next: slot,
+                });
+                Some(*entry.insert(slot))
             }
-        };
-        column.pad_to(row);
-        Some((column, *key_len))
+        }
+    }
+
+    /// `slot`, without hashing when `key` follows the same column as last time.
+    /// Rows of a scope mostly repeat their key order; where a sparse field breaks
+    /// it, only the keys at the break are looked up again.
+    #[inline]
+    fn slot_after(&mut self, prev: usize, key: &'a str) -> Option<usize> {
+        let next = self.columns.get(prev)?.next;
+        if self.columns.get(next)?.field.name() == key {
+            return Some(next);
+        }
+        let slot = self.slot(key)?;
+        self.columns.get_mut(prev)?.next = slot;
+        Some(slot)
+    }
+
+    /// The column in `slot`, its sparse gap before `row` padded with nulls.
+    #[inline]
+    fn at_slot(&mut self, slot: usize, row: usize) -> Option<(&mut ColumnBuilder, u64)> {
+        let column = self.columns.get_mut(slot)?;
+        column.builder.pad_to(row);
+        Some((&mut column.builder, column.key_len))
+    }
+
+    #[inline]
+    fn at(&mut self, key: &'a str, row: usize) -> Option<(&mut ColumnBuilder, u64)> {
+        let slot = self.slot(key)?;
+        self.at_slot(slot, row)
     }
 
     fn finish(self, rows_len: usize) -> Option<RecordBatch> {
-        let mut built: Vec<_> = self.columns.into_values().collect();
-        if built.iter().any(|(_, b, _)| !b.has_valid_list_items()) {
+        drop(self.slots);
+        let mut built = self.columns;
+        if built.iter().any(|c| !c.builder.has_valid_list_items()) {
             return None;
         }
-        built.sort_unstable_by(|a, b| a.0.name().cmp(b.0.name()));
+        built.sort_unstable_by(|a, b| a.field.name().cmp(b.field.name()));
         let (fields, arrays): (Vec<_>, Vec<ArrayRef>) = built
             .into_iter()
-            .map(|(field, mut b, _)| (field.clone(), b.pad_to(rows_len).finish()))
+            .map(|mut c| (c.field.clone(), c.builder.pad_to(rows_len).finish()))
             .unzip();
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).ok()
     }
 }
 
 /// Exact scalar matches against the current stream schema. Each run of a scope resolves and appends
-/// every constant column once. Gaps in sparse columns are backfilled as nulls.
+/// every constant column once, and appends the times and IDs every record has one
+/// column at a time. Gaps in sparse columns are backfilled as nulls.
 pub fn log_record_batch(
     rows: &[LogRow],
     schema: &HashMap<String, Arc<Field>>,
     version: SchemaVersion,
 ) -> Option<(RecordBatch, u64)> {
+    if rows.is_empty() {
+        return None;
+    }
     let mut columns = Columns::new(schema, false);
+    // Bound the initial allocation even for a very wide stream schema.
+    let capacity = schema.len().min(32);
+    columns.columns.reserve_exact(capacity);
+    columns.slots.reserve(capacity);
+    // These four fields exist on every scalar log, including when an ID
+    // is empty. Resolve their slots once for the whole batch.
+    let [time, observed] = TIME_KEYS.map(|key| columns.slot(key));
+    let times = [time?, observed?];
+    let [span, trace] = ID_KEYS.map(|key| columns.slot(key));
+    let ids = [span?, trace?];
     // Array brackets. Each row contributes its preceding comma, two braces,
     // and one fewer comma than fields, so (2 + key/value totals) per row,
     // less the very first row's preceding comma.
@@ -1625,30 +1677,41 @@ pub fn log_record_batch(
                 .append_json(value, count, version)?;
         }
         origin_size += count as u64 * (2 + first.envelope.json_fields_len);
-        for (i, row) in rows[start..start + count].iter().enumerate() {
+        let run = rows[start..start + count].iter().map(|row| {
             let LogRow::Scalar(log) = row else {
                 unreachable!()
             };
-            let pos = start + i;
-            for (key, time) in TIME_KEYS.into_iter().zip(&log.times) {
-                let (builder, key_len) = columns.at(key, pos)?;
-                builder.append_time(time)?;
-                origin_size += key_len
-                    + 2
-                    + match time {
-                        LogTime::Epoch(_) => TIMESTAMP_LEN,
-                        LogTime::Now(s) => s.len(),
-                    } as u64;
-            }
+            log
+        });
+        for (pos, log) in (start..).zip(run.clone()) {
+            let mut slot = times[1];
             for (key, value) in &log.fields {
-                let (builder, key_len) = columns.at(key, pos)?;
+                slot = columns.slot_after(slot, key)?;
+                let (builder, key_len) = columns.at_slot(slot, pos)?;
                 builder.append_json(value, 1, version)?;
                 origin_size += key_len + json_compact_len(value);
             }
-            for (key, id) in ID_KEYS.into_iter().zip(&log.ids) {
-                let (builder, key_len) = columns.at(key, pos)?;
+        }
+        // Every row of the run has these, so each column is padded only once.
+        for (i, slot) in times.into_iter().enumerate() {
+            let (builder, key_len) = columns.at_slot(slot, start)?;
+            origin_size += count as u64 * (key_len + 2);
+            for log in run.clone() {
+                let time = &log.times[i];
+                builder.append_time(time)?;
+                origin_size += match time {
+                    LogTime::Epoch(_) => TIMESTAMP_LEN,
+                    LogTime::Now(s) => s.len(),
+                } as u64;
+            }
+        }
+        for (i, slot) in ids.into_iter().enumerate() {
+            let (builder, key_len) = columns.at_slot(slot, start)?;
+            origin_size += count as u64 * (key_len + 2);
+            for log in run.clone() {
+                let id = &log.ids[i];
                 builder.append_id(id)?;
-                origin_size += key_len + 2 + 2 * id.len() as u64;
+                origin_size += 2 * id.len() as u64;
             }
         }
         start += count;
@@ -2780,6 +2843,158 @@ mod tests {
         resource::v1::Resource,
     };
     use parseable_json::flatten::FlattenLimits;
+
+    #[test]
+    fn hex_ids_match_lowercase_encoding_and_arrow_offsets() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let mut column = ColumnBuilder::Text(StringBuilder::new());
+        let mut expected = vec![];
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 32, 33, 256] {
+            let id = &bytes[..len];
+            column.append_id(id).expect("single ID");
+            expected.push(Some(hex::encode(id)));
+            column.append_null().expect("null ID");
+            expected.push(None);
+            for count in [0, 1, 3] {
+                column.append_id_n(id, count).expect("repeated ID");
+                expected.extend(std::iter::repeat_n(Some(hex::encode(id)), count));
+            }
+        }
+        let ColumnBuilder::Text(mut builder) = column else {
+            unreachable!()
+        };
+        assert_eq!(builder.finish(), arrow_array::StringArray::from(expected));
+    }
+
+    /// Scopes of different fields, and records whose keys come and go and change
+    /// order, so that column predictions miss as well as hit.
+    fn irregular_logs() -> Vec<ResourceLogs> {
+        let mut req = scalar_request();
+        for scope in &mut req[0].scope_logs {
+            let mut records = vec![scope.log_records.clone(); 3].concat();
+            records[1].body = None;
+            records[2].attributes.reverse();
+            records[4].time_unix_nano = 0;
+            records[5].trace_id.clear();
+            records[6].attributes.remove(0);
+            scope.log_records = records;
+        }
+        req[0].scope_logs[1].log_records[7]
+            .attributes
+            .push(attr("late", OtelValue::StringValue("only here".into())));
+        // A run of a single row between longer ones.
+        let mut single = req[0].scope_logs[0].clone();
+        single.log_records.truncate(1);
+        req[0].scope_logs.insert(1, single);
+        req
+    }
+
+    fn one_log_chunk(req: &[ResourceLogs]) -> Vec<LogRow> {
+        let mut chunks = log_chunks(req, CHUNK_LIMITS);
+        assert_eq!(chunks.len(), 1);
+        chunks.remove(0).0
+    }
+
+    /// The type of every key, with one of the two times as a timestamp.
+    fn log_schema(req: &[ResourceLogs]) -> HashMap<String, Arc<Field>> {
+        let mut schema = HashMap::new();
+        for row in one_log_chunk(req) {
+            for (key, value) in object(row.into_json()) {
+                let data_type = match &value {
+                    _ if key == "time_unix_nano" => {
+                        DataType::Timestamp(TimeUnit::Millisecond, None)
+                    }
+                    Value::String(_) => DataType::Utf8,
+                    Value::Bool(_) => DataType::Boolean,
+                    Value::Number(n) if n.is_f64() => DataType::Float64,
+                    Value::Number(_) => DataType::Int64,
+                    other => panic!("unexpected value of {key}: {other}"),
+                };
+                let field = Arc::new(Field::new(&key, data_type, true));
+                schema.insert(key, field);
+            }
+        }
+        schema
+    }
+
+    #[test]
+    fn log_batch_matches_the_replayed_rows() {
+        use arrow_array::Array;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Float64Type, Int64Type, TimestampMillisecondType};
+
+        let req = irregular_logs();
+        let schema = log_schema(&req);
+        let rows = one_log_chunk(&req);
+        assert!(rows.iter().all(|r| matches!(r, LogRow::Scalar(_))));
+        let (batch, origin_size) =
+            log_record_batch(&rows, &schema, SchemaVersion::V1).expect("all fields known");
+        let replay: Vec<_> = rows.into_iter().map(LogRow::into_json).collect();
+
+        assert_eq!(
+            origin_size,
+            serde_json::to_vec(&replay).unwrap().len() as u64
+        );
+        assert_eq!(batch.num_rows(), replay.len());
+        let mut names: Vec<_> = schema.keys().collect();
+        names.sort_unstable();
+        let batch_schema = batch.schema();
+        assert!(batch_schema.fields().iter().map(|f| f.name()).eq(names));
+        for (field, column) in batch_schema.fields().iter().zip(batch.columns()) {
+            for (i, row) in replay.iter().enumerate() {
+                let name = field.name();
+                let expected = row.get(name);
+                let actual = (!column.is_null(i)).then(|| match field.data_type() {
+                    DataType::Utf8 => json!(column.as_string::<i32>().value(i)),
+                    DataType::Boolean => json!(column.as_boolean().value(i)),
+                    DataType::Float64 => json!(column.as_primitive::<Float64Type>().value(i)),
+                    DataType::Int64 => json!(column.as_primitive::<Int64Type>().value(i)),
+                    _ => json!(column.as_primitive::<TimestampMillisecondType>().value(i)),
+                });
+                let expected = if name == "time_unix_nano" {
+                    let text = expected
+                        .and_then(Value::as_str)
+                        .expect("a time in every row");
+                    let time = crate::timestamp::parse_compatible_timestamp(text).unwrap();
+                    Some(json!(time.timestamp_millis()))
+                } else {
+                    expected.cloned()
+                };
+                assert_eq!(actual, expected, "{name} of row {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn log_batch_falls_back_on_any_unknown_or_conflicting_column() {
+        let req = irregular_logs();
+        let schema = log_schema(&req);
+        let mut rows = one_log_chunk(&req);
+        for (key, field) in &schema {
+            let mut changed = schema.clone();
+            changed.remove(key);
+            assert!(
+                log_record_batch(&rows, &changed, SchemaVersion::V1).is_none(),
+                "{key} is unknown"
+            );
+            let conflict = match field.data_type() {
+                DataType::Boolean => DataType::Int64,
+                _ => DataType::Boolean,
+            };
+            for field in [
+                Field::new(key, conflict, true),
+                Field::new(key, field.data_type().clone(), false),
+            ] {
+                changed.insert(key.clone(), Arc::new(field));
+                assert!(
+                    log_record_batch(&rows, &changed, SchemaVersion::V1).is_none(),
+                    "{key} conflicts"
+                );
+            }
+        }
+        rows.push(LogRow::Json(json!({"body": "late"})));
+        assert!(log_record_batch(&rows, &schema, SchemaVersion::V1).is_none());
+    }
 
     #[test]
     fn zero_log_timestamps_survive_replay_at_the_captured_instant() {

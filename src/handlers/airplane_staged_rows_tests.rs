@@ -5,7 +5,7 @@
 //! service with the staging of the ingestor, and [`Ingestor::query`] runs with
 //! what a querier has, that is the store, the answer and an empty staging.
 
-use std::{collections::HashMap, sync::mpsc};
+use std::{collections::HashMap, path::Path, sync::mpsc};
 
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, TimestampMillisecondArray};
 use arrow_flight::decode::FlightRecordBatchStream;
@@ -14,6 +14,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::TryStreamExt;
 use serde_json::json;
 use tempfile::TempDir;
+use tonic::transport::Server;
 use ulid::Ulid;
 
 use super::{flight_auth_tests as auth, *};

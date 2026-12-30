@@ -937,7 +937,8 @@ pub fn expand_generic_flattening(value: &Value) -> Result<Vec<Value>, JsonFlatte
 /// `generic_flattening(&value, budget)` that consumes `value`, charged to `budget` the same
 /// way. An object, or an array of objects, with no arrays nested anywhere inside is left
 /// unchanged by generic flattening, so it is returned as is instead of being copied, and
-/// checked and charged in a single walk.
+/// checked and charged in a single walk. Empty and singleton array fields are normalized
+/// in place so they do not force a copy of the whole batch.
 pub fn generic_flattening_owned(
     value: Value,
     budget: &mut FlattenBudget,
@@ -1056,27 +1057,88 @@ fn flattening_owned<const STRUCTURAL: bool>(
                 charge_array_free(len, budget)?;
                 Ok(vec![Value::Object(map)])
             }
-            None => flattening::<STRUCTURAL>(&Value::Object(map), budget),
+            None => {
+                let mut event = Value::Object(map);
+                charge_events::<STRUCTURAL>(&event, budget)?;
+                if normalize_single_row(&mut event) {
+                    Ok(vec![event])
+                } else {
+                    expand_generic_flattening(&event)
+                }
+            }
         },
         Value::Array(arr) => {
+            let prior_rows = budget.used().rows;
             for (index, item) in arr.iter().enumerate() {
                 let len = match item {
                     Value::Object(map) => array_free_charge::<STRUCTURAL>(map),
                     _ => None,
                 };
                 let Some(len) = len else {
-                    // The events before this one are charged already
+                    // Charge the entire batch before expanding any of its events.
                     for item in &arr[index..] {
                         charge_events::<STRUCTURAL>(item, budget)?;
                     }
-                    return expand_generic_flattening(&Value::Array(arr));
+                    return expand_owned_batch(arr, index, budget.used().rows - prior_rows);
                 };
                 charge_array_free(len, budget)?;
             }
             Ok(arr)
         }
-        value => flattening::<STRUCTURAL>(&value, budget),
+        value => {
+            charge_events::<STRUCTURAL>(&value, budget)?;
+            Ok(vec![value])
+        }
     }
+}
+
+// Top-level arrays splice events, so even an empty one must go through the expander.
+// Inside a record, [] means null and [x] is equivalent to x. These substitutions
+// preserve the expansion even when a later field needs the Cartesian product.
+fn normalize_single_row(event: &mut Value) -> bool {
+    match event {
+        Value::Object(map) => map.values_mut().all(|field| {
+            while let Value::Array(items) = field {
+                if items.len() > 1 {
+                    return false;
+                }
+                *field = items.pop().unwrap_or(Value::Null);
+            }
+            normalize_single_row(field)
+        }),
+        Value::Array(_) => false,
+        _ => true,
+    }
+}
+
+fn expand_owned_batch(
+    mut events: Vec<Value>,
+    start: usize,
+    row_count: usize,
+) -> Result<Vec<Value>, JsonFlattenError> {
+    let Some(offset) = events
+        .iter_mut()
+        .skip(start)
+        .position(|v| !normalize_single_row(v))
+    else {
+        return Ok(events);
+    };
+    // Keep the array-free prefix and any normalized rows. Only borrow an event
+    // for the duration of its expansion, so the rest of the batch can move.
+    let mut rows = Vec::with_capacity(row_count);
+    let mut remaining = events.into_iter();
+    rows.extend(remaining.by_ref().take(start + offset));
+    if let Some(first) = remaining.next() {
+        rows.extend(expand_generic_flattening(&first)?);
+    }
+    for mut event in remaining {
+        if normalize_single_row(&mut event) {
+            rows.push(event);
+        } else {
+            rows.extend(expand_generic_flattening(&event)?);
+        }
+    }
+    Ok(rows)
 }
 
 /// Returns the compact length of the output array if every row is a scalar object.
@@ -1430,23 +1492,67 @@ pub fn json_compact_len(value: &Value) -> u64 {
 #[inline]
 pub fn string_json_len(s: &str) -> Option<usize> {
     let quoted = s.len().checked_add(2)?;
-    // Escapes are rare, and this check (unlike the count below) vectorizes
-    let needs_escape = |byte: u8| (byte < 0x20) | (byte == b'"') | (byte == b'\\');
-    let escaped = s.as_bytes().chunks(64).any(|chunk| {
-        chunk
-            .iter()
-            .fold(false, |found, &byte| found | needs_escape(byte))
-    });
-    if !escaped {
+    let bytes = s.as_bytes();
+    let Some(tail) = tail_from_escape(bytes) else {
         return Some(quoted);
-    }
-    s.bytes().try_fold(quoted, |len, byte| {
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (quoted, tail) = if tail.len() >= 64 {
+        count_escapes_neon(tail, quoted)?
+    } else {
+        (quoted, tail)
+    };
+    tail.iter().try_fold(quoted, |len, &byte| {
         len.checked_add(match byte {
             b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
             0x00..=0x1f => 5,
             _ => 0,
         })
     })
+}
+
+/// Add one byte for each short JSON escape and five for each Unicode
+/// escape. A 32-byte block adds at most 160 bytes, so the horizontal sum
+/// fits in a byte even when every input byte is a control character.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(never)]
+fn count_escapes_neon(bytes: &[u8], mut len: usize) -> Option<(usize, &[u8])> {
+    use wide::u8x32;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let v = u8x32::from_array(*block);
+        let control = v.simd_lt(0x20);
+        let escaped = control | v.simd_eq(b'"') | v.simd_eq(b'\\');
+        if escaped.any() {
+            let short = v.simd_eq(8) | v.simd_eq(9) | v.simd_eq(10) | v.simd_eq(12) | v.simd_eq(13);
+            let extra = (escaped & u8x32::splat(1)) | (control & !short & u8x32::splat(4));
+            len = len.checked_add(usize::from(extra.reduce_add()))?;
+        }
+    }
+    Some((len, tail))
+}
+
+/// The part of `bytes` that can hold bytes JSON escapes, or `None` if there are none.
+/// Starts at the first such byte, so the clean prefix is scanned only once.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn tail_from_escape(bytes: &[u8]) -> Option<&[u8]> {
+    bytes.get(crate::strict::find_str_special(bytes, 0)?..)
+}
+
+/// The part of `bytes` that can hold bytes JSON escapes, or `None` if there are none.
+/// Starts at the 64-byte chunk with the first such byte. The fold has no early exit,
+/// so that LLVM vectorizes it.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline(always)]
+fn tail_from_escape(bytes: &[u8]) -> Option<&[u8]> {
+    let needs_escape = |byte: u8| (byte < 0x20) | (byte == b'"') | (byte == b'\\');
+    let chunk = bytes.chunks(64).position(|chunk| {
+        chunk
+            .iter()
+            .fold(false, |found, &byte| found | needs_escape(byte))
+    })?;
+    bytes.get(chunk * 64..)
 }
 
 struct ByteCounter(usize);
@@ -2249,6 +2355,49 @@ mod tests {
             let expected = serde_json::to_vec(&value).unwrap().len() as u64;
             assert_eq!(super::json_compact_len(&value), expected, "value: {value}");
             assert_eq!(crate::json_byte_size(&value), expected, "value: {value}");
+        }
+    }
+
+    /// Every escape class at every position, around the 8-byte word and 64-byte vector
+    /// boundaries of the scan.
+    #[test]
+    fn string_json_len_matches_serde_json_at_every_position() {
+        let check = |s: &str| {
+            assert_eq!(
+                super::string_json_len(s),
+                Some(serde_json::to_vec(s).unwrap().len()),
+                "{s:?}"
+            );
+        };
+        let specials = [
+            "\"", "\\", "\n", "\u{8}", "\0", "\u{1f}", // escaped
+            " ", "!", "#", "[", "]", "\u{7f}", "é", "€", "🦀", // not escaped
+        ];
+        for len in (0..=80).chain([127, 128, 129, 191, 192, 193, 200]) {
+            let clean = "a".repeat(len);
+            check(&clean);
+            for special in specials {
+                for at in 0..=len {
+                    let (head, tail) = clean.split_at(at);
+                    check(&format!("{head}{special}{tail}"));
+                }
+                // Escapes after the first one count too
+                check(&format!("{special}{clean}\"{clean}\u{1}{special}"));
+            }
+        }
+        // Every one-byte character, alone and past the first vector
+        for byte in 0..0x80u8 {
+            let c = char::from(byte);
+            check(&c.to_string());
+            check(&format!("{}{c}é{c}", "é".repeat(40)));
+        }
+        for special in specials {
+            check(&special.repeat(100));
+        }
+        // Mixed escape lengths in the same vector, and every scalar tail.
+        let mixed: String = (0..=127u8).map(char::from).collect();
+        for end in 64..=mixed.len() {
+            check(&mixed[..end]);
         }
     }
 
@@ -3622,5 +3771,44 @@ mod tests {
         );
         let message = JsonFlattenError::RowsPerRequestLimitExceeded(10).to_string();
         assert!(message.contains("Split the batch"), "{message}");
+    }
+
+    #[test]
+    fn owned_flattening_normalizes_only_field_arrays() {
+        let batch = json!([
+            {"a": [[]], "b": [[{"x": [1]}]]},
+            {"pre": ["first"], "nested": {"a": [], "b": [1, 2]}, "post": [3, 4]},
+            [], [[]], [{"a": [[], []]}, {"b": ["end"]}],
+            {"a": [], "b": [[false]]}
+        ]);
+        let mut owned = FlattenBudget::new(GENEROUS_LIMITS);
+        let mut borrowed = FlattenBudget::new(GENEROUS_LIMITS);
+        assert_eq!(
+            ordered(pipeline_flattening_owned(batch.clone(), &mut owned)),
+            ordered(pipeline_flattening(&batch, &mut borrowed)),
+        );
+        assert_eq!(owned.used(), borrowed.used());
+    }
+
+    #[test]
+    fn owned_flattening_moves_unchanged_rows_in_mixed_batches() {
+        let payload = "p".repeat(1024);
+        let row = json!({"payload": payload, "tags": [], "meta": {"env": ["prod"]}});
+        for split in [false, true] {
+            let mut items = vec![row.clone(); 256];
+            if split {
+                items[128]["tags"] = json!(["a", "b"]);
+            }
+            let batch = Value::Array(items);
+            let mut budget = FlattenBudget::new(GENEROUS_LIMITS);
+            let (rows, allocated) = parseable_test_util::measure(|| {
+                pipeline_flattening_owned(batch, &mut budget).unwrap()
+            });
+            assert_eq!(rows.len(), 256 + usize::from(split));
+            assert_eq!(rows.last().unwrap()["meta"]["env"], "prod");
+            // Only a split needs an output vector and copies of the split record.
+            let bound = if split { 32 * 1024 } else { 0 };
+            assert!(allocated.peak <= bound, "alloc regression: {allocated:?}");
+        }
     }
 }

@@ -604,15 +604,15 @@ fn value_compatible_with_target(
 /// when not already present in the current record, avoiding unbounded column
 /// proliferation across batches.
 fn disambiguate_renamed_key(
-    candidate: &str,
+    candidate: String,
     val: &Value,
-    occupied: &HashSet<String>,
+    occupied: &serde_json::Map<String, Value>,
     existing_schema: &HashMap<String, Arc<Field>>,
     inferred_types: Option<&HashMap<&str, &DataType>>,
     schema_version: SchemaVersion,
 ) -> String {
     let is_available = |name: &str| {
-        if occupied.contains(name) {
+        if occupied.contains_key(name) {
             return false;
         }
         let target_type = existing_schema
@@ -627,8 +627,8 @@ fn disambiguate_renamed_key(
         true
     };
 
-    if is_available(candidate) {
-        return candidate.to_owned();
+    if is_available(&candidate) {
+        return candidate;
     }
 
     let mut suffix_idx: usize = 2;
@@ -641,8 +641,52 @@ fn disambiguate_renamed_key(
     }
 }
 
-/// Renames fields in JSON values according to the provided field mapping.
-/// Used to resolve schema conflicts by renaming fields with conflicting types.
+/// Keep unchanged fields in their original map and append renamed values in
+/// input order. Remove all sources first so a destination can reuse a vacated
+/// name, while retained fields and earlier renames always win collisions.
+fn rename_fields(
+    mut values: Vec<Value>,
+    existing_schema: &HashMap<String, Arc<Field>>,
+    inferred_types: Option<&HashMap<&str, &DataType>>,
+    schema_version: SchemaVersion,
+    candidate_for: impl Fn(&str, &Value) -> Option<String>,
+) -> Vec<Value> {
+    let mut pending = Vec::new();
+    for value in &mut values {
+        let Value::Object(map) = value else { continue };
+        for (index, (key, val)) in map.iter_mut().enumerate() {
+            if let Some(candidate) = candidate_for(key, val) {
+                pending.push((index, candidate, val.take()));
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+
+        // Remove the moved entries in one pass. Matching by position leaves
+        // real null values alone and avoids copying keys into a second set.
+        let mut removed = pending.iter().map(|(index, _, _)| *index).peekable();
+        let mut index = 0;
+        map.retain(|_, _| {
+            let keep = removed.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+        for (_, candidate, val) in pending.drain(..) {
+            let key = disambiguate_renamed_key(
+                candidate,
+                &val,
+                map,
+                existing_schema,
+                inferred_types,
+                schema_version,
+            );
+            map.insert(key, val);
+        }
+    }
+    values
+}
+
 /// Renames conflicting JSON fields to typed sibling columns, but only for
 /// records whose value is incompatible with the existing field type.
 ///
@@ -668,49 +712,16 @@ pub fn rename_conflicting_fields_in_json(
         return values;
     }
 
-    values
-        .into_iter()
-        .map(|value| {
-            if let Value::Object(map) = value {
-                let mut new_map = serde_json::Map::with_capacity(map.len());
-                let mut occupied = HashSet::with_capacity(map.len());
-                let mut pending_renames: Vec<(String, Value)> = Vec::new();
-
-                for (key, val) in map {
-                    if let Some(new_key) = field_mapping.get(&key) {
-                        if existing_schema.get(&key).is_some_and(|field| {
-                            value_compatible_with_type(&val, field.data_type(), schema_version)
-                        }) {
-                            occupied.insert(key.clone());
-                            new_map.insert(key, val);
-                        } else {
-                            pending_renames.push((new_key.clone(), val));
-                        }
-                    } else {
-                        occupied.insert(key.clone());
-                        new_map.insert(key, val);
-                    }
-                }
-
-                for (candidate, val) in pending_renames {
-                    let final_key = disambiguate_renamed_key(
-                        &candidate,
-                        &val,
-                        &occupied,
-                        existing_schema,
-                        None,
-                        schema_version,
-                    );
-                    occupied.insert(final_key.clone());
-                    new_map.insert(final_key, val);
-                }
-
-                Value::Object(new_map)
-            } else {
-                value
-            }
-        })
-        .collect()
+    rename_fields(values, existing_schema, None, schema_version, |key, val| {
+        let candidate = field_mapping.get(key)?;
+        if existing_schema
+            .get(key)
+            .is_some_and(|field| value_compatible_with_type(val, field.data_type(), schema_version))
+        {
+            return None;
+        }
+        Some(candidate.clone())
+    })
 }
 
 /// Per-record fallback when batch-level conflict detection misses a type
@@ -727,13 +738,7 @@ pub fn rename_conflicting_fields_in_json(
 /// `<original>_<value-type-suffix>` so it routes to (or creates) a typed
 /// sibling column instead of crashing the batch.
 ///
-/// This is a no-op (and skips the per-record loop entirely) when:
-///   - the batch has at most one record — for a single record arrow's
-///     inferred type IS the value's type, so `detect_schema_conflicts` has
-///     already handled it, or
-///   - no inferred field shares both name and type with storage — meaning
-///     arrow couldn't have absorbed a mixed-type record into the storage
-///     type, so per-record mismatches are impossible.
+/// Single-record batches are already handled by batch-level conflict detection.
 pub fn rename_per_record_type_mismatches(
     values: Vec<Value>,
     inferred_schema: &Schema,
@@ -756,96 +761,34 @@ pub fn rename_per_record_type_mismatches(
         .map(|f| (f.name().as_str(), f.data_type()))
         .collect();
 
-    values
-        .into_iter()
-        .map(|value| {
-            let Value::Object(map) = value else {
-                return value;
-            };
-            let needs_rename = map.iter().any(|(key, val)| {
-                if val.is_null() {
-                    return false;
-                }
-                let target_type = existing_schema
-                    .get(key)
-                    .map(|f| f.data_type())
-                    .or_else(|| inferred_types.get(key.as_str()).copied());
-                let Some(target_type) = target_type else {
-                    return false;
-                };
-                if (val.is_array() || val.is_object())
-                    && (target_type.is_list()
-                        || matches!(target_type, DataType::Struct(_) | DataType::Map(_, _)))
-                {
-                    return false;
-                }
-                !value_compatible_with_type(val, target_type, schema_version)
-            });
-            if !needs_rename {
-                return Value::Object(map);
+    rename_fields(
+        values,
+        existing_schema,
+        Some(&inferred_types),
+        schema_version,
+        |key, val| {
+            if val.is_null() {
+                return None;
             }
-            let mut new_map = serde_json::Map::with_capacity(map.len());
-            let mut occupied = HashSet::with_capacity(map.len());
-            let mut pending_renames: Vec<(String, Value)> = Vec::new();
-
-            for (key, val) in map {
-                if val.is_null() {
-                    occupied.insert(key.clone());
-                    new_map.insert(key, val);
-                    continue;
-                }
-                // Prefer storage's declared type; fall back to the inferred
-                // type so within-batch mismatches on new fields are caught.
-                let target_type = existing_schema
-                    .get(&key)
-                    .map(|f| f.data_type())
-                    .or_else(|| inferred_types.get(key.as_str()).copied());
-                let Some(target_type) = target_type else {
-                    occupied.insert(key.clone());
-                    new_map.insert(key, val);
-                    continue;
-                };
-                // When the resolved target is a structural arrow type
-                // (list/struct/map), arrow validates conformance at decode
-                // time and value_compatible_with_type can't reliably judge
-                // arrays/objects — skip to avoid spurious renames of valid
-                // nested values. Scalars still flow through the check, so
-                // an array landing on e.g. a Utf8 column is still routed
-                // to a typed sibling rather than crashing decode.
-                if (val.is_array() || val.is_object())
-                    && (target_type.is_list()
-                        || matches!(target_type, DataType::Struct(_) | DataType::Map(_, _)))
-                {
-                    occupied.insert(key.clone());
-                    new_map.insert(key, val);
-                    continue;
-                }
-                if value_compatible_with_type(&val, target_type, schema_version) {
-                    occupied.insert(key.clone());
-                    new_map.insert(key, val);
-                    continue;
-                }
-                let suffix = get_datatype_suffix(&datatype_for_value(&val));
-                let candidate = format!("{key}_{suffix}");
-                pending_renames.push((candidate, val));
+            let target_type = existing_schema
+                .get(key)
+                .map(|f| f.data_type())
+                .or_else(|| inferred_types.get(key).copied())?;
+            // Arrow checks nested values against structural types at decode time.
+            // Arrays and objects targeting scalar columns still need a sibling.
+            if (val.is_array() || val.is_object())
+                && (target_type.is_list()
+                    || matches!(target_type, DataType::Struct(_) | DataType::Map(_, _)))
+            {
+                return None;
             }
-
-            for (candidate, val) in pending_renames {
-                let final_key = disambiguate_renamed_key(
-                    &candidate,
-                    &val,
-                    &occupied,
-                    existing_schema,
-                    Some(&inferred_types),
-                    schema_version,
-                );
-                occupied.insert(final_key.clone());
-                new_map.insert(final_key, val);
+            if value_compatible_with_type(val, target_type, schema_version) {
+                return None;
             }
-
-            Value::Object(new_map)
-        })
-        .collect()
+            let suffix = get_datatype_suffix(&datatype_for_value(val));
+            Some(format!("{key}_{suffix}"))
+        },
+    )
 }
 
 /// Best-effort mapping from a JSON value to its arrow DataType. Used only to
@@ -1828,6 +1771,48 @@ mod tests {
         );
 
         assert!(Arc::ptr_eq(&updated, &inferred));
+    }
+
+    #[test]
+    fn renames_reuse_vacated_keys_and_keep_original_order() {
+        let mapping = HashMap::from([
+            ("x".to_owned(), "y".to_owned()),
+            ("y".to_owned(), "z".to_owned()),
+            ("w".to_owned(), "y".to_owned()),
+        ]);
+        let rows = vec![
+            json!({"a": 0, "x": 1, "y": 2, "w": 3, "z": 4, "b": 5}),
+            json!({"x": 6}),
+            Value::Null,
+        ];
+        let renamed =
+            rename_conflicting_fields_in_json(rows, &mapping, &HashMap::new(), SchemaVersion::V1);
+        assert_eq!(
+            serde_json::to_string(&renamed).unwrap(),
+            r#"[{"a":0,"z":4,"b":5,"y":1,"z_2":2,"y_2":3},{"y":6},null]"#,
+        );
+    }
+
+    #[test]
+    fn sparse_conflicts_do_not_copy_wide_records() {
+        let mut row = serde_json::Map::new();
+        for i in 0..256 {
+            row.insert(format!("unaffected_field_{i}"), json!(i));
+        }
+        row.insert("level".into(), json!(30));
+        let mut rows = vec![Value::Object(row); 32];
+        rows.last_mut().unwrap()["level"] = json!("info");
+        let mapping = HashMap::from([("level".to_owned(), "level_utf8".to_owned())]);
+        let storage = HashMap::from([(
+            "level".to_owned(),
+            Arc::new(Field::new("level", DataType::Int64, true)),
+        )]);
+        let (renamed, allocated) = parseable_test_util::measure(|| {
+            rename_conflicting_fields_in_json(rows, &mapping, &storage, SchemaVersion::V1)
+        });
+        assert_eq!(renamed.first().unwrap()["level"], 30);
+        assert_eq!(renamed.last().unwrap()["level_utf8"], "info");
+        assert!(allocated.peak <= 4096, "alloc regression: {allocated:?}");
     }
 
     #[test]

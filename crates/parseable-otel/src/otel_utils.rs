@@ -21,6 +21,7 @@ use opentelemetry_proto::tonic::common::v1::{
     AnyValue, ArrayValue, KeyValue, KeyValueList, any_value::Value as OtelValue,
 };
 use serde::de::DeserializeOwned;
+use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 
 /// Deserializes an OTLP/JSON payload and optionally retries after restoring
@@ -129,9 +130,8 @@ fn insert_json_double(map: &mut Map<String, Value>, key: &str, double_val: f64) 
 }
 
 fn insert_json_array(map: &mut Map<String, Value>, key: &str, array_val: &ArrayValue) {
-    let json_array_value = collect_json_from_array_value(array_val);
     // Convert the array to a JSON string
-    let json_array_string = match serde_json::to_string(&json_array_value) {
+    let json_array_string = match serde_json::to_string(&ArrayJson(array_val)) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("failed to serialise array value: {e}");
@@ -174,44 +174,33 @@ fn insert_json_from_value(map: &mut Map<String, Value>, key: &str, value: OtelVa
     }
 }
 
-/// Recursively converts an ArrayValue into a JSON Value
-/// This handles nested array values and key-value lists by recursively
-/// converting them to JSON
-fn collect_json_from_array_value(array_value: &ArrayValue) -> Value {
-    // Sized by the values that will be pushed, as `attribute_capacity` does for maps
-    let mut json_array = Vec::with_capacity(
-        array_value
-            .values
-            .iter()
-            .filter(|value| value.value.is_some())
-            .take(ATTRIBUTE_CAPACITY_HINT_MAX)
-            .count(),
-    );
-    for value in &array_value.values {
-        if let Some(val) = &value.value {
-            match val {
-                OtelValue::StringValue(s) => json_array.push(Value::String(s.clone())),
-                OtelValue::BoolValue(b) => json_array.push(Value::Bool(*b)),
-                OtelValue::IntValue(i) => {
-                    json_array.push(Value::Number(serde_json::Number::from(*i)))
-                }
+/// Serializes an `ArrayValue` as a JSON array straight from the decoded message:
+/// the text is all that is kept, and a tree of `Value`s built for it would take
+/// several times the memory of the text. Values without a JSON form (unset,
+/// non-finite doubles, string indices) are left out.
+///
+/// Key-value lists are still collected into a map, one element at a time: a
+/// repeated key keeps its first position and its last value, and the fields of a
+/// nested list are merged into its parent.
+struct ArrayJson<'a>(&'a ArrayValue);
+
+impl Serialize for ArrayJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        for value in self.0.values.iter().filter_map(|any| any.value.as_ref()) {
+            match value {
+                OtelValue::StringValue(s) => seq.serialize_element(s)?,
+                OtelValue::BoolValue(b) => seq.serialize_element(b)?,
+                OtelValue::IntValue(i) => seq.serialize_element(i)?,
                 OtelValue::DoubleValue(d) => {
                     if let Some(n) = serde_json::Number::from_f64(*d) {
-                        json_array.push(Value::Number(n));
+                        seq.serialize_element(&n)?;
                     }
                 }
-                OtelValue::BytesValue(b) => {
-                    json_array.push(Value::String(String::from_utf8_lossy(b).to_string()));
-                }
-                OtelValue::ArrayValue(arr) => {
-                    // Recursively collect JSON from nested array values
-                    let nested_json = collect_json_from_array_value(arr);
-                    json_array.push(nested_json);
-                }
+                OtelValue::BytesValue(b) => seq.serialize_element(&String::from_utf8_lossy(b))?,
+                OtelValue::ArrayValue(array) => seq.serialize_element(&ArrayJson(array))?,
                 OtelValue::KvlistValue(kv_list) => {
-                    // Recursively collect JSON from nested key-value lists
-                    let nested_json = collect_json_from_key_value_list(kv_list);
-                    json_array.push(Value::Object(nested_json));
+                    seq.serialize_element(&collect_json_from_key_value_list(kv_list))?;
                 }
                 OtelValue::StringValueStrindex(str_index) => {
                     tracing::warn!(
@@ -220,8 +209,8 @@ fn collect_json_from_array_value(array_value: &ArrayValue) -> Value {
                 }
             }
         }
+        seq.end()
     }
-    Value::Array(json_array)
 }
 
 /// Recursively converts an OpenTelemetry KeyValueList into a JSON Map
@@ -573,6 +562,79 @@ mod tests {
                 "timestamp for {ns} ns differs"
             );
         }
+    }
+
+    fn any(value: OtelValue) -> AnyValue {
+        AnyValue { value: Some(value) }
+    }
+
+    fn array_attribute(values: Vec<AnyValue>) -> Vec<KeyValue> {
+        vec![KeyValue {
+            key: "array".to_string(),
+            value: Some(any(OtelValue::ArrayValue(ArrayValue { values }))),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn array_attribute_text_covers_every_value_kind() {
+        let entry = |key: &str, value| KeyValue {
+            key: key.to_string(),
+            value: Some(any(value)),
+            ..Default::default()
+        };
+        let array = |values| OtelValue::ArrayValue(ArrayValue { values });
+        let list = |values| OtelValue::KvlistValue(KeyValueList { values });
+        let attributes = array_attribute(vec![
+            any(OtelValue::StringValue("q\"\n\u{e9}".to_string())),
+            any(OtelValue::BoolValue(true)),
+            any(OtelValue::IntValue(i64::MIN)),
+            any(OtelValue::DoubleValue(1.0)),
+            any(OtelValue::DoubleValue(-0.0)),
+            any(OtelValue::DoubleValue(f64::NAN)),
+            any(OtelValue::DoubleValue(f64::INFINITY)),
+            AnyValue { value: None },
+            any(OtelValue::StringValueStrindex(3)),
+            any(OtelValue::BytesValue(vec![b'a', 0xff])),
+            any(array(vec![])),
+            any(array(vec![any(OtelValue::IntValue(1)), any(array(vec![]))])),
+            any(list(vec![
+                entry("a", OtelValue::IntValue(1)),
+                entry("b", OtelValue::BoolValue(false)),
+                entry("a", OtelValue::IntValue(2)),
+                entry(
+                    "nested",
+                    list(vec![entry("c", OtelValue::DoubleValue(0.5))]),
+                ),
+                entry("d", array(vec![any(OtelValue::IntValue(7))])),
+            ])),
+        ]);
+        let expected = concat!(
+            r#"["q\"\n"#,
+            "\u{e9}",
+            r#"",true,-9223372036854775808,1.0,-0.0,"a"#,
+            "\u{fffd}",
+            r#"",[],[1,[]],{"a":"2","b":false,"c":0.5,"d":"[7]"}]"#,
+        );
+        assert_eq!(flatten_attributes(&attributes)["array"], expected);
+        assert_eq!(flatten_attributes(&array_attribute(vec![]))["array"], "[]");
+    }
+
+    /// An array attribute takes the memory of its JSON text, not of a tree of
+    /// `Value`s for it, which is over ten times as much for small numbers
+    #[test]
+    fn array_attribute_allocates_only_its_text() {
+        let attributes =
+            array_attribute((0..50_000).map(|i| any(OtelValue::IntValue(i))).collect());
+        let (map, allocated) = parseable_test_util::measure(|| flatten_attributes(&attributes));
+        let text = map["array"].as_str().unwrap();
+        assert!(text.starts_with("[0,1,2,") && text.ends_with(",49999]"));
+        // The text grows by doubling, and a reallocation holds both blocks
+        let bound = 3 * text.len() + 4096;
+        assert!(
+            allocated.peak <= bound,
+            "alloc regression: {allocated:?}, bound {bound}"
+        );
     }
 
     fn logs_with_omitted_empty_collection_values() -> Value {
