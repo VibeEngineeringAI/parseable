@@ -2600,6 +2600,131 @@ mod tests {
     }
 
     #[test]
+    fn bloodcracker_worker_targets_stay_local_to_each_resource() {
+        use crate::protobuf_stream::{Signal, flatten_request, max_record_bytes};
+        use crate::sink::{ChunkLimits, MetricChunkRow, test_fixtures::metric_chunks};
+        use parseable_json::flatten::{FlattenBudget, FlattenLimits};
+        use prost::Message;
+
+        let scope = |name: &str, pool: &str, time: u64, shadow: bool| {
+            let mut labels = vec![string_attribute("worker_id", "alpha")];
+            if shadow {
+                labels.push(string_attribute("instance", "point"));
+            }
+            let mut gauge = gauge_metric("worker_rate", time, labels);
+            let Some(metric::Data::Gauge(data)) = &mut gauge.data else {
+                unreachable!()
+            };
+            data.data_points[0].start_time_unix_nano = 1;
+            ScopeMetrics {
+                scope: Some(InstrumentationScope {
+                    name: name.into(),
+                    attributes: vec![
+                        string_attribute("pool", pool),
+                        string_attribute("job", "scope"),
+                    ],
+                    ..Default::default()
+                }),
+                metrics: vec![gauge],
+                ..Default::default()
+            }
+        };
+        let resource = |id: &str, scope_metrics| ResourceMetrics {
+            resource: Some(Resource {
+                attributes: vec![
+                    string_attribute(SERVICE_NAME_ATTRIBUTE, "bloodcracker"),
+                    string_attribute(SERVICE_INSTANCE_ID_ATTRIBUTE, id),
+                ],
+                ..Default::default()
+            }),
+            scope_metrics,
+            ..Default::default()
+        };
+        let request = ExportMetricsServiceRequest {
+            resource_metrics: vec![
+                resource(
+                    "east",
+                    vec![
+                        scope("old", "cpu", 9_000_000_007, true),
+                        scope("new", "cpu", 9_000_000_006, false),
+                        scope("new", "gpu", 8_000_000_000, false),
+                    ],
+                ),
+                resource("empty", vec![]),
+                resource("west", vec![scope("new", "cpu", 2_000_000_000, false)]),
+            ],
+        };
+        let body = bytes::Bytes::from(request.encode_to_vec());
+        let mut rows = Vec::new();
+        flatten_request(
+            &body,
+            Signal::Metrics,
+            max_record_bytes(body.len()),
+            &mut FlattenBudget::new(FlattenLimits::DEFAULT),
+            false,
+            &mut rows,
+        )
+        .unwrap();
+        let (parts, staged) = metric_chunks(
+            &request.resource_metrics,
+            false,
+            ChunkLimits {
+                rows: 2,
+                bytes: usize::MAX,
+            },
+        );
+        assert_eq!(
+            (staged.points, staged.records, staged.rows, staged.chunks),
+            (4, 4, 6, 3)
+        );
+        // The first point collides with the resource instance and falls back to JSON.
+        assert!(matches!(
+            parts[0].0.as_slice(),
+            [MetricChunkRow::Json(_), MetricChunkRow::Columnar(_)]
+        ));
+        let replay: Vec<_> = parts
+            .into_iter()
+            .flat_map(|(part, _)| part)
+            .map(MetricChunkRow::into_json)
+            .collect();
+        assert_eq!(rows, replay);
+        let [old, new, gpu, east, west, target] = rows.as_slice() else {
+            panic!("expected four worker points and two targets");
+        };
+        for row in &rows {
+            assert_eq!(row["job"], "bloodcracker");
+            assert_eq!(
+                row[SERIES_HASH_COLUMN].as_u64(),
+                Some(compute_series_hash(row.as_object().unwrap()))
+            );
+        }
+        for row in [old, new, gpu, west] {
+            assert_eq!(row["worker_id"], "alpha");
+            assert_eq!(row["metric_name"], "worker_rate");
+        }
+        assert_eq!(east["time_unix_nano"], "1970-01-01T00:00:09.000000007Z");
+        assert_eq!(target["time_unix_nano"], "1970-01-01T00:00:02.000000000Z");
+        assert_eq!(old["scope_name"], "old");
+        assert_eq!(new["scope_name"], "new");
+        assert_eq!(old["instance"], "east");
+        assert_eq!(west["instance"], "west");
+        assert_eq!(new["pool"], "cpu");
+        assert_eq!(gpu["pool"], "gpu");
+        assert_eq!(old[SERIES_HASH_COLUMN], new[SERIES_HASH_COLUMN]);
+        assert_ne!(new[SERIES_HASH_COLUMN], gpu[SERIES_HASH_COLUMN]);
+        assert_ne!(new[SERIES_HASH_COLUMN], west[SERIES_HASH_COLUMN]);
+        for (info, point, id) in [(east, old, "east"), (target, west, "west")] {
+            assert_eq!(info["metric_name"], "target_info");
+            assert_eq!(info["instance"], id);
+            assert_eq!(info["time_unix_nano"], point["time_unix_nano"]);
+            for field in ["worker_id", "pool", "scope_name"] {
+                assert!(info.get(field).is_none(), "{field} leaked into target_info");
+            }
+        }
+        assert_ne!(east[SERIES_HASH_COLUMN], target[SERIES_HASH_COLUMN]);
+    }
+
+    #[test]
     fn prometheus_identity_and_target_info_are_added_at_ingest() {
         let message = MetricsData {
             resource_metrics: vec![ResourceMetrics {
@@ -2979,6 +3104,127 @@ mod tests {
             trace_id: trace_id.to_vec(),
             value: Some(ExemplarValue::AsDouble(value)),
         }
+    }
+
+    #[test]
+    fn bloodcracker_worker_counter_preserves_integer_and_exemplar_boundaries() {
+        use crate::protobuf_stream::{Signal, flatten_request, max_record_bytes};
+        use crate::sink::{ChunkLimits, MetricChunkRow, test_fixtures::metric_chunks};
+        use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
+        use parseable_json::flatten::{FlattenBudget, FlattenLimits};
+        use prost::Message;
+
+        // Both odd values would be rounded by an intermediate f64 conversion.
+        let big = (1_i64 << 53) + 1;
+        let samples = [
+            ("alpha", 2, Some(big), None),
+            ("beta", 2, Some(0), Some("alpha")),
+            ("alpha", 3, None, None),
+            ("alpha", 4, Some(big + 2), Some("beta")),
+            ("beta", 4, Some(1), None),
+        ];
+        let data_points = samples
+            .iter()
+            .map(|&(worker, time, value, filtered)| {
+                let mut exemplars = Vec::new();
+                if value.is_some() {
+                    let mut ex = make_exemplar(&[1; 8], &[2; 16], time, 0.25);
+                    if let Some(id) = filtered {
+                        ex.filtered_attributes
+                            .push(string_attribute("worker_id", id));
+                    }
+                    exemplars.push(ex);
+                }
+                NumberDataPoint {
+                    attributes: vec![string_attribute("worker_id", worker)],
+                    start_time_unix_nano: 1,
+                    time_unix_nano: time,
+                    value: value.map(NumberDataPointValue::AsInt),
+                    flags: u32::from(value.is_none()),
+                    exemplars,
+                }
+            })
+            .collect();
+        let metric = Metric {
+            name: "worker_attempts".into(),
+            data: Some(metric::Data::Sum(Sum {
+                data_points,
+                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                is_monotonic: true,
+            })),
+            ..Default::default()
+        };
+        let request = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![metric],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let body = bytes::Bytes::from(request.encode_to_vec());
+        let mut rows = Vec::new();
+        flatten_request(
+            &body,
+            Signal::Metrics,
+            max_record_bytes(body.len()),
+            &mut FlattenBudget::new(FlattenLimits::DEFAULT),
+            false,
+            &mut rows,
+        )
+        .unwrap();
+        let (parts, staged) = metric_chunks(
+            &request.resource_metrics,
+            false,
+            ChunkLimits {
+                rows: 2,
+                bytes: usize::MAX,
+            },
+        );
+        assert_eq!(
+            (staged.records, staged.points, staged.rows, staged.chunks),
+            (1, 5, 5, 3)
+        );
+        let points: Vec<_> = parts.into_iter().flat_map(|(part, _)| part).collect();
+        use MetricChunkRow::{Columnar, Json};
+        assert!(matches!(
+            points.as_slice(),
+            [Columnar(_), Json(_), Columnar(_), Json(_), Columnar(_)]
+        ));
+        let replay: Vec<_> = points.into_iter().map(MetricChunkRow::into_json).collect();
+        assert_eq!(rows, replay);
+        assert_eq!(rows.len(), samples.len());
+        let mut series = std::collections::BTreeMap::new();
+        for (row, (worker, time, value, filtered)) in rows.iter().zip(samples) {
+            assert_eq!(row["worker_id"], worker);
+            assert_eq!(row["metric_type"], "sum");
+            assert_eq!(row["is_monotonic"], true);
+            assert_eq!(
+                row["time_unix_nano"],
+                format!("1970-01-01T00:00:00.{time:09}Z")
+            );
+            assert_eq!(row["data_point_flags"], u32::from(value.is_none()));
+            if let Some(n) = value {
+                assert_eq!(row["data_point_value"].as_i64(), Some(n));
+                let [ex] = row["exemplars"].as_array().unwrap().as_slice() else {
+                    panic!("expected one nested exemplar");
+                };
+                assert_eq!(ex["exemplar_value"], 0.25);
+                assert_eq!(ex.get("worker_id").map(|v| v.as_str().unwrap()), filtered);
+            } else {
+                assert!(row.get("data_point_value").is_none());
+                assert!(row.get("exemplars").is_none());
+                assert_eq!(
+                    row["data_point_flags_description"],
+                    "NO_RECORDED_VALUE_MASK"
+                );
+            }
+            let hash = row[SERIES_HASH_COLUMN].as_u64().unwrap();
+            assert_eq!(hash, compute_series_hash(row.as_object().unwrap()));
+            assert_eq!(*series.entry(worker).or_insert(hash), hash);
+        }
+        assert_ne!(series["alpha"], series["beta"]);
     }
 
     #[test]
