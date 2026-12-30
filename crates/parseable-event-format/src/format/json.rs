@@ -915,9 +915,8 @@ impl Event {
     /// Build staging groups without consuming the input. Failed conversion is
     /// replayed sequentially against the same schema, before any side effects.
     ///
-    /// Records with a new field are converted one by one. None of them can tell
-    /// what the others have in it, so a new column named like a time is text until
-    /// `type_new_time_columns` sees all of them.
+    /// Records with a new field are converted one by one, and given their final
+    /// types and custom fields together, see `NewTimeColumns`.
     #[allow(clippy::too_many_arguments)]
     pub fn partitioned_events(
         records: Vec<(Value, u64)>,
@@ -934,6 +933,13 @@ impl Event {
         infer_timestamp: bool,
         batch: bool,
     ) -> Result<PartitionedEvents, anyhow::Error> {
+        let new_times = NewTimeColumns::new(
+            storage_schema,
+            p_custom_fields,
+            schema_version,
+            infer_timestamp,
+        );
+        let p_custom_fields = new_times.custom_fields();
         let convert = |json, origin_size| {
             Self::new(json, p_timestamp).into_event(
                 stream_name.to_owned(),
@@ -951,14 +957,7 @@ impl Event {
             )
         };
         let typed = |mut events: PartitionedEvents| {
-            if infer_timestamp {
-                type_new_time_columns(
-                    &mut events.events,
-                    storage_schema,
-                    schema_version,
-                    p_custom_fields,
-                )?;
-            }
+            new_times.apply(&mut events.events)?;
             Ok(events)
         };
         let per_record = |records: Vec<(Value, u64)>, parallel: bool| {
@@ -1256,55 +1255,122 @@ impl EventFormat for Event {
     }
 }
 
-/// Gives the new columns named like a time in `events`, the records of one request that were
-/// converted without `infer_timestamp`, the type that they get when the records are converted
-/// together: a timestamp if all the text in all the events is one, see `TimeTexts`. Decided event
-/// by event, the types would differ, and the schemas could not be merged.
+/// Gives the new columns of a request to a partitioned dataset one type. Its records with a new
+/// field are converted one by one, so none of them can tell what the others have in it. They are
+/// converted without `infer_timestamp` and with `custom_fields`, and then `apply` makes the new
+/// columns named like a time timestamps if all their text is one, see `TimeTexts`.
 ///
-/// Events that brought no new field are only read if another one did.
-pub fn type_new_time_columns(
-    events: &mut [super::Event],
-    storage_schema: &HashMap<String, Arc<Field>>,
-    schema_version: SchemaVersion,
-    p_custom_fields: &HashMap<String, String>,
-) -> Result<(), anyhow::Error> {
-    if schema_version != SchemaVersion::V1 {
-        return Ok(());
-    }
-    let mut seen = rustc_hash::FxHashSet::default();
-    let mut times: Vec<String> = Vec::new();
-    for event in events.iter().filter(|event| event.is_first_event) {
-        for field in event.rb.schema_ref().fields() {
-            let name = field.name().as_str();
-            if field.data_type() == &DataType::Utf8
-                && seen.insert(name)
-                && !storage_schema.contains_key(name)
-                && super::is_time_field_name(name)
-            {
-                times.push(name.to_owned());
-            }
+/// Only the values of the records can make a column a timestamp. A custom field, from a request
+/// header, fills its column where the records have no value, and must be a time there for the
+/// column to be one. Its text cannot be told from that of a record afterwards. So if the request
+/// has a custom field that is a new column named like a time, the records are converted without
+/// custom fields, and `apply` adds them once the values of the records are known.
+pub struct NewTimeColumns<'a> {
+    storage_schema: &'a HashMap<String, Arc<Field>>,
+    p_custom_fields: &'a HashMap<String, String>,
+    enabled: bool,
+    // Holds nothing: what the records get if the custom fields are added by `apply`
+    later: Option<HashMap<String, String>>,
+}
+
+impl<'a> NewTimeColumns<'a> {
+    pub fn new(
+        storage_schema: &'a HashMap<String, Arc<Field>>,
+        p_custom_fields: &'a HashMap<String, String>,
+        schema_version: SchemaVersion,
+        infer_timestamp: bool,
+    ) -> Self {
+        let enabled = schema_version == SchemaVersion::V1 && infer_timestamp;
+        let later = enabled
+            && p_custom_fields
+                .keys()
+                .any(|name| !storage_schema.contains_key(name) && super::is_time_field_name(name));
+        Self {
+            storage_schema,
+            p_custom_fields,
+            enabled,
+            later: later.then(HashMap::new),
         }
     }
-    times.retain(|name| {
+
+    /// The custom fields to convert the records with
+    pub fn custom_fields(&self) -> &HashMap<String, String> {
+        self.later.as_ref().unwrap_or(self.p_custom_fields)
+    }
+
+    /// Finishes `events`, all the records of the request. Events that brought no new field are
+    /// only read if another one did.
+    pub fn apply(&self, events: &mut [super::Event]) -> Result<(), anyhow::Error> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let times = self.time_columns(events);
+        if self.later.is_some() {
+            for event in events.iter_mut() {
+                event.rb = crate::arrow::add_custom_fields(
+                    &event.rb,
+                    self.p_custom_fields,
+                    self.storage_schema,
+                )?;
+                crate::arrow::count_custom_fields_not_applied(
+                    &event.rb,
+                    self.p_custom_fields,
+                    &event.stream_name,
+                    &event.tenant_id,
+                );
+            }
+        }
+        make_timestamps(events, &times)
+    }
+
+    /// The new text columns of `events` that are timestamps. Those named like a time have only
+    /// values of records in them yet.
+    fn time_columns(&self, events: &[super::Event]) -> Vec<String> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut times = Vec::new();
+        for event in events.iter().filter(|event| event.is_first_event) {
+            for field in event.rb.schema_ref().fields() {
+                let name = field.name().as_str();
+                if field.data_type() == &DataType::Utf8
+                    && seen.insert(name)
+                    && !self.storage_schema.contains_key(name)
+                    && super::is_time_field_name(name)
+                    && self.is_timestamp(events, name)
+                {
+                    times.push(name.to_owned());
+                }
+            }
+        }
+        times
+    }
+
+    fn is_timestamp(&self, events: &[super::Event], name: &str) -> bool {
         let mut texts = super::TimeTexts::default();
-        // The value of a request header is text, whatever it looks like. The column has more
-        // than that only if the records have a field of the same name.
-        let header = p_custom_fields.get(name);
-        let mut from_records = header.is_none();
-        for event in events.iter() {
-            let column = event.rb.column_by_name(name);
+        let mut missing = false;
+        for event in events {
+            let Some(column) = event.rb.column_by_name(name) else {
+                missing = true;
+                continue;
+            };
             for text in column
-                .and_then(|c| c.as_string_opt::<i32>())
+                .as_string_opt::<i32>()
                 .into_iter()
                 .flatten()
                 .flatten()
             {
                 texts.add(text);
-                from_records |= header.is_some_and(|header| header != text);
+            }
+            if texts.any_other {
+                return false;
             }
         }
-        from_records && texts.is_timestamp()
-    });
+        let header = self.p_custom_fields.get(name).filter(|_| missing);
+        texts.any_time && header.is_none_or(|header| super::is_arrow_timestamp(header))
+    }
+}
+
+/// Decodes the text columns `times` of `events`, whose every text is a time
+fn make_timestamps(events: &mut [super::Event], times: &[String]) -> Result<(), anyhow::Error> {
     if times.is_empty() {
         return Ok(());
     }
@@ -1634,7 +1700,7 @@ fn collect_keys<'a>(values: impl Iterator<Item = &'a Value>) -> Result<Vec<&'a s
 
 /// Renames JSON keys to match the schema transformation using normalize_field_name.
 /// Returns an error if renaming would cause a key collision.
-fn rename_json_keys(values: Vec<Value>) -> Result<Vec<Value>, anyhow::Error> {
+pub fn rename_json_keys(values: Vec<Value>) -> Result<Vec<Value>, anyhow::Error> {
     values
         .into_iter()
         .map(|value| {
@@ -5116,53 +5182,253 @@ mod column_type_tests {
         }
     }
 
-    /// The value of a request header is text, also if it is a time. A field of the records with
-    /// the name of the header goes before it, and gets its type from all the values.
-    #[test]
-    fn a_header_with_the_name_of_a_new_time_column_keeps_its_type() {
-        const HEADER: &str = "2026-01-02T00:00:00";
-        let region = "region".to_owned();
-        for (value, expected) in [
-            (None, DataType::Utf8),
-            (Some(TIME), MS),
-            (Some("-"), DataType::Utf8),
-        ] {
-            let mut records = vec![
-                (json!({"region": "a"}), 1),
-                (json!({"region": "b", "added": 1}), 1),
-            ];
-            if let Some(value) = value {
-                records.push((json!({"region": "b", "seen_at_time": value}), 1));
-            }
-            let events = Event::partitioned_events(
-                records,
-                Utc::now(),
-                "test",
-                &stored_fields([("region", DataType::Utf8)]),
-                false,
-                Some(&region),
-                None,
-                SchemaVersion::V1,
-                &HashMap::from([("seen_at_time".to_owned(), HEADER.to_owned())]),
-                TelemetryType::Logs,
-                &None,
-                true,
-                true,
-            )
-            .unwrap();
-            let read: Vec<_> = events
+    /// Partitions `records` by `region`, batched or not, and returns the type of `column` and its
+    /// cells in the order of the records
+    fn partitioned_column(
+        stored: &HashMap<String, Arc<Field>>,
+        static_schema: bool,
+        records: &Value,
+        headers: &HashMap<String, String>,
+        column: &str,
+        batch: bool,
+    ) -> anyhow::Result<(DataType, Vec<String>)> {
+        let events = Event::partitioned_events(
+            records
+                .as_array()
+                .unwrap()
                 .iter()
-                .flat_map(|event| {
-                    let column = event.rb.column_by_name("seen_at_time").unwrap();
-                    assert_eq!(column.data_type(), &expected);
-                    cells(&event.rb, "seen_at_time")
-                })
+                .map(|record| (record.clone(), 1))
+                .collect(),
+            Utc::now(),
+            "test",
+            stored,
+            static_schema,
+            Some(&"region".to_owned()),
+            None,
+            SchemaVersion::V1,
+            headers,
+            TelemetryType::Logs,
+            &None,
+            true,
+            batch,
+        )?;
+        let mut types = HashSet::new();
+        let mut cells_read = Vec::new();
+        for event in events.ordered_rows() {
+            let found = event.rb.column_by_name(column);
+            types.extend(found.map(|found| found.data_type().clone()));
+            cells_read.push(found.map_or_else(String::new, |_| cells(&event.rb, column).remove(0)));
+        }
+        anyhow::ensure!(types.len() == 1, "more than one type: {types:?}");
+        Ok((types.into_iter().next().unwrap(), cells_read))
+    }
+
+    /// A request header fills its column where a record has no value. Only the values of records
+    /// can make a new column a timestamp, and it stays one only if the header is one too, where
+    /// it fills something.
+    #[test]
+    fn a_header_does_not_decide_that_a_new_time_column_is_a_timestamp() {
+        const DAY: &str = "2024-01-01";
+        const MIDNIGHT: &str = "2024-01-01T00:00:00";
+        let (time, read) = (json!(TIME), &TIME[..TIME.len() - 1]);
+        let field = |region: &str, value: Option<Value>| {
+            let mut record = json!({"region": region});
+            if let Some(value) = value {
+                record["seen_ts"] = value;
+            }
+            record
+        };
+        let mut wrong = Vec::new();
+        for (header, values, expected, column) in [
+            // The same text in the header and in a record
+            (TIME, vec![Some(time.clone())], MS, vec![read]),
+            (TIME, vec![Some(time.clone()), None], MS, vec![read, read]),
+            // The header fills the rest, also where the value is null
+            (
+                TIME,
+                vec![Some(json!(DAY)), None],
+                DataType::Utf8,
+                vec![DAY, TIME],
+            ),
+            (
+                TIME,
+                vec![None, Some(json!(DAY))],
+                DataType::Utf8,
+                vec![TIME, DAY],
+            ),
+            (
+                TIME,
+                vec![Some(Value::Null), None],
+                DataType::Utf8,
+                vec![TIME, TIME],
+            ),
+            (
+                DAY,
+                vec![Some(time.clone()), Some(Value::Null)],
+                MS,
+                vec![read, MIDNIGHT],
+            ),
+            (
+                "-",
+                vec![Some(time.clone()), None],
+                DataType::Utf8,
+                vec![TIME, "-"],
+            ),
+            (
+                "-",
+                vec![None, Some(time.clone())],
+                DataType::Utf8,
+                vec!["-", TIME],
+            ),
+            // It fills nothing
+            (
+                "-",
+                vec![Some(time.clone()), Some(json!(DAY))],
+                MS,
+                vec![read, MIDNIGHT],
+            ),
+            // No record has the field
+            (TIME, vec![None, None], DataType::Utf8, vec![TIME, TIME]),
+        ] {
+            let records: Vec<_> = values
+                .iter()
+                .zip(["a", "b"])
+                .map(|(value, region)| field(region, value.clone()))
                 .collect();
-            let value = value.map(|value| value.trim_end_matches('Z'));
-            assert_eq!(
-                read,
-                [HEADER, HEADER].into_iter().chain(value).collect_vec()
-            );
+            let records = json!(records);
+            let headers = HashMap::from([
+                ("seen_ts".to_owned(), header.to_owned()),
+                ("team".to_owned(), "x".to_owned()),
+            ]);
+            for stored in [HashMap::new(), stored_fields([("region", DataType::Utf8)])] {
+                for batch in [true, false] {
+                    let got = |name| {
+                        partitioned_column(&stored, false, &records, &headers, name, batch)
+                            .map_err(|error| error.to_string())
+                    };
+                    let expected = (
+                        expected.clone(),
+                        column.iter().map(|c| c.to_string()).collect(),
+                    );
+                    let found = got("seen_ts");
+                    if found.as_ref() != Ok(&expected) {
+                        wrong.push(format!(
+                            "header {header}, {records}, batch {batch}: {found:?}"
+                        ));
+                    }
+                    assert_eq!(got("team").unwrap().1, vec!["x"; values.len()]);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A header can also have the name that a type conflict gives a field of the records.
+    #[test]
+    fn a_header_with_the_name_of_a_renamed_field_does_not_decide_its_type() {
+        let stored = stored_fields([("region", DataType::Utf8), ("seen_ts", DataType::Float64)]);
+        let headers = HashMap::from([("seen_ts_utf8".to_owned(), TIME.to_owned())]);
+        for (value, expected) in [(TIME, MS), ("2024-01-01", DataType::Utf8)] {
+            let records = json!([{"region": "a", "seen_ts": value}, {"region": "b", "seen_ts": 1}]);
+            for batch in [true, false] {
+                let (ty, _) =
+                    partitioned_column(&stored, false, &records, &headers, "seen_ts_utf8", batch)
+                        .unwrap();
+                assert_eq!(ty, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn partitioned_new_time_columns_take_null_and_missing_values_and_an_at_sign() {
+        for (texts, expected) in [
+            ([TIME, "2024-01-01"], MS),
+            ([TIME, "-"], DataType::Utf8),
+            (["-", TIME], DataType::Utf8),
+        ] {
+            let records = json!([
+                {"region": "a", "@time": null},
+                {"region": "a", "@time": texts[0]},
+                {"region": "b"},
+                {"region": "b", "@time": texts[1]},
+            ]);
+            for batch in [true, false] {
+                let (ty, cells) = partitioned_column(
+                    &HashMap::new(),
+                    false,
+                    &records,
+                    &HashMap::new(),
+                    "_time",
+                    batch,
+                )
+                .unwrap();
+                assert_eq!(ty, expected);
+                assert_eq!([&cells[0], &cells[2]], ["", ""]);
+                if expected == DataType::Utf8 {
+                    assert_eq!([&cells[1], &cells[3]], texts);
+                }
+            }
+        }
+    }
+
+    /// In a static schema there are no new columns: a timestamp stays one, and text that is no
+    /// time is refused.
+    #[test]
+    fn partitioned_static_schemas_keep_their_timestamps() {
+        let stored = stored_fields([("region", DataType::Utf8), ("seen_ts", MS)]);
+        for batch in [true, false] {
+            let column = |texts: [&str; 2]| {
+                let records = json!([
+                    {"region": "a", "seen_ts": texts[0]},
+                    {"region": "b", "seen_ts": texts[1]},
+                ]);
+                partitioned_column(&stored, true, &records, &HashMap::new(), "seen_ts", batch)
+            };
+            let (ty, cells) = column([TIME, "2024-01-01 00:00:00"]).unwrap();
+            assert_eq!(ty, MS);
+            assert_eq!(cells, [&TIME[..TIME.len() - 1], "2024-01-01T00:00:00"]);
+            for texts in [[TIME, "-"], ["-", TIME]] {
+                let error = column(texts).unwrap_err().to_string();
+                assert!(error.contains("as Timestamp(ms)"), "{error}");
+            }
+            let new = json!([{"region": "a", "seen_ts": TIME, "other_ts": TIME}]);
+            let error = partitioned_column(&stored, true, &new, &HashMap::new(), "other_ts", batch);
+            assert_eq!(error.unwrap_err().to_string(), "Schema mismatch");
+        }
+    }
+
+    /// The column that a dataset is partitioned by can itself be a new one named like a time.
+    /// The partitions are the texts as they were sent, whatever the type.
+    #[test]
+    fn a_new_time_column_can_be_the_custom_partition() {
+        for (texts, expected) in [
+            ([TIME, "2024-01-01"], MS),
+            ([TIME, "-"], DataType::Utf8),
+            (["-", TIME], DataType::Utf8),
+        ] {
+            for batch in [true, false] {
+                let events = Event::partitioned_events(
+                    texts.map(|text| (json!({"day_ts": text}), 1)).to_vec(),
+                    Utc::now(),
+                    "test",
+                    &HashMap::new(),
+                    false,
+                    Some(&"day_ts".to_owned()),
+                    None,
+                    SchemaVersion::V1,
+                    &HashMap::new(),
+                    TelemetryType::Logs,
+                    &None,
+                    true,
+                    batch,
+                )
+                .unwrap();
+                for (event, text) in events.iter().zip(texts) {
+                    let column = event.rb.column_by_name("day_ts").unwrap();
+                    assert_eq!(column.data_type(), &expected);
+                    assert_eq!(event.custom_partition_values["day_ts"], text);
+                }
+            }
         }
     }
 

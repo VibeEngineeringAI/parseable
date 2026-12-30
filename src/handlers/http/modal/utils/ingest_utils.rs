@@ -1378,6 +1378,13 @@ impl<'a> Staging<'a> {
         }
     }
 
+    /// Whether the records of a partitioned stream are batched, whatever the options say
+    #[cfg(test)]
+    pub(crate) fn with_grouped(mut self, grouped: bool) -> Self {
+        self.grouped = grouped;
+        self
+    }
+
     fn push_log_chunk(
         &mut self,
         rows: Vec<LogRow>,
@@ -1765,6 +1772,8 @@ fn stage_json_with_snapshot(
     } else if !grouped {
         // Per-record path for custom-partitioned streams; stay sequential for
         // small/medium batches so concurrent requests don't wake the global Rayon pool.
+        let new_times =
+            json::NewTimeColumns::new(&schema, p_custom_fields, schema_version, infer_timestamp);
         let convert_one = |json| {
             let origin_size = json_value_byte_size(&json);
             (json::Event { json, p_timestamp }).into_event(
@@ -1776,7 +1785,7 @@ fn stage_json_with_snapshot(
                 time_partition.as_ref(),
                 schema_version,
                 StreamType::UserDefined,
-                p_custom_fields,
+                new_times.custom_fields(),
                 telemetry_type,
                 tenant_id,
                 // Decided for all records together, below
@@ -1789,10 +1798,7 @@ fn stage_json_with_snapshot(
             data.into_iter().map(convert_one).collect()
         };
         let mut events = events.map_err(PostError::Invalid)?;
-        if infer_timestamp {
-            json::type_new_time_columns(&mut events, &schema, schema_version, p_custom_fields)
-                .map_err(PostError::Invalid)?;
-        }
+        new_times.apply(&mut events).map_err(PostError::Invalid)?;
         // Check the union of all events' fields against the limit and commit
         // it under one write lock before processing any event. The fields are
         // then reserved, so processing cannot fail on the limit partway through

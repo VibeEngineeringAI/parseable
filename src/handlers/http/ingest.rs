@@ -3832,6 +3832,157 @@ mod ingest_body_tests {
         }
     }
 
+    /// Batched and one by one, the records of a partitioned stream give a new column the same
+    /// type and rows, with and without a header that has its name.
+    #[tokio::test]
+    async fn a_new_time_column_is_typed_alike_batched_and_not() {
+        if !in_deployed_process("a_new_time_column_is_typed_alike_batched_and_not") {
+            return;
+        }
+        use crate::handlers::http::modal::utils::ingest_utils::Staging;
+        use arrow_schema::{DataType, TimeUnit};
+        const TIME: &str = "2026-01-02T03:04:05Z";
+        const DAY: &str = "2024-01-01";
+        let (ms, text) = (
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            DataType::Utf8,
+        );
+        let (time_read, day_read) = ("2026-01-02T03:04:05", "2024-01-01T00:00:00");
+        let mut wrong = Vec::new();
+        for (header, records, expected, cells) in [
+            (
+                None,
+                r#"[{"seen_ts":"TIME"},{"seen_ts":"-"}]"#,
+                &text,
+                vec!["-", TIME],
+            ),
+            (
+                None,
+                r#"[{"seen_ts":"-"},{"seen_ts":"TIME"}]"#,
+                &text,
+                vec!["-", TIME],
+            ),
+            (
+                None,
+                r#"[{"seen_ts":"DAY"},{"seen_ts":"TIME"},{}]"#,
+                &ms,
+                vec![day_read, time_read],
+            ),
+            (Some(TIME), r#"[{"seen_ts":"TIME"}]"#, &ms, vec![time_read]),
+            (
+                Some(TIME),
+                r#"[{"seen_ts":"DAY"},{}]"#,
+                &text,
+                vec![DAY, TIME],
+            ),
+            (
+                Some("-"),
+                r#"[{"seen_ts":"TIME"},{}]"#,
+                &text,
+                vec!["-", TIME],
+            ),
+            (
+                Some("-"),
+                r#"[{"seen_ts":"TIME"},{"seen_ts":"DAY"}]"#,
+                &ms,
+                vec![day_read, time_read],
+            ),
+        ] {
+            let records = records.replace("TIME", TIME).replace("DAY", DAY);
+            let mut records: serde_json::Value = serde_json::from_str(&records).unwrap();
+            for (i, record) in records.as_array_mut().unwrap().iter_mut().enumerate() {
+                record["region"] = serde_json::json!(["a", "b"][i % 2]);
+            }
+            let mut custom = HashMap::from([("team".to_owned(), "x".to_owned())]);
+            custom.extend(header.map(|header| ("seen_ts".to_owned(), header.to_owned())));
+            for grouped in [true, false] {
+                let stream = new_stream_name("typedalike");
+                create_json_stream(&stream).await;
+                let stream_ref = PARSEABLE.get_stream(&stream, &None).unwrap();
+                stream_ref.set_custom_partition(Some(&"region".to_owned()));
+                let stored = Staging::from_stream(stream_ref, &None)
+                    .with_grouped(grouped)
+                    .push(
+                        records.clone(),
+                        &LogSource::Json,
+                        &custom,
+                        None,
+                        TelemetryType::Logs,
+                    )
+                    .map_err(|error| error.to_string())
+                    .map(|()| staged_cells(&stream, "seen_ts"));
+                let expected = (
+                    expected.clone(),
+                    cells.iter().map(|c| c.to_string()).collect(),
+                );
+                if stored.as_ref() != Ok(&expected) {
+                    wrong.push(format!(
+                        "{header:?} {records} grouped {grouped}: {stored:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Detection gives a column the type that ingestion gives it, whatever the order of the
+    /// records, also under a name that is stored with `_` for its `@`.
+    #[tokio::test]
+    async fn detection_types_mixed_time_columns_as_ingestion_does() {
+        if !in_deployed_process("detection_types_mixed_time_columns_as_ingestion_does") {
+            return;
+        }
+        use arrow_schema::{DataType, TimeUnit};
+        const TIME: &str = "2026-01-02T03:04:05Z";
+        let ms = DataType::Timestamp(TimeUnit::Millisecond, None);
+        for (name, stored) in [("seen_ts", "seen_ts"), ("@timestamp", "_timestamp")] {
+            for (texts, expected) in [
+                ([TIME, "2024-01-01 00:00:00"], &ms),
+                (["2024-01-01 00:00:00", TIME], &ms),
+                ([TIME, "-"], &DataType::Utf8),
+                (["-", TIME], &DataType::Utf8),
+            ] {
+                let records =
+                    serde_json::Value::from_iter(texts.map(|text| serde_json::json!({name: text})));
+                let schema = detected(records.clone()).await.unwrap();
+                assert_eq!(schema.fields().len(), 1);
+                assert_eq!(schema.field(0).name(), stored);
+                assert_eq!(schema.field(0).data_type(), expected, "{records}");
+                let (batch, _) =
+                    crate::event::format::json::Event::new(records, chrono::Utc::now())
+                        .into_recordbatch(
+                            &HashMap::new(),
+                            false,
+                            None,
+                            crate::metadata::SchemaVersion::V1,
+                            &HashMap::new(),
+                            true,
+                        )
+                        .unwrap();
+                let ingested = batch.schema();
+                let ingested = ingested.field_with_name(stored).unwrap();
+                assert_eq!(schema.field(0).data_type(), ingested.data_type());
+            }
+        }
+        // Refused by ingestion, too: both would have the same name
+        let error = detected(serde_json::json!([{"@time": TIME, "_time": "-"}]))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Key collision detected"), "{error}");
+    }
+
+    async fn detected(records: serde_json::Value) -> Result<Schema, String> {
+        use actix_web::Responder as _;
+        let request = TestRequest::default().to_http_request();
+        let answer = crate::handlers::http::logstream::detect_schema(web::Json(records))
+            .await
+            .map_err(|error| error.to_string())?
+            .respond_to(&request)
+            .map_into_boxed_body();
+        let body = to_bytes(answer.into_body()).await.unwrap();
+        Ok(serde_json::from_slice(&body).unwrap())
+    }
+
     /// The same for OTLP logs with JSON text as their body
     #[tokio::test]
     async fn a_new_time_column_with_other_text_is_stored_from_otlp_logs() {

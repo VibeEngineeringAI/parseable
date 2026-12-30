@@ -80,23 +80,53 @@ pub fn add_parseable_fields(
     p_custom_fields: &HashMap<String, String>,
     stream_schema: &HashMap<String, Arc<Field>>,
 ) -> Result<RecordBatch, ArrowError> {
-    // Add custom fields in sorted order
-    let mut sorted_keys: Vec<&String> = p_custom_fields.keys().collect();
-    sorted_keys.sort();
-
     let schema = rb.schema();
     let row_count = rb.num_rows();
 
-    let mut fields = Vec::with_capacity(1 + schema.fields().len() + sorted_keys.len());
+    let mut fields = Vec::with_capacity(1 + schema.fields().len() + p_custom_fields.len());
     fields.push(Arc::new(Field::new(
         DEFAULT_TIMESTAMP_KEY,
         DataType::Timestamp(TimeUnit::Millisecond, None),
         true,
     )));
     fields.extend(schema.fields().iter().cloned());
-    let mut columns = Vec::with_capacity(1 + rb.num_columns() + sorted_keys.len());
+    let mut columns = Vec::with_capacity(1 + rb.num_columns() + p_custom_fields.len());
     columns.push(Arc::new(get_timestamp_array(p_timestamp, row_count)) as ArrayRef);
     columns.extend(rb.columns().iter().cloned());
+
+    with_custom_fields(&rb, fields, columns, p_custom_fields, stream_schema)
+}
+
+/// Adds only the custom fields to a batch that `add_parseable_fields` made without any: together
+/// the same as one call with them.
+pub(crate) fn add_custom_fields(
+    rb: &RecordBatch,
+    p_custom_fields: &HashMap<String, String>,
+    stream_schema: &HashMap<String, Arc<Field>>,
+) -> Result<RecordBatch, ArrowError> {
+    let fields = rb.schema_ref().fields().to_vec();
+    with_custom_fields(
+        rb,
+        fields,
+        rb.columns().to_vec(),
+        p_custom_fields,
+        stream_schema,
+    )
+}
+
+/// A batch of `fields` and `columns` and the custom fields that `rb` has no column for
+fn with_custom_fields(
+    rb: &RecordBatch,
+    mut fields: Vec<Arc<Field>>,
+    mut columns: Vec<ArrayRef>,
+    p_custom_fields: &HashMap<String, String>,
+    stream_schema: &HashMap<String, Arc<Field>>,
+) -> Result<RecordBatch, ArrowError> {
+    let schema = rb.schema_ref();
+    let row_count = rb.num_rows();
+    // Add custom fields in sorted order
+    let mut sorted_keys: Vec<&String> = p_custom_fields.keys().collect();
+    sorted_keys.sort();
 
     // Ignore duplicate fields; no need to add them again
     for key in sorted_keys {
