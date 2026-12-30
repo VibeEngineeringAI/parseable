@@ -62,7 +62,7 @@ class HarnessTests(unittest.TestCase):
                 args = parser.parse_args(['--baseline', '/bin/true', '--candidate', '/bin/true',
                                           '--output', str(output), '--pairs', str(pairs)])
                 calls = []
-                def fake_arm(binary, root, arm, pair, cases, cpus, action, persisted_restart_check):
+                def fake_arm(binary, root, arm, pair, cases, cpus, action, persisted_restart_check, *, trace_io):
                     self.assertIsNotNone(persisted_restart_check)
                     calls.append((pair, arm))
                     result = action(1, 1)
@@ -82,17 +82,18 @@ class HarnessTests(unittest.TestCase):
                     document = json.loads((output / (name + '-samples.json')).read_text())
                     self.assertTrue(document['result']['persisted_only_restart_verified'])
 
-    def exercise(self, fail=None):
+    def exercise(self, fail=None, streams=1):
         seen = []
         lock = threading.Lock()
         def fake_request(port, method, path, body=None, stream=None, connection=None):
             if path.endswith('/query'):
                 with lock:
-                    n = len(seen)
+                    target = json.loads(body)['query'].split()[-1]
+                    n = sum(s == target for s, _ in seen)
                 return json.dumps([{'n': n if fail != 'count' else -1}]).encode()
             row = json.loads(body)[0]
             with lock:
-                seen.append(row['request_id'])
+                seen.append((stream, row['request_id']))
             if fail == 'ingest' and row['request_id'] == '00000004':
                 raise RuntimeError('injected ingest failure')
             return b''
@@ -102,7 +103,7 @@ class HarnessTests(unittest.TestCase):
                  patch.object(sustained, 'verify_requests') as oracle, \
                  patch.object(sustained, 'drain', return_value=0):
                 args = dict(payload=mixed.compact_payload(1, 3), rows=1, stream='unused',
-                            workers=2, query_rate=100, phase_align=False)
+                            workers=2, query_rate=100, phase_align=False, stream_count=streams)
                 if fail:
                     with self.assertRaises((RuntimeError, AssertionError)):
                         sustained.exercise(1, os.getpid(), .02, 100, output, **args)
@@ -110,9 +111,12 @@ class HarnessTests(unittest.TestCase):
                     result = sustained.exercise(1, os.getpid(), .02, 100, output, **args)
                     self.assertEqual(result['accepted_requests'], 2)
                     self.assertEqual(result['query_requests'], 2)
-                    self.assertEqual(result['verified_rows_before_and_after_drain'], 6)
-                    self.assertEqual(oracle.call_count, 2)
-                    self.assertEqual(sorted(seen), [f'{i:08d}' for i in range(6)])
+                    total = 4 * streams + 2
+                    self.assertEqual(result['verified_rows_before_and_after_drain'], total)
+                    self.assertEqual(result['storage']['rows'], total)
+                    self.assertEqual(oracle.call_count, 2 * streams)
+                    names = ['unused'] if streams == 1 else ['unused00', 'unused01']
+                    self.assertCountEqual(seen, [(names[i % streams], f'{i:08d}') for i in range(total)])
                 document = json.loads(output.read_text())
                 for item in document['observations']:
                     self.assertLessEqual(item['start_monotonic_s'], item['end_monotonic_s'])
@@ -127,6 +131,9 @@ class HarnessTests(unittest.TestCase):
 
     def test_acceptance_and_inflight_query_accounting(self):
         self.exercise()
+
+    def test_round_robin_query_visibility(self):
+        self.exercise(streams=2)
 
     def test_concurrent_count_visibility_bounds(self):
         observations = [dict(start_monotonic_s=1., end_monotonic_s=2., accepted=True),
