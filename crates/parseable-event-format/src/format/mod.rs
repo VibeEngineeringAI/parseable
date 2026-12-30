@@ -260,9 +260,41 @@ pub fn update_field_type_in_schema(
     Arc::new(Schema::new(new_schema))
 }
 
-// From Schema v1 onwards, convert json fields with name containig "date"/"time" and having
-// a string value parseable into timestamp as timestamp type and all numbers as float64.
-pub fn override_data_type(
+/// What the texts in a new column named like a time say about its type.
+///
+/// It is a timestamp if one of them is an RFC 3339 or RFC 2822 time and Arrow decodes all of
+/// them, and text otherwise. A column of a stream never changes its type, so one empty text or
+/// `-` makes it text for good; in return every value is kept as it was sent, under the name it
+/// was sent with, whatever the order of the records.
+#[derive(Debug, Default)]
+pub(super) struct TimeTexts {
+    any_time: bool,
+    any_other: bool,
+}
+
+impl TimeTexts {
+    /// NOTE: support even more datetime string formats
+    #[inline]
+    pub(super) fn add(&mut self, text: &str) {
+        if self.any_other {
+            return;
+        }
+        if !is_arrow_timestamp(text) {
+            self.any_other = true;
+        } else if !self.any_time {
+            self.any_time = DateTime::parse_from_rfc3339(text).is_ok()
+                || DateTime::parse_from_rfc2822(text).is_ok();
+        }
+    }
+
+    pub(super) fn is_timestamp(&self) -> bool {
+        self.any_time && !self.any_other
+    }
+}
+
+/// `override_data_types` for a single record, as a reference for its tests
+#[cfg(test)]
+fn override_data_type(
     inferred_schema: Arc<Schema>,
     log_record: Value,
     schema_version: SchemaVersion,
@@ -278,14 +310,21 @@ pub fn override_data_type(
             // Normalize field names - replace '@' prefix with '_'
             let mut field_name = field.name().to_string();
             normalize_field_name(&mut field_name);
-            let data_type = overridden_data_type(
-                &field_name,
-                || is_time_field_name(&field_name),
-                field.data_type(),
-                map.get(field.name()),
-                schema_version,
-                infer_timestamp,
-            );
+            let value = map.get(field.name());
+            let mut texts = TimeTexts::default();
+            if schema_version == SchemaVersion::V1
+                && infer_timestamp
+                && field.data_type() == &DataType::Utf8
+                && is_time_field_name(&field_name)
+                && let Some(Value::String(text)) = value
+            {
+                texts.add(text);
+            }
+            let data_type = if texts.is_timestamp() {
+                DataType::Timestamp(TimeUnit::Millisecond, None)
+            } else {
+                overridden_number_type(&field_name, field.data_type(), value, schema_version)
+            };
             Field::new(field_name, data_type, true)
         })
         .collect();
@@ -298,16 +337,16 @@ pub fn override_data_type(
 /// column of a stream never changes its type, whatever its values look like.
 /// Nested fields stay as inferred, as they can bring new children.
 ///
-/// For the other fields, applies `override_data_type` for every record of
-/// `log_records` in turn, in a single pass: the same result as
-/// `log_records.iter().fold(schema, |s, r| override_data_type(s, r.clone(), ..))`
-/// without cloning a record or rebuilding the schema per record.
+/// The other fields get their types from their values, from schema V1 on: every
+/// number is a float, and text in a field named like a time is a timestamp if
+/// all of it is, see `TimeTexts`. The latter only with `infer_timestamp`, which
+/// a dataset can turn off (`x-p-infer-timestamp`).
 ///
-/// Each field's type only depends on its own name and type and on the value the
-/// record has under that name, so fields evolve independently. The first object
-/// record looks a field up by its inferred name and normalizes the name; later
-/// records look it up by the normalized name, as the fold does. Non-object
-/// records leave the schema as it is.
+/// Each field's type only depends on its own name and type and on the values
+/// the records have under that name, so fields evolve independently. The first
+/// object record looks a field up by its inferred name and normalizes the name;
+/// later records look it up by the normalized name. Non-object records leave
+/// the schema as it is. No record is cloned, and stored fields are not read.
 pub fn override_data_types(
     inferred_schema: Arc<Schema>,
     existing_schema: Option<&HashMap<String, Arc<Field>>>,
@@ -318,9 +357,24 @@ pub fn override_data_types(
     struct FieldState<'a> {
         inferred_name: &'a str,
         name: String,
-        time_named: bool,
         stored: bool,
+        // Of a new text field named like a time
+        texts: Option<TimeTexts>,
         data_type: DataType,
+    }
+    impl FieldState<'_> {
+        #[inline]
+        fn add(&mut self, value: Option<&Value>, schema_version: SchemaVersion) {
+            match (&mut self.texts, value) {
+                (Some(texts), Some(Value::String(text))) => texts.add(text),
+                // Any other value next to text was moved to a column of its own
+                (Some(_), _) => {}
+                (None, value) => {
+                    self.data_type =
+                        overridden_number_type(&self.name, &self.data_type, value, schema_version);
+                }
+            }
+        }
     }
     let mut objects = log_records.iter().filter_map(Value::as_object);
     let Some(first) = objects.next() else {
@@ -336,14 +390,15 @@ pub fn override_data_types(
                 .and_then(|schema| schema.get(&name))
                 .map(|field| field.data_type())
                 .filter(|data_type| json::is_known_scalar_type(data_type));
+            let time_named = stored_type.is_none()
+                && schema_version == SchemaVersion::V1
+                && infer_timestamp
+                && field.data_type() == &DataType::Utf8
+                && is_time_field_name(&name);
             FieldState {
                 inferred_name: field.name(),
                 stored: stored_type.is_some(),
-                time_named: stored_type.is_none()
-                    && schema_version == SchemaVersion::V1
-                    && infer_timestamp
-                    && field.data_type() == &DataType::Utf8
-                    && is_time_field_name(&name),
+                texts: time_named.then(TimeTexts::default),
                 name,
                 data_type: stored_type.unwrap_or(field.data_type()).clone(),
             }
@@ -351,30 +406,24 @@ pub fn override_data_types(
         .collect();
     let mut new_fields: Vec<_> = fields.iter_mut().filter(|field| !field.stored).collect();
     for field in &mut new_fields {
-        field.data_type = overridden_data_type(
-            &field.name,
-            || field.time_named,
-            &field.data_type,
-            first.get(field.inferred_name),
-            schema_version,
-            infer_timestamp,
-        );
+        field.add(first.get(field.inferred_name), schema_version);
     }
     for map in objects {
         for field in &mut new_fields {
-            field.data_type = overridden_data_type(
-                &field.name,
-                || field.time_named,
-                &field.data_type,
-                map.get(&field.name),
-                schema_version,
-                infer_timestamp,
-            );
+            field.add(map.get(&field.name), schema_version);
         }
     }
     let fields: Vec<Field> = fields
         .into_iter()
-        .map(|field| Field::new(field.name, field.data_type, true))
+        .map(|field| {
+            let data_type = match field.texts {
+                Some(texts) if texts.is_timestamp() => {
+                    DataType::Timestamp(TimeUnit::Millisecond, None)
+                }
+                _ => field.data_type,
+            };
+            Field::new(field.name, data_type, true)
+        })
         .collect();
     Arc::new(Schema::new(fields))
 }
@@ -387,36 +436,19 @@ fn is_time_field_name(field_name: &str) -> bool {
         .any(|part| lowercase.contains(part))
 }
 
-/// The type `override_data_type` gives the field `field_name` (normalized) of
-/// type `data_type` when a record has `value` under its name
-fn overridden_data_type(
+/// The type that a new field `field_name` (normalized) of type `data_type` gets when a record
+/// has `value` under its name, unless it is text named like a time
+fn overridden_number_type(
     field_name: &str,
-    time_named: impl FnOnce() -> bool,
     data_type: &DataType,
     value: Option<&Value>,
     schema_version: SchemaVersion,
-    infer_timestamp: bool,
 ) -> DataType {
     match (schema_version, value) {
         // Series identity must retain all 64 bits. Schema V1 normally
         // coerces JSON numbers to Float64, which cannot represent the
         // full u64 range exactly.
         (_, Some(Value::Number(_))) if field_name == SERIES_HASH_COLUMN => DataType::UInt64,
-        // in V1 for new fields in json named "time"/"date" or such and having
-        // inferred type string, that can be parsed as timestamp, use the
-        // timestamp type. Gated on `infer_timestamp` (default true) — settable
-        // per dataset (otel-metrics) via x-p-infer-timestamp=false.
-        // NOTE: support even more datetime string formats
-        (SchemaVersion::V1, Some(Value::String(s)))
-            if infer_timestamp
-                && data_type == &DataType::Utf8
-                && time_named()
-                && (DateTime::parse_from_rfc3339(s).is_ok()
-                    || DateTime::parse_from_rfc2822(s).is_ok())
-                && is_arrow_timestamp(s) =>
-        {
-            DataType::Timestamp(TimeUnit::Millisecond, None)
-        }
         // in V1 for new fields in json with inferred type number, cast as float64.
         (SchemaVersion::V1, Some(Value::Number(_))) if data_type.is_numeric() => DataType::Float64,
         // Keep the type if no update is needed
@@ -1614,11 +1646,13 @@ mod tests {
         assert!(renamed[1].as_object().unwrap().contains_key("escaped_bool"));
     }
 
-    /// `override_data_types` is exactly the per-record fold it replaces, for
-    /// names with and without the `@` prefix, time-named fields, numbers,
-    /// series hashes, non-object records and empty batches.
+    /// `override_data_types` gives what folding `override_data_type` over the records gives, for
+    /// names with and without the `@` prefix, time-named fields, numbers, series hashes,
+    /// non-object records and empty batches. The one difference: the fold keeps the timestamp
+    /// that one record made of a field, and text in another record that Arrow does not decode
+    /// as one makes it text again.
     #[test]
-    fn override_data_types_matches_per_record_fold() {
+    fn override_data_types_is_a_per_record_fold_until_text_is_no_time() {
         let with_metadata =
             |field: Field| field.with_metadata(HashMap::from([("k".to_owned(), "v".to_owned())]));
         let schema = Arc::new(
@@ -1659,19 +1693,49 @@ mod tests {
                 json!({"event_time": 2}),
             ],
         ];
+        // Whether a record has text that is no time in the field at `index`, looked up as
+        // `override_data_types` does
+        let has_other_text = |records: &[Value], index: usize| {
+            let inferred = schema.field(index).name();
+            let mut normalized = inferred.clone();
+            normalize_field_name(&mut normalized);
+            let mut objects = records.iter().filter_map(Value::as_object);
+            let first = objects.next().and_then(|record| record.get(inferred));
+            first
+                .into_iter()
+                .chain(objects.filter_map(|record| record.get(&normalized)))
+                .filter_map(Value::as_str)
+                .any(|text| string_to_datetime(&Utc, text).is_err())
+        };
+        let mut differences = 0;
         for records in &batches {
             for version in [SchemaVersion::V0, SchemaVersion::V1] {
                 for infer in [true, false] {
-                    let expected = records.iter().fold(schema.clone(), |schema, record| {
+                    let fold = records.iter().fold(schema.clone(), |schema, record| {
                         override_data_type(schema, record.clone(), version, infer)
                     });
+                    let mut fields: Vec<Field> = fold
+                        .fields()
+                        .iter()
+                        .map(|field| field.as_ref().clone())
+                        .collect();
+                    for (index, field) in fields.iter_mut().enumerate() {
+                        if matches!(field.data_type(), DataType::Timestamp(..))
+                            && has_other_text(records, index)
+                        {
+                            field.set_data_type(DataType::Utf8);
+                            differences += 1;
+                        }
+                    }
+                    let expected =
+                        Arc::new(Schema::new_with_metadata(fields, fold.metadata().clone()));
                     let actual = override_data_types(schema.clone(), None, records, version, infer);
                     assert_eq!(
                         actual, expected,
                         "records {records:?}, version {version:?}, infer {infer}"
                     );
                     // Without a time partition or an existing schema,
-                    // `update_field_type_in_schema` returns the fold itself.
+                    // `update_field_type_in_schema` returns the same.
                     let updated = update_field_type_in_schema(
                         schema.clone(),
                         None,
@@ -1684,6 +1748,8 @@ mod tests {
                 }
             }
         }
+        // `event_time` and `created` of the batch with both kinds of text
+        assert_eq!(differences, 2);
         // No object record: the schema is returned untouched, metadata included.
         let untouched =
             override_data_types(schema.clone(), None, &[json!(1)], SchemaVersion::V1, true);
