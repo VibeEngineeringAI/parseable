@@ -23,7 +23,9 @@ use std::{
     sync::Arc,
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use rustls::{ServerConfig, pki_types::CertificateDer};
+use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 /// The certificates in the files of `dir`, the directory of trusted ones.
 pub fn trusted_ca_certs(dir: Option<&Path>) -> anyhow::Result<Vec<CertificateDer<'static>>> {
@@ -81,5 +83,49 @@ pub fn get_ssl_acceptor(
             Ok(Some(server_config.with_single_cert(certs, private_key)?))
         }
         (_, _) => Ok(None),
+    }
+}
+
+/// A gRPC server with TLS if the node has a certificate. If that cannot be used
+/// there is no server: clients of such a node do not expect plaintext. They get
+/// the same certificates as from the HTTP server.
+pub fn server_builder(
+    cert: Option<&Path>,
+    key: Option<&Path>,
+    trusted: Option<&Path>,
+) -> anyhow::Result<Server> {
+    let (Some(cert), Some(key)) = (cert, key) else {
+        return Ok(Server::builder());
+    };
+    let mut chain = String::new();
+    for cert in server_certs(cert, trusted)? {
+        let cert = BASE64_STANDARD.encode(cert);
+        chain.extend(["-----BEGIN CERTIFICATE-----\n", &cert]);
+        chain.push_str("\n-----END CERTIFICATE-----\n");
+    }
+    let identity = Identity::from_pem(chain, std::fs::read(key)?);
+    Ok(Server::builder().tls_config(ServerTlsConfig::new().identity(identity))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_with_a_certificate_never_serves_plaintext() {
+        let certs = crate::utils::arrow::flight_test_certs::write();
+        let (cert, key) = (certs.path().join("node.pem"), certs.path().join("node.key"));
+        assert!(server_builder(None, None, None).is_ok());
+        assert!(server_builder(Some(&cert), Some(&key), None).is_ok());
+        let missing = certs.path().join("missing");
+        assert!(server_builder(Some(&missing), Some(&key), None).is_err());
+        assert!(server_builder(Some(&cert), Some(&missing), None).is_err());
+        assert!(server_builder(Some(&cert), Some(&cert), None).is_err());
+
+        // The HTTP server accepts comments in any encoding around it.
+        let mut commented = b"Subject: CN = M\xfcller\n".to_vec();
+        commented.extend(std::fs::read(&cert).unwrap());
+        std::fs::write(&cert, commented).unwrap();
+        assert!(server_builder(Some(&cert), Some(&key), None).is_ok());
     }
 }

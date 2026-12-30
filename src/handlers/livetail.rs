@@ -23,11 +23,10 @@ use arrow_flight::PollInfo;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use cookie::Cookie;
 use futures::stream::BoxStream;
-use futures_util::{Future, StreamExt, TryFutureExt, TryStreamExt};
+use futures_util::{Future, StreamExt, TryStreamExt};
 use http_auth_basic::Credentials;
 use rand::distributions::{Alphanumeric, DistString};
 use tonic::metadata::MetadataMap;
-use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 
 use arrow_flight::{
@@ -37,9 +36,11 @@ use arrow_flight::{
 };
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::CorsLayer;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
+use crate::cli::Options;
 use crate::handlers::http::middleware::check_suspension_for_tenant;
+use crate::handlers::http::modal::ssl_acceptor::server_builder;
 use crate::livetail::{LIVETAIL, Message};
 use crate::parseable::{DEFAULT_TENANT, PARSEABLE};
 use crate::rbac::map::{SessionKey, sessions};
@@ -171,63 +172,40 @@ pub fn server() -> impl Future<Output = Result<(), Box<dyn std::error::Error + S
         .parse()
         .expect("valid socket address");
     addr.set_port(PARSEABLE.options.grpc_port);
+    serve(addr, &PARSEABLE.options)
+}
 
-    let service = FlightServiceImpl {};
-
-    let svc = FlightServiceServer::new(service);
-
+/// Serves live tail on `addr`, over TLS if `options` have a certificate.
+fn serve(
+    addr: SocketAddr,
+    options: &Options,
+) -> impl Future<Output = Result<(), Box<dyn std::error::Error + Send>>> + Send + use<> {
+    let server = server_builder(
+        options.tls_cert_path.as_deref(),
+        options.tls_key_path.as_deref(),
+        options.trusted_ca_certs_path.as_deref(),
+    );
     let cors = cross_origin_config();
 
-    let identity = match (
-        &PARSEABLE.options.tls_cert_path,
-        &PARSEABLE.options.tls_key_path,
-    ) {
-        (Some(cert), Some(key)) => {
-            match (std::fs::read_to_string(cert), std::fs::read_to_string(key)) {
-                (Ok(cert_file), Ok(key_file)) => {
-                    let identity = Identity::from_pem(cert_file, key_file);
-                    Some(identity)
-                }
-                _ => None,
-            }
-        }
-        (_, _) => None,
-    };
-
-    let config = identity.map(|id| ServerTlsConfig::new().identity(id));
-
-    // rust is treating closures as different types
-    let err_map_fn = |err| Box::new(err) as Box<dyn std::error::Error + Send>;
-
-    // match on config to decide if we want to use tls or not
-    match config {
-        Some(config) => {
-            let server = match Server::builder().tls_config(config) {
-                Ok(server) => server,
-                Err(_) => Server::builder(),
-            };
-
-            server
+    async move {
+        let result = match server {
+            Ok(server) => server
                 .initial_stream_window_size(16 * 1024 * 1024)
                 .initial_connection_window_size(32 * 1024 * 1024)
                 .http2_adaptive_window(Some(true))
                 .accept_http1(true)
                 .layer(cors)
                 .layer(GrpcWebLayer::new())
-                .add_service(svc)
+                .add_service(FlightServiceServer::new(FlightServiceImpl {}))
                 .serve(addr)
-                .map_err(err_map_fn)
-        }
-        None => Server::builder()
-            .initial_stream_window_size(16 * 1024 * 1024)
-            .initial_connection_window_size(32 * 1024 * 1024)
-            .http2_adaptive_window(Some(true))
-            .accept_http1(true)
-            .layer(cors)
-            .layer(GrpcWebLayer::new())
-            .add_service(svc)
-            .serve(addr)
-            .map_err(err_map_fn),
+                .await
+                .map_err(Into::into),
+            Err(err) => Err(err),
+        };
+        result.map_err(|err| {
+            error!("Unable to start the live tail server on {addr}: {err:#}");
+            err.into_boxed_dyn_error() as Box<dyn std::error::Error + Send>
+        })
     }
 }
 
@@ -369,6 +347,111 @@ fn extract_cookie(header: &MetadataMap) -> Option<Cookie<'_>> {
 #[inline(always)]
 pub fn cross_origin_config() -> CorsLayer {
     CorsLayer::very_permissive().allow_credentials(true)
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+    use crate::{handlers::http::modal::ssl_acceptor, utils::arrow::flight_test_certs};
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, crypto::ring};
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        path::Path,
+        sync::Arc,
+        time::Duration,
+    };
+
+    const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+
+    /// Starts live tail with the files of `certs`: certificate, key, directory.
+    async fn start(certs: &Path, files: Option<[&str; 3]>) -> Result<SocketAddr, String> {
+        crate::parseable::install_default_test_parseable();
+        let file = |at: usize| files.map(|files| certs.join(files[at]));
+        let options = Options {
+            tls_cert_path: file(0),
+            tls_key_path: file(1),
+            trusted_ca_certs_path: file(2),
+            ..Options::default()
+        };
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let mut server = tokio::spawn(serve(addr, &options));
+        for _ in 0..500 {
+            tokio::select! {
+                ended = &mut server => return Err(ended.unwrap().unwrap_err().to_string()),
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                return Ok(addr);
+            }
+        }
+        panic!("live tail neither started nor failed");
+    }
+
+    /// The first bytes of an answer to HTTP/2 without TLS.
+    fn ask_in_plaintext(addr: SocketAddr) -> Vec<u8> {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        socket.set_read_timeout(timeout).unwrap();
+        socket.write_all(HTTP2_PREFACE).unwrap();
+        let mut answer = vec![0; 9];
+        let read = socket.read(&mut answer).unwrap_or(0);
+        answer.truncate(read);
+        answer
+    }
+
+    #[tokio::test]
+    async fn live_tail_uses_the_certificate_of_the_node() {
+        let certs = flight_test_certs::write();
+        let files = ["leaf.pem", "node.key", "intermediate"];
+        let addr = start(certs.path(), Some(files)).await.unwrap();
+        let ca_certs = ssl_acceptor::trusted_ca_certs(Some(&certs.path().join("ca")));
+        let presented = tokio::task::spawn_blocking(move || {
+            // A frame of HTTP/2 starts with its length, an alert of TLS with 21.
+            assert_ne!(ask_in_plaintext(addr).first(), Some(&0));
+
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(ca_certs.unwrap());
+            let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = "127.0.0.1".try_into().unwrap();
+            let mut tls = ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut socket = TcpStream::connect(addr).unwrap();
+            while tls.is_handshaking() {
+                tls.complete_io(&mut socket).unwrap();
+            }
+            tls.peer_certificates().unwrap().len()
+        });
+        // With the intermediate one of the directory, as from the HTTP server.
+        assert_eq!(presented.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn live_tail_does_not_start_with_an_unusable_certificate() {
+        let certs = flight_test_certs::write();
+        for [cert, key] in [
+            ["missing", "node.key"],
+            ["node.pem", "missing"],
+            ["node.pem", "node.pem"],
+        ] {
+            let started = start(certs.path(), Some([cert, key, "ca"])).await;
+            assert!(started.is_err(), "{cert}, {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_tail_stays_in_plaintext_without_a_certificate() {
+        let certs = flight_test_certs::write();
+        let addr = start(certs.path(), None).await.unwrap();
+        let answer = tokio::task::spawn_blocking(move || ask_in_plaintext(addr));
+        // The settings that start every HTTP/2 connection.
+        assert_eq!(answer.await.unwrap().get(3), Some(&4));
+    }
 }
 
 #[cfg(test)]
