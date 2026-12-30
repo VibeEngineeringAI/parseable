@@ -588,6 +588,7 @@ impl PostgresDocuments {
         })
     }
 
+    #[cfg(test)]
     pub fn manifest_chunks<'a>(
         &'a self,
         paths: &'a [String],
@@ -667,9 +668,18 @@ impl PostgresDocuments {
         body: Bytes,
         t: &Option<String>,
     ) -> Result<(), ObjectStorageError> {
+        self.put_object_versioned(path, body, t).await.map(|_| ())
+    }
+    /// Returns the version that the row got.
+    pub async fn put_object_versioned(
+        &self,
+        path: &RelativePath,
+        body: Bytes,
+        t: &Option<String>,
+    ) -> Result<Option<String>, ObjectStorageError> {
         let c = self.client().await?;
-        c.execute("INSERT INTO parseable_documents(tenant,kind,key,body) VALUES($1,$2,$3,$4) ON CONFLICT(tenant,key) DO UPDATE SET body=EXCLUDED.body, version=nextval('parseable_document_version'),updated_at=now()", &[&tenant(t), &kind(path), &path.as_str(), &&body[..]]).await.map_err(err)?;
-        Ok(())
+        let row = c.query_one("INSERT INTO parseable_documents(tenant,kind,key,body) VALUES($1,$2,$3,$4) ON CONFLICT(tenant,key) DO UPDATE SET body=EXCLUDED.body, version=nextval('parseable_document_version'),updated_at=now() RETURNING version", &[&tenant(t), &kind(path), &path.as_str(), &&body[..]]).await.map_err(err)?;
+        Ok(Some(row.get::<_, i64>(0).to_string()))
     }
     pub async fn put_metadata_conditional(
         &self,

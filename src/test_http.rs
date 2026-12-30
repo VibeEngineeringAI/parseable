@@ -111,6 +111,8 @@ pub(crate) async fn serve_raw(response: &'static str) -> TestServer {
 pub(crate) struct TestRequest {
     pub method: String,
     pub path: String,
+    /// Request line and headers.
+    pub head: String,
 }
 
 /// Status, extra header lines (each ending in `\r\n`) and body.
@@ -160,6 +162,7 @@ where
                     let request = TestRequest {
                         method: words.next().unwrap_or_default(),
                         path: words.next().unwrap_or_default(),
+                        head,
                     };
                     let (status, headers, body) = respond(&request);
                     let response = format!(

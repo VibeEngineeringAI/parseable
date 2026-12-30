@@ -14,6 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::{
     MetastoreError,
     metadata_cache::{Evicted, StreamKey},
+    written_manifests,
 };
 use crate::catalog::manifest::{Manifest, decode_manifest_blocking};
 
@@ -293,7 +294,7 @@ impl Lookup<'_> {
         let validator = object
             .version
             .e_tag
-            .filter(|e| !e.is_empty() && !e.starts_with("W/"))
+            .filter(|e_tag| strong_e_tag(e_tag).is_some())
             .map(ManifestValidator::CloudEtag);
         self.decode(validator, object.bytes).await
     }
@@ -351,6 +352,7 @@ impl Lookup<'_> {
 
 use crate::storage::{
     ObjectStorage, ObjectStorageError,
+    listed_bodies::strong_e_tag,
     object_storage::{ConditionalGetMetadata, ConditionalMetadataError},
 };
 use relative_path::RelativePath;
@@ -379,14 +381,26 @@ pub(crate) async fn read_object_manifest(
             // When a strong ETag is already cached, issue a conditional
             // If-None-Match GET first so unchanged manifests (including those
             // revalidated inside the staging window) return 304 Not Modified
-            // with zero body transfer and zero zstd/JSON decode.
-            if let Some(validator @ ManifestValidator::CloudEtag(etag)) = lookup.validator()
-                && let Some(cached) = lookup.validated(validator)
-            {
+            // with zero body transfer and zero zstd/JSON decode. A manifest
+            // that this node wrote itself only has to be decoded.
+            let written = written_manifests::get(&scope, path.as_str());
+            let known = match (lookup.validator(), &written) {
+                (Some(ManifestValidator::CloudEtag(etag)), _) => Some(etag),
+                (_, Some(written)) => Some(&written.version),
+                _ => None,
+            };
+            if let Some(etag) = known {
                 match storage.get_metadata_if_none_match(path, etag, tenant).await {
                     Ok(ConditionalGetMetadata::NotModified) => {
                         record_manifest_get(tenant, None);
-                        return Ok(Some(cached));
+                        let validator = ManifestValidator::CloudEtag(etag.clone());
+                        if let Some(cached) = lookup.validated(&validator) {
+                            return Ok(Some(cached));
+                        }
+                        if let Some(written) = written {
+                            let decoded = lookup.decode(Some(validator), written.body);
+                            return Ok(Some(decoded.await?));
+                        }
                     }
                     Ok(ConditionalGetMetadata::Modified(object)) => {
                         record_manifest_get(tenant, Some(object.bytes.len() as u64));
@@ -428,6 +442,31 @@ pub(crate) async fn read_object_manifest(
         Ok(body) => Ok(Some(Arc::new(decode_manifest_blocking(body).await?))),
         Err(ObjectStorageError::NoSuchKey(_)) => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Reads a manifest without the cache, with the strong ETag its body was
+/// served under, if the store has those.
+pub(super) async fn read_versioned_manifest(
+    storage: &dyn ObjectStorage,
+    path: &RelativePath,
+    tenant: &Option<String>,
+) -> Result<(Option<String>, Bytes), ObjectStorageError> {
+    match storage.get_metadata_versioned(path, tenant).await {
+        Ok(Some(object)) => {
+            record_manifest_get(tenant, Some(object.bytes.len() as u64));
+            let e_tag = object.version.e_tag.as_deref().and_then(strong_e_tag);
+            Ok((e_tag.map(str::to_owned), object.bytes))
+        }
+        Ok(None) => {
+            record_manifest_get(tenant, None);
+            Err(ObjectStorageError::NoSuchKey(path.to_string()))
+        }
+        Err(ConditionalMetadataError::Storage(e)) => Err(e),
+        // The store cannot say which version it serves: read it every time.
+        Err(ConditionalMetadataError::Unsupported(_) | ConditionalMetadataError::Conflict) => {
+            Ok((None, storage.get_object(path, tenant).await?))
+        }
     }
 }
 

@@ -20,7 +20,6 @@ use std::{
     collections::HashSet,
     fmt::Display,
     num::NonZeroUsize,
-    ops::Range,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -58,7 +57,6 @@ use crate::{
         increment_bytes_scanned_in_object_store_calls_by_date,
         increment_files_scanned_in_object_store_calls_by_date,
         increment_object_store_calls_by_date,
-        increment_partial_file_scans_in_object_store_calls_by_date,
     },
     parseable::{DEFAULT_TENANT, LogStream, PARSEABLE},
     storage::RETRY_TIMEOUT_SECS,
@@ -67,12 +65,12 @@ use crate::{
 use super::{
     CONNECT_TIMEOUT_SECS, DEFAULT_MAX_OBJECT_STORE_REQUESTS, ObjectStorage, ObjectStorageError,
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
-    STREAM_METADATA_FILE_NAME,
+    STREAM_METADATA_FILE_NAME, hot_download,
     listed_bodies::{self, StoreScope},
     listing_url,
     metrics_layer::MetricLayer,
     object_storage::{max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix},
-    partial_path, to_object_store_path,
+    to_object_store_path,
 };
 use crate::storage::GET_OBJECTS_CONCURRENCY;
 
@@ -408,113 +406,6 @@ pub struct S3 {
 }
 
 impl S3 {
-    async fn _parallel_download(
-        &self,
-        path: &RelativePath,
-        tenant_id: &Option<String>,
-        write_path: PathBuf,
-    ) -> Result<(), ObjectStorageError> {
-        let partial = partial_path(&write_path)?;
-        match self
-            ._parallel_download_inner(path, tenant_id, partial.clone())
-            .await
-        {
-            Ok(()) => {
-                if let Err(e) = tokio::fs::rename(&partial, &write_path).await {
-                    let _ = tokio::fs::remove_file(&partial).await;
-                    return Err(e.into());
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&partial).await;
-                Err(e)
-            }
-        }
-    }
-
-    #[tracing::instrument(
-        name = "s3.parallel_download",
-        skip(self, partial_path),
-        fields(path = %path, tenant = ?tenant_id, total_bytes = tracing::field::Empty, chunks = tracing::field::Empty),
-        err
-    )]
-    async fn _parallel_download_inner(
-        &self,
-        path: &RelativePath,
-        tenant_id: &Option<String>,
-        partial_path: PathBuf,
-    ) -> Result<(), ObjectStorageError> {
-        let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
-        let date = Utc::now().date_naive().to_string();
-        let src = to_object_store_path(path);
-
-        let meta = self.client.head(&src).await?;
-        increment_object_store_calls_by_date("HEAD", &date, tenant_str);
-        let total = meta.size;
-
-        if let Some(parent) = partial_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let file = tokio::fs::File::create(&partial_path).await?;
-        file.set_len(total).await?;
-        let std_file = Arc::new(file.into_std().await);
-
-        let chunk = PARSEABLE.options.hot_tier_download_chunk_size;
-        let concurrency = PARSEABLE.options.hot_tier_download_concurrency;
-        let ranges: Vec<Range<u64>> = (0..total)
-            .step_by(chunk as usize)
-            .map(|s| s..(s + chunk).min(total))
-            .collect();
-        let chunk_count = ranges.len() as u64;
-        tracing::Span::current()
-            .record("total_bytes", total)
-            .record("chunks", chunk_count);
-
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency as usize));
-
-        futures::stream::iter(ranges)
-            .map(|r| {
-                let src = src.clone();
-                let std_file = std_file.clone();
-                let semaphore = semaphore.clone();
-                async move {
-                    let _permit = semaphore.acquire_owned().await.map_err(|e| {
-                        ObjectStorageError::Custom(format!("semaphore closed: {e}"))
-                    })?;
-                    let bytes = self.client.get_range(&src, r.clone()).await?;
-                    let expected = (r.end - r.start) as usize;
-                    if bytes.len() != expected {
-                        return Err(ObjectStorageError::Custom(format!(
-                            "short ranged read for {src}: expected {expected} bytes for {r:?}, got {}",
-                            bytes.len()
-                        )));
-                    }
-                    let offset = r.start;
-                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                        crate::storage::write_all_at(&std_file, &bytes, offset)
-                    })
-                    .await
-                    .map_err(|e| ObjectStorageError::Custom(format!("join: {e}")))??;
-                    Ok::<_, ObjectStorageError>(())
-                }
-            })
-            .buffer_unordered(concurrency as usize)
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        increment_object_store_calls_by_date("GET", &date, tenant_str);
-        increment_files_scanned_in_object_store_calls_by_date("GET", 1, &date, tenant_str);
-        increment_bytes_scanned_in_object_store_calls_by_date("GET", total, &date, tenant_str);
-        increment_partial_file_scans_in_object_store_calls_by_date(
-            "GET",
-            chunk_count,
-            &date,
-            tenant_str,
-        );
-        Ok(())
-    }
-
     /// The body of an object with the ETag it was served under.
     #[tracing::instrument(
         name = "s3.get_object",
@@ -576,7 +467,7 @@ impl S3 {
         path: &RelativePath,
         resource: PutPayload,
         tenant_id: &Option<String>,
-    ) -> Result<(), ObjectStorageError> {
+    ) -> Result<Option<String>, ObjectStorageError> {
         let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
         let resp = self.client.put(&to_object_store_path(path), resource).await;
         increment_object_store_calls_by_date(
@@ -585,14 +476,14 @@ impl S3 {
             tenant_str,
         );
         match resp {
-            Ok(_) => {
+            Ok(written) => {
                 increment_files_scanned_in_object_store_calls_by_date(
                     "PUT",
                     1,
                     &Utc::now().date_naive().to_string(),
                     tenant_str,
                 );
-                Ok(())
+                Ok(written.e_tag)
             }
             Err(err) => Err(err.into()),
         }
@@ -906,8 +797,9 @@ impl ObjectStorage for S3 {
         path: &RelativePath,
         tenant_id: &Option<String>,
         write_path: PathBuf,
+        size: u64,
     ) -> Result<(), ObjectStorageError> {
-        self._parallel_download(path, tenant_id, write_path).await
+        hot_download::download(self.client.as_ref(), path, tenant_id, write_path, size).await
     }
 
     async fn get_metadata_versioned(
@@ -1102,11 +994,20 @@ impl ObjectStorage for S3 {
         resource: Bytes,
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError> {
-        self._put_object(path, resource.into(), tenant_id)
-            .await
-            .map_err(|err| ObjectStorageError::ConnectionError(Box::new(err)))?;
+        self.put_object_versioned(path, resource, tenant_id).await?;
 
         Ok(())
+    }
+
+    async fn put_object_versioned(
+        &self,
+        path: &RelativePath,
+        resource: Bytes,
+        tenant_id: &Option<String>,
+    ) -> Result<Option<String>, ObjectStorageError> {
+        self._put_object(path, resource.into(), tenant_id)
+            .await
+            .map_err(|err| ObjectStorageError::ConnectionError(Box::new(err)))
     }
 
     async fn delete_prefix(
@@ -2666,5 +2567,251 @@ mod wire_tests {
         let other = config(&server.base_url).construct_client();
         other.schema_objects("logs", &None).await.unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 3);
+    }
+    /// A manifest this node wrote comes back from memory, but only while the
+    /// store still has the version it was written as.
+    #[tokio::test]
+    async fn own_manifest_is_read_back_without_its_body() {
+        use bytes::Bytes;
+        use relative_path::RelativePath;
+
+        use crate::{
+            catalog::manifest::Manifest,
+            hottier::SourceInventory,
+            metastore::{
+                decoded_manifest_cache::Scope, metastore_traits::Metastore,
+                metastores::object_store_metastore::ObjectStoreMetastore, written_manifests,
+            },
+        };
+
+        let manifest = |version: &str| {
+            let manifest = Manifest {
+                version: version.to_owned(),
+                files: vec![],
+            };
+            serde_json::to_string(&manifest).unwrap()
+        };
+        let path = "logs/date=2026-01-01/a.manifest.json";
+        let written = Arc::new(AtomicUsize::new(1));
+        let gets = Arc::new(Mutex::new(vec![]));
+        let server = {
+            let (written, gets, other) = (written.clone(), gets.clone(), manifest("other"));
+            serve_keep_alive(move |request| {
+                let version = written.load(Ordering::SeqCst);
+                let e_tag = format!("etag: \"{version}\"\r\n");
+                if request.method == "PUT" {
+                    return (200, e_tag, String::new());
+                }
+                if request.path.ends_with("/a.manifest.json") {
+                    let status = if version == 1 { 304 } else { 200 };
+                    gets.lock().unwrap().push(status);
+                    let body = if version == 1 { "" } else { &other };
+                    return (status, e_tag, body.to_owned());
+                }
+                let listing = format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{path}</Key>\
+                     <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                     <ETag>&quot;{version}&quot;</ETag><Size>9</Size></Contents></ListBucketResult>"
+                );
+                (200, String::new(), listing)
+            })
+            .await
+        };
+        let store = ObjectStoreMetastore {
+            storage: config(&server.base_url).construct_client(),
+        };
+        let body = Bytes::from(manifest("own"));
+        let e_tag = store
+            .storage
+            .put_object_versioned(RelativePath::new(path), body.clone(), &None)
+            .await
+            .unwrap();
+        assert_eq!(e_tag.as_deref(), Some("\"1\""));
+        written_manifests::record(&Scope::new(store.storage.clone()), path, e_tag, &body);
+
+        let read = || async {
+            let now = chrono::Utc::now();
+            let url = Some(path.to_owned());
+            let manifest = store.get_manifest("logs", now, now, url, &None).await;
+            manifest.unwrap().unwrap().version
+        };
+        let dates = ["date=2026-01-01".to_owned()];
+        let list = || async {
+            let known = SourceInventory::new();
+            let inventory = store.get_manifest_inventory("logs", &None, &dates, &known);
+            inventory.await.unwrap()[path].version.clone().unwrap()
+        };
+        let requests = || std::mem::take(&mut *gets.lock().unwrap());
+
+        assert_eq!((list().await.as_str(), requests()), ("1", vec![]));
+        assert_eq!((read().await.as_str(), requests()), ("own", vec![304]));
+
+        // Another node, or this one after a restart, wrote it.
+        written.store(2, Ordering::SeqCst);
+        assert_eq!((list().await.as_str(), requests()), ("2", vec![200]));
+        assert_eq!((read().await.as_str(), requests()), ("other", vec![200]));
+    }
+
+    /// Asked about a tag that is not strong, the store may say that nothing has
+    /// changed while another node has written the manifest.
+    #[tokio::test]
+    async fn own_manifest_with_a_weak_tag_is_read_in_full() {
+        use bytes::Bytes;
+        use relative_path::RelativePath;
+
+        use crate::metastore::{
+            decoded_manifest_cache::Scope, metastore_traits::Metastore,
+            metastores::object_store_metastore::ObjectStoreMetastore, written_manifests,
+        };
+
+        let path = "logs/date=2026-01-01/a.manifest.json";
+        let manifest = |version: &str| format!(r#"{{"version":"{version}","files":[]}}"#);
+        for (e_tag, read) in [
+            (r#""1""#, "own"),
+            (r#"W/"1""#, "other"),
+            (r#""""#, "other"),
+            ("*", "other"),
+        ] {
+            let other = manifest("other");
+            let server = serve_keep_alive(move |request| {
+                let conditional = request.head.to_lowercase().contains("if-none-match:");
+                let (status, body) = match request.method.as_str() {
+                    "GET" if conditional => (304, ""),
+                    "GET" => (200, other.as_str()),
+                    _ => (200, ""),
+                };
+                (status, format!("etag: {e_tag}\r\n"), body.to_owned())
+            })
+            .await;
+            let store = ObjectStoreMetastore {
+                storage: config(&server.base_url).construct_client(),
+            };
+            let body = Bytes::from(manifest("own"));
+            let written = store
+                .storage
+                .put_object_versioned(RelativePath::new(path), body.clone(), &None)
+                .await
+                .unwrap();
+            assert_eq!(written.as_deref(), Some(e_tag));
+            written_manifests::record(&Scope::new(store.storage.clone()), path, written, &body);
+
+            // The second one finds what the first one left in the cache.
+            for _ in 0..2 {
+                let now = chrono::Utc::now();
+                let url = Some(path.to_owned());
+                let manifest = store.get_manifest("logs", now, now, url, &None).await;
+                assert_eq!(manifest.unwrap().unwrap().version, read, "{e_tag}");
+            }
+        }
+    }
+
+    /// The hot tier lists the manifests of its dates on every pass, but reads
+    /// only those that the listing shows to have changed since the last one.
+    #[tokio::test]
+    async fn hot_tier_inventory_reads_only_changed_manifests() {
+        use crate::{
+            catalog::manifest::{File, Manifest},
+            hottier::SourceInventory,
+            metastore::{
+                metastore_traits::Metastore,
+                metastores::object_store_metastore::ObjectStoreMetastore,
+            },
+        };
+
+        let manifest = |sizes: &[u64]| {
+            let files = sizes.iter().map(|size| File {
+                file_path: format!("logs/{size}.parquet"),
+                file_size: *size,
+                ..File::default()
+            });
+            serde_json::to_string(&Manifest {
+                files: files.collect(),
+                ..Manifest::default()
+            })
+            .unwrap()
+        };
+        // Node, version in the listing, version the body is served in, body.
+        // `None` is a manifest that disappears between the two.
+        type Stored = (&'static str, u32, Option<(u32, String)>);
+        let objects: Arc<Mutex<Vec<Stored>>> = Arc::new(Mutex::new(vec![
+            ("a", 1, Some((1, manifest(&[1, 2])))),
+            ("b", 1, Some((1, manifest(&[3])))),
+        ]));
+        let gets = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let (objects, gets) = (objects.clone(), gets.clone());
+            serve_keep_alive(move |request| {
+                let objects = objects.lock().unwrap();
+                if let Some(name) = request.path.strip_suffix(".manifest.json") {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    let node = name.rsplit('/').next().unwrap();
+                    let (.., stored) = objects.iter().find(|(n, ..)| *n == node).unwrap();
+                    return match stored {
+                        Some((version, body)) => {
+                            (200, format!("etag: \"{version}\"\r\n"), body.clone())
+                        }
+                        None => (404, String::new(), String::new()),
+                    };
+                }
+                let contents: String = objects
+                    .iter()
+                    .map(|(node, version, _)| {
+                        format!(
+                            "<Contents><Key>logs/date=2026-01-01/{node}.manifest.json</Key>\
+                             <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                             <ETag>&quot;{version}&quot;</ETag><Size>9</Size></Contents>"
+                        )
+                    })
+                    .collect();
+                let listing = format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                );
+                (200, String::new(), listing)
+            })
+            .await
+        };
+        let store = ObjectStoreMetastore {
+            storage: config(&server.base_url).construct_client(),
+        };
+        let dates = ["date=2026-01-01".to_owned()];
+        let read = |known: SourceInventory| {
+            let (store, dates, gets) = (&store, &dates, &gets);
+            async move {
+                let result = store
+                    .get_manifest_inventory("logs", &None, dates, &known)
+                    .await;
+                (result, gets.swap(0, Ordering::SeqCst))
+            }
+        };
+        let sizes = |inventory: &SourceInventory| {
+            let files = inventory.values().flat_map(|manifest| &manifest.files);
+            files.map(|(_, size)| *size).collect::<Vec<_>>()
+        };
+
+        let (first, requests) = read(SourceInventory::new()).await;
+        let first = first.unwrap();
+        assert_eq!((sizes(&first), requests), (vec![1, 2, 3], 2));
+        let (same, requests) = read(first.clone()).await;
+        assert_eq!((sizes(&same.unwrap()), requests), (vec![1, 2, 3], 0));
+
+        // Overwritten once more after the listing: the body that was read is
+        // kept under its own version, so the next pass reads it again.
+        objects.lock().unwrap()[0] = ("a", 2, Some((3, manifest(&[1, 2, 4]))));
+        let (changed, requests) = read(first.clone()).await;
+        let changed = changed.unwrap();
+        assert_eq!((sizes(&changed), requests), (vec![1, 2, 4, 3], 1));
+        let (_, requests) = read(changed.clone()).await;
+        assert_eq!(requests, 1);
+        objects.lock().unwrap()[0].1 = 3;
+        let (settled, requests) = read(changed.clone()).await;
+        assert_eq!((sizes(&settled.unwrap()), requests), (vec![1, 2, 4, 3], 0));
+
+        // Gone from the listing: gone from the inventory. Gone after it: the
+        // pass fails rather than working with an incomplete inventory.
+        objects.lock().unwrap().pop();
+        let (fewer, _) = read(changed.clone()).await;
+        assert_eq!(sizes(&fewer.unwrap()), [1, 2, 4]);
+        objects.lock().unwrap()[0] = ("a", 4, None);
+        assert!(read(changed).await.0.is_err());
     }
 }

@@ -17,7 +17,7 @@
  */
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
@@ -37,6 +37,7 @@ use crate::{
     },
     catalog::manifest::Manifest,
     handlers::http::modal::NodeType,
+    hottier::SourceInventory,
     metastore::MetastoreError,
     option::Mode,
     users::filters::Filter,
@@ -341,16 +342,20 @@ pub trait Metastore: std::fmt::Debug + Send + Sync {
         is_migration: bool,
     ) -> Result<Vec<Bytes>, MetastoreError>;
 
-    /// Fetch manifests only for the explicitly requested date keys
-    /// (e.g. `["date=2026-05-12"]`). Skips the top-level LIST to discover
-    /// dates — callers must already know which dates to query (e.g. via
-    /// the local hot-tier dir + a single object-store LIST when needed).
-    async fn get_manifest_files_for_dates(
+    /// The files listed by every manifest under the requested date keys
+    /// (e.g. `["date=2026-05-12"]`), by manifest path. Skips the top-level
+    /// LIST to discover dates: callers must already know which ones they want.
+    ///
+    /// `known` is what an earlier call returned. A manifest that the metastore
+    /// still reports in the version recorded there is taken over from it
+    /// instead of being read again.
+    async fn get_manifest_inventory(
         &self,
         stream_name: &str,
         tenant_id: &Option<String>,
         dates: &[String],
-    ) -> Result<BTreeMap<String, Vec<Manifest>>, MetastoreError>;
+        known: &SourceInventory,
+    ) -> Result<SourceInventory, MetastoreError>;
     async fn get_manifest(
         &self,
         stream_name: &str,

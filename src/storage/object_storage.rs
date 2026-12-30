@@ -1003,11 +1003,14 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
         path: &RelativePath,
         tenant_id: &Option<String>,
     ) -> Result<ObjectMeta, ObjectStorageError>;
+    /// Downloads the object at `path`, which its manifest entry says is `size`
+    /// bytes, to `write_path`. Fails if the store reports another size.
     async fn parallel_chunked_download(
         &self,
         path: &RelativePath,
         tenant_id: &Option<String>,
         write_path: PathBuf,
+        size: u64,
     ) -> Result<(), ObjectStorageError>;
     async fn get_object(
         &self,
@@ -1104,6 +1107,17 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
         resource: Bytes,
         tenant_id: &Option<String>,
     ) -> Result<(), ObjectStorageError>;
+    /// Like [`ObjectStorage::put_object`], and returns the ETag of what was
+    /// written, if the store says.
+    async fn put_object_versioned(
+        &self,
+        path: &RelativePath,
+        resource: Bytes,
+        tenant_id: &Option<String>,
+    ) -> Result<Option<String>, ObjectStorageError> {
+        self.put_object(path, resource, tenant_id).await?;
+        Ok(None)
+    }
     async fn delete_prefix(
         &self,
         path: &RelativePath,

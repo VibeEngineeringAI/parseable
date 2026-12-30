@@ -1009,6 +1009,7 @@ pub(crate) fn run_soft_pressure_relief() {
         crate::metastore::decoded_manifest_cache::DECODED_MANIFEST_CACHE.evict_under_pressure();
     let small_file_bytes = crate::query::clear_small_file_cache();
     let listed_metadata_bytes = crate::storage::listed_bodies::clear();
+    let written_manifest_bytes = crate::metastore::written_manifests::clear();
     trigger_memory_pressure_eviction();
     if let Err(err) = crate::utils::allocator::purge_all_arenas() {
         warn!("jemalloc arena purge failed under memory pressure: {err}");
@@ -1022,6 +1023,7 @@ pub(crate) fn run_soft_pressure_relief() {
         decoded_manifests_bytes = decoded_manifests.bytes,
         small_file_bytes,
         listed_metadata_bytes,
+        written_manifest_bytes,
         "Memory soft-pressure relief completed"
     );
 }

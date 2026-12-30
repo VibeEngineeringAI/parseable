@@ -69,13 +69,45 @@ pub struct MinuteInventory {
     pub mismatch: bool,
 }
 
+/// What the hot tier needs of one manifest: the path and size of its files.
+///
+/// `version` is what the metastore had for the body these were read from: the
+/// strong ETag of an object, or the version of a database row. While the
+/// metastore still reports the same one, the manifest does not have to be read
+/// again. `None` means it always has to be.
+#[derive(Debug, Default)]
+pub struct ManifestFiles {
+    pub version: Option<String>,
+    pub files: Vec<(Box<str>, u64)>,
+}
+
+impl ManifestFiles {
+    pub fn new(version: Option<String>, manifest: Manifest) -> Self {
+        Self {
+            version,
+            files: manifest
+                .files
+                .into_iter()
+                .map(|file| (file.file_path.into_boxed_str(), file.file_size))
+                .collect(),
+        }
+    }
+}
+
+/// The manifests of the dates one pass looks at, by manifest path.
+pub type SourceInventory = BTreeMap<String, Arc<ManifestFiles>>;
+
 pub fn build_local_inventory(
-    manifests: &BTreeMap<String, Vec<Manifest>>,
+    source: &SourceInventory,
     latest_minutes: u64,
     cache_root: &Path,
 ) -> (planner::WorkPlan, HashMap<PathBuf, MinuteInventory>) {
     let observations = RefCell::new(HashMap::<PathBuf, MinuteInventory>::new());
-    let plan = build_work(manifests, latest_minutes, cache_root, |path, size| {
+    let files = source
+        .values()
+        .flat_map(|manifest| &manifest.files)
+        .map(|(path, size)| (&**path, *size));
+    let plan = build_work(files, latest_minutes, cache_root, |path, size| {
         let valid = local_file_matches_expected_size(path, size);
         if let Some(minute) = planner::minute_ancestor(path) {
             let mut observations = observations.borrow_mut();
@@ -549,9 +581,9 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::{
-        DiskBudget, DownloadFailures, MAX_DOWNLOAD_FAILURES, QueryPin, ReclaimBudget,
-        build_local_inventory, classify_manifest_files_with, hot_tier_disk_path, inventory_dates,
-        manifest_check_concurrency, reconcile_active_buckets, required_reclaim,
+        DiskBudget, DownloadFailures, MAX_DOWNLOAD_FAILURES, ManifestFiles, QueryPin,
+        ReclaimBudget, build_local_inventory, classify_manifest_files_with, hot_tier_disk_path,
+        inventory_dates, manifest_check_concurrency, reconcile_active_buckets, required_reclaim,
         run_bounded_newest_first,
     };
 
@@ -735,13 +767,12 @@ mod tests {
         };
         let mut files = vec![file(&known, 7)];
         let mut tick = |files: &[File], now| {
-            let manifests = BTreeMap::from([(
-                "date".into(),
-                vec![Manifest {
-                    files: files.to_vec(),
-                    ..Default::default()
-                }],
-            )]);
+            let manifest = Manifest {
+                files: files.to_vec(),
+                ..Default::default()
+            };
+            let manifests =
+                BTreeMap::from([("date".into(), Arc::new(ManifestFiles::new(None, manifest)))]);
             let (plan, observations) = build_local_inventory(&manifests, 5, cache);
             reconcile_active_buckets(&mut scans, &plan, observations, &stream, now)
                 .unwrap()

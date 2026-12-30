@@ -17,7 +17,7 @@
  */
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -28,7 +28,7 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, OwnedRwLockReadGuard, RwLock as AsyncRwLock, mpsc};
 
 use crate::{
-    catalog::manifest::{File, Manifest},
+    catalog::manifest::File,
     handlers::http::cluster::PMETA_STREAM_NAME,
     metrics::{
         HOT_TIER_ACTIVE_MISSING_BYTES, HOT_TIER_ACTIVE_MISSING_FILES, HOT_TIER_DOWNLOAD_BYTES,
@@ -58,7 +58,7 @@ use tracing::{Instrument, error, info};
 
 pub use parseable_hottier::{
     CURRENT_HOT_TIER_VERSION, INTERNAL_STREAM_HOT_TIER_SIZE_BYTES, MIN_STREAM_HOT_TIER_SIZE_BYTES,
-    STREAM_HOT_TIER_FILENAME, StreamHotTier, StreamKey,
+    ManifestFiles, STREAM_HOT_TIER_FILENAME, SourceInventory, StreamHotTier, StreamKey,
 };
 use parseable_hottier::{
     DiskBudget, DiskReservation, DownloadFailures, QueryPin, ReclaimBudget, build_local_inventory,
@@ -97,6 +97,9 @@ struct StreamSyncState {
     sync: AsyncMutex<()>,
     failures: StdMutex<DownloadFailures>,
     runtime: AsyncMutex<RuntimeState>,
+    /// The manifests the last pass read, so that the next one only reads those
+    /// that have changed. Replaced as a whole, under `sync`.
+    source: StdMutex<Arc<SourceInventory>>,
     eviction: Arc<AsyncRwLock<()>>,
     query_pins: StdMutex<HashMap<u64, QueryPin>>,
     next_query_pin: AtomicU64,
@@ -969,16 +972,26 @@ impl HotTierManager {
         let candidate_dates = inventory_dates(anchor, previous_watermark, latest_minutes);
         let inventory_started = std::time::Instant::now();
 
-        let s3_manifests = self
-            .fetch_manifests(stream, tenant_id, &candidate_dates)
-            .await?;
+        let known = state
+            .source
+            .lock()
+            .expect("hot-tier source inventory lock poisoned")
+            .clone();
+        let source = Arc::new(
+            self.fetch_manifests(stream, tenant_id, &candidate_dates, &known)
+                .await?,
+        );
+        drop(known);
+        *state
+            .source
+            .lock()
+            .expect("hot-tier source inventory lock poisoned") = source.clone();
         let cache_root = self.hot_tier_path;
         let stream_root = self.stream_root(stream, tenant_id);
         let inventory_root = stream_root.clone();
         let mut scans = state.runtime.lock().await.take_scans();
         let (plan, verified, scans) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            let (plan, observations) =
-                build_local_inventory(&s3_manifests, latest_minutes, cache_root);
+            let (plan, observations) = build_local_inventory(&source, latest_minutes, cache_root);
             let verified =
                 reconcile_active_buckets(&mut scans, &plan, observations, &inventory_root, anchor)?;
             Ok((plan, verified, scans))
@@ -1120,10 +1133,11 @@ impl HotTierManager {
         stream: &str,
         tenant_id: &Option<String>,
         candidate_dates: &[String],
-    ) -> Result<BTreeMap<String, Vec<Manifest>>, HotTierError> {
+        known: &SourceInventory,
+    ) -> Result<SourceInventory, HotTierError> {
         PARSEABLE
             .metastore
-            .get_manifest_files_for_dates(stream, tenant_id, candidate_dates)
+            .get_manifest_inventory(stream, tenant_id, candidate_dates, known)
             .await
             .map_err(|e| {
                 error!(
@@ -1293,6 +1307,7 @@ impl HotTierManager {
                 &RelativePathBuf::from(item.path.clone()),
                 &context.tenant_id,
                 local_path.clone(),
+                item.size,
             )
             .await;
         let valid = result.is_ok()
