@@ -3210,6 +3210,197 @@ mod tests {
     }
 
     #[test]
+    fn bloodcracker_sparse_worker_gauge_keeps_nulls_and_series_across_fallbacks() {
+        use arrow_array::{Float64Array, StringArray, UInt64Array};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+            number_data_point::Value::{AsDouble, AsInt},
+        };
+
+        let point = |worker: Option<&str>, time, flags, value, fallback: bool| {
+            let mut attributes: Vec<_> = worker
+                .into_iter()
+                .map(|id| attr("worker_id", OtelValue::StringValue(id.into())))
+                .collect();
+            if fallback {
+                // A collision with the scope forces only this point through JSON.
+                attributes.push(attr(
+                    "scope_schema_url",
+                    OtelValue::StringValue("ignored".into()),
+                ));
+            }
+            NumberDataPoint {
+                attributes,
+                // Zero start times are regenerated from the clock on every flatten.
+                start_time_unix_nano: 1,
+                time_unix_nano: time,
+                flags,
+                value,
+                ..Default::default()
+            }
+        };
+        let gauge = Gauge {
+            data_points: vec![
+                point(Some("alpha"), 1, 0, Some(AsInt(0)), false),
+                point(Some("beta"), 2, 0, Some(AsInt(7)), true),
+                point(Some("alpha"), 3, 1, None, false),
+                point(None, 4, 0, Some(AsDouble(f64::NAN)), false),
+                point(Some("alpha"), 5, 0, Some(AsInt(9)), true),
+            ],
+        };
+        let req = [ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![Metric {
+                    name: "worker_rate".into(),
+                    data: Some(metric::Data::Gauge(gauge)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let (chunks, staged) = metric_chunks(&req, false, CHUNK_LIMITS);
+        assert_eq!(staged.points, 5);
+        assert_eq!(chunks.len(), 1);
+        let (rows, _) = chunks.into_iter().next().unwrap();
+        use MetricChunkRow::{Columnar, Json};
+        assert!(matches!(
+            rows.as_slice(),
+            [Columnar(_), Json(_), Columnar(_), Columnar(_), Json(_)]
+        ));
+
+        let mut schema = HashMap::new();
+        for key in [
+            "resource_schema_url",
+            "scope_schema_url",
+            "metric_name",
+            "metric_description",
+            "metric_unit",
+            "metric_type",
+            "start_time_unix_nano",
+            "time_unix_nano",
+            "data_point_flags_description",
+            "data_point_flags",
+            "data_point_value",
+            "worker_id",
+            SERIES_HASH_COLUMN,
+        ] {
+            let ty = match key {
+                SERIES_HASH_COLUMN => DataType::UInt64,
+                "data_point_value" | "data_point_flags" => DataType::Float64,
+                _ => DataType::Utf8,
+            };
+            schema.insert(key.to_owned(), Arc::new(Field::new(key, ty, true)));
+        }
+        let (batch, _) = metric_record_batch(&rows, &schema, SchemaVersion::V1).unwrap();
+        let column = |key: &str| batch.column_by_name(key).unwrap().as_any();
+        let values = column("data_point_value")
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let workers = column("worker_id").downcast_ref::<StringArray>().unwrap();
+        let flags = column("data_point_flags")
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let hashes = column(SERIES_HASH_COLUMN)
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(
+            values.iter().collect::<Vec<_>>(),
+            [Some(0.), Some(7.), None, None, Some(9.)]
+        );
+        assert_eq!(
+            workers.iter().collect::<Vec<_>>(),
+            [
+                Some("alpha"),
+                Some("beta"),
+                Some("alpha"),
+                None,
+                Some("alpha")
+            ]
+        );
+        assert_eq!(
+            flags.iter().collect::<Vec<_>>(),
+            [Some(0.), Some(0.), Some(1.), Some(0.), Some(0.)]
+        );
+        let ids: Vec<_> = hashes.iter().map(Option::unwrap).collect();
+        assert_eq!(ids[0], ids[2]);
+        assert_eq!(ids[0], ids[4]);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
+
+        // Both map to Arrow nulls, but replay must retain absent vs explicit null.
+        let replay: Vec<_> = rows.into_iter().map(MetricChunkRow::into_json).collect();
+        assert!(replay[2].get("data_point_value").is_none());
+        assert_eq!(
+            replay[2]["data_point_flags_description"],
+            "NO_RECORDED_VALUE_MASK"
+        );
+        assert_eq!(replay[3].get("data_point_value"), Some(&Value::Null));
+        assert!(replay[3].get("worker_id").is_none());
+        for (row, id) in replay.iter().zip(ids) {
+            assert_eq!(row[SERIES_HASH_COLUMN], id);
+            assert_eq!(row["scope_schema_url"], "");
+        }
+
+        // Replaying a flush must charge exactly one JSON array, including sparse
+        // fields, even if the chunk begins or ends on a fallback point.
+        for limit in 1..replay.len() {
+            let (parts, totals) = metric_chunks(
+                &req,
+                false,
+                ChunkLimits {
+                    rows: limit,
+                    ..CHUNK_LIMITS
+                },
+            );
+            assert_eq!(parts.len(), replay.len().div_ceil(limit));
+            assert_eq!(
+                totals,
+                Staged {
+                    chunks: parts.len() as u64,
+                    rows: 5,
+                    records: 1,
+                    points: 5
+                }
+            );
+            if limit == 2 {
+                // The memory budget is distinct from serialized origin_size.
+                let budget = parts[0].1;
+                for (bytes, first_len) in [(budget, 2), (budget + 1, 3)] {
+                    let (cut, _) = metric_chunks(
+                        &req,
+                        false,
+                        ChunkLimits {
+                            bytes,
+                            ..CHUNK_LIMITS
+                        },
+                    );
+                    assert_eq!(cut[0].0.len(), first_len);
+                }
+            }
+            for (index, ((part, _), expected)) in
+                parts.into_iter().zip(replay.chunks(limit)).enumerate()
+            {
+                let (split, size) = metric_record_batch(&part, &schema, SchemaVersion::V1).unwrap();
+                assert_eq!(split.num_rows(), expected.len());
+                assert_eq!(size, serde_json::to_vec(expected).unwrap().len() as u64);
+                let original = batch.slice(index * limit, expected.len());
+                for (field, values) in original.schema().fields().iter().zip(original.columns()) {
+                    match split.column_by_name(field.name()) {
+                        Some(actual) => assert_eq!(actual.as_ref(), values.as_ref()),
+                        None => assert_eq!(values.null_count(), expected.len(), "{}", field.name()),
+                    }
+                }
+                assert_eq!(
+                    part.into_iter()
+                        .map(MetricChunkRow::into_json)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn metric_zero_timestamps_and_complex_fallbacks_preserve_parity() {
         use crate::metrics::flatten_metrics_into;
         use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
