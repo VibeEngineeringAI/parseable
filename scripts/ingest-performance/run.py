@@ -3,6 +3,8 @@
 import argparse, base64, concurrent.futures, datetime, hashlib, http.client
 import json, os, pathlib, signal, socket, statistics, subprocess, threading, time
 
+from storage_metrics import conversion_summary, syscall_summary, trace_command, tracee_pid
+
 AUTH = 'Basic ' + base64.b64encode(b'bench:bench-local-only').decode()
 
 def request(port, method, path, body=None, stream=None, connection=None):
@@ -20,7 +22,8 @@ def snapshot(pid):
     text = pathlib.Path(f'/proc/{pid}/stat').read_text().split(') ', 1)[1].split()
     status = pathlib.Path(f'/proc/{pid}/status').read_text().splitlines()
     rss = next(int(s.split()[1])*1024 for s in status if s.startswith('VmRSS:'))
-    return {'cpu_s': (int(text[11])+int(text[12])) / os.sysconf('SC_CLK_TCK'), 'rss_bytes': rss}
+    hwm = next(int(s.split()[1])*1024 for s in status if s.startswith('VmHWM:'))
+    return {'vm_hwm_bytes': hwm, 'cpu_s': (int(text[11])+int(text[12])) / os.sysconf('SC_CLK_TCK'), 'rss_bytes': rss}
 
 def wait_ready(process, port, runroot):
     for _ in range(180):
@@ -45,9 +48,12 @@ def identified(payload, request_id):
 def verify_requests(port, stream, rows, requests):
     query = {'query': f'SELECT request_id, COUNT(*) AS n, COUNT(DISTINCT row_id) AS unique_rows, MIN(row_id) AS lo, MAX(row_id) AS hi FROM {stream} GROUP BY request_id ORDER BY request_id', 'startTime':'1h', 'endTime':'now'}
     observed = json.loads(request(port, 'POST', '/api/v1/query', json.dumps(query).encode()))
-    expected = [{'request_id': f'{i:08d}', 'n': rows, 'unique_rows': rows, 'lo': 0, 'hi': rows-1} for i in range(requests)]
-    assert observed == expected, (stream, 'request/row identity mismatch', observed[:5], len(observed), requests)
-    return requests * rows
+    ids = range(requests) if isinstance(requests, int) else requests
+    expected = [{'request_id': f'{i:08d}', 'n': rows, 'unique_rows': rows, 'lo': 0, 'hi': rows-1}
+                for i in ids]
+    if observed != expected:
+        raise AssertionError((stream, 'request/row identity mismatch', observed[:5], len(observed), len(expected)))
+    return len(expected) * rows
 
 def run_case(port, pid, name, rows, width, nested, concurrency, requests):
     payload = fixture(rows, width, nested)
@@ -85,7 +91,7 @@ def run_case(port, pid, name, rows, width, nested, concurrency, requests):
                 verified_rows=expected, verified_unique_request_rows=True, payload_bytes=len(payloads[0]),
                 payload_sha256=hashlib.sha256(payload).hexdigest())
 
-def run_arm(binary, root, arm, pair, cases, cpus, action=None, persisted_restart_check=None):
+def run_arm(binary, root, arm, pair, cases, cpus, action=None, persisted_restart_check=None, *, trace_io=False):
     runroot = root / f'pair{pair}-{arm}'
     runroot.mkdir()
     for d in ['data', 'staging']: (runroot/d).mkdir()
@@ -100,22 +106,39 @@ def run_arm(binary, root, arm, pair, cases, cpus, action=None, persisted_restart
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0)); env[setting] = str(sock.getsockname()[1])
     command = (['taskset', '-c', cpus] if cpus else []) + [str(binary), 'local-store']
+    if persisted_restart_check:
+        env['RUST_LOG'] = 'warn,parseable::parseable::streams=debug'
+    summary = runroot / 'syscalls.txt'
+    initial_command = trace_command(summary, command) if trace_io else command
     (runroot/'run-metadata.json').write_text(json.dumps({'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'cpus':cpus,'env_overrides':{k:v for k,v in env.items() if (k.startswith('P_') and k!='P_PASSWORD') or k in ['RAYON_NUM_THREADS','RUST_LOG']},'loadavg':os.getloadavg(),'utc':datetime.datetime.now(datetime.timezone.utc).isoformat()},indent=2))
+    server_fd = None
     with (runroot/'server.log').open('w') as log:
-        process = subprocess.Popen(command, env=env, cwd=runroot, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(initial_command, env=env, cwd=runroot, stdout=log, stderr=subprocess.STDOUT)
         try:
             wait_ready(process, port, runroot)
             if action is not None:
-                result = action(port, process.pid)
+                pid = tracee_pid(process) if trace_io else process.pid
+                if trace_io:
+                    server_fd = os.pidfd_open(pid)
+                result = action(port, pid)
                 (runroot/'result.json').write_text(json.dumps(result, indent=2))
                 if persisted_restart_check is not None:
-                    process.kill(); process.wait()
+                    if trace_io:
+                        signal.pidfd_send_signal(server_fd, signal.SIGKILL)
+                        process.wait(timeout=45)
+                        result['syscalls'] = syscall_summary(summary)
+                    else:
+                        process.kill(); process.wait()
+                        result['syscalls'] = None
+                    result['conversion_scope'] = ('staged schema write attempts and summed completed group '
+                                                  'timings before restart, null for missing log events')
+                    result['conversion_by_stream'] = conversion_summary(runroot/'server.log', result['streams'])
                     # Own disposable staging only: preserve it, then restart with an empty directory.
                     (runroot/'staging').rename(runroot/'staging-drained')
                     (runroot/'staging').mkdir()
                     process = subprocess.Popen(command, env=env, cwd=runroot, stdout=log, stderr=subprocess.STDOUT)
                     wait_ready(process, port, runroot)
-                    persisted_restart_check(port)
+                    result['verified_rows_after_restart'] = persisted_restart_check(port)
                     result['persisted_only_restart_verified'] = True
                     (runroot/'result.json').write_text(json.dumps(result, indent=2))
                 return result
@@ -143,6 +166,14 @@ def run_arm(binary, root, arm, pair, cases, cpus, action=None, persisted_restart
                 recovery.append({'case':name,'verified_after_sigkill':(requests+4)*rows,'recovery_wait_s':time.monotonic()-restart_start})
             (runroot/'recovery.json').write_text(json.dumps(recovery,indent=2))
         finally:
+            if server_fd is not None:
+                # On workload failure SIGINT to strace alone can detach a live server.
+                try:
+                    signal.pidfd_send_signal(server_fd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(server_fd)
             process.send_signal(signal.SIGINT)
             try: process.wait(timeout=45)
             except subprocess.TimeoutExpired: process.kill(); process.wait()

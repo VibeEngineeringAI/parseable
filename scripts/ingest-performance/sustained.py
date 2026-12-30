@@ -15,6 +15,7 @@ import threading
 import time
 
 from diagnostic import Diagnostics
+from storage_metrics import disk_counters, storage_summary
 from run import fixture, identified, request, run_arm, snapshot, verify_requests
 
 
@@ -68,6 +69,16 @@ def validate_query_counts(queries, observations, rows, warmup):
         raise AssertionError(('concurrent query visibility failed', invalid))
 
 
+def stream_names(base, count):
+    return [base] if count == 1 else [f'{base}{i:02d}' for i in range(count)]
+
+
+def verify_dataset(port, streams, rows, requests):
+    # Global IDs make even a count-preserving swap between streams observable.
+    return sum(verify_requests(port, stream, rows, range(i, requests, len(streams)))
+               for i, stream in enumerate(streams))
+
+
 def staging_backlog(root, stream):
     files = []
     for path in (root / 'staging' / stream).rglob('*'):
@@ -80,10 +91,10 @@ def staging_backlog(root, stream):
     return files
 
 
-def drain(root, stream, timeout):
+def drain(root, streams, timeout):
     started, empty = time.monotonic(), 0
     while time.monotonic() - started < timeout:
-        backlog = staging_backlog(root, stream)
+        backlog = [p for stream in streams for p in staging_backlog(root, stream)]
         empty = empty + 1 if not backlog else 0
         if empty >= 3:
             return time.monotonic() - started
@@ -92,11 +103,12 @@ def drain(root, stream, timeout):
 
 
 def exercise(port, pid, seconds, rate, output, *, payload, rows, stream,
-             workers=4, query_rate=0, diagnostics=False, diagnostic_max_bytes=256 * 2**20,
+             stream_count=1, workers=4, query_rate=0, diagnostics=False, diagnostic_max_bytes=256 * 2**20,
              phase_align=True, max_lag=30, request_timeout=90, drain_timeout=240,
              max_staging_bytes=4096 * 2**20):
     count = int(seconds * rate)
-    warmup = 4
+    streams = stream_names(stream, stream_count)
+    warmup = 4 * stream_count
     body_bytes = len(identified(payload, count + warmup - 1))
     if body_bytes >= HTTP_LIMIT:
         raise ValueError(f'HTTP body {body_bytes} bytes must be below {HTTP_LIMIT}')
@@ -104,10 +116,11 @@ def exercise(port, pid, seconds, rate, output, *, payload, rows, stream,
         raise ValueError('client body budget exceeded')
     root = pathlib.Path(os.readlink(f'/proc/{pid}/cwd'))
     binary_hash = file_sha256(pathlib.Path(os.readlink(f'/proc/{pid}/exe')))
+    disk_before = disk_counters(pid)
     for i in range(warmup):
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=request_timeout)
         try:
-            request(port, 'POST', '/api/v1/ingest', identified(payload, i), stream, conn)
+            request(port, 'POST', '/api/v1/ingest', identified(payload, i), streams[i % stream_count], conn)
         finally:
             conn.close()
 
@@ -159,19 +172,20 @@ def exercise(port, pid, seconds, rate, output, *, payload, rows, stream,
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=request_timeout)
         try:
             for i in range(index, count, workers):
+                target = streams[i % stream_count]
                 body = identified(payload, i + warmup)
                 due = start + i / rate
                 wait_due(due)
                 began = (time.monotonic(), time.time())
                 error = None
                 try:
-                    request(port, 'POST', '/api/v1/ingest', body, stream, conn)
+                    request(port, 'POST', '/api/v1/ingest', body, target, conn)
                 except Exception as exc:
                     error = repr(exc)
                     raise
                 finally:
                     item = observation(i, due, began, (time.monotonic(), time.time()), anchor)
-                    item.update(request_id=f'{i + warmup:08d}', accepted=error is None, error=error)
+                    item.update(stream=target, request_id=f'{i + warmup:08d}', accepted=error is None, error=error)
                     observations.append(item)
         except Exception:
             abort.set()
@@ -181,10 +195,11 @@ def exercise(port, pid, seconds, rate, output, *, payload, rows, stream,
 
     def query_worker():
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=request_timeout)
-        body = json.dumps(dict(query=f'SELECT count(*) AS n FROM {stream}',
-                               startTime='1h', endTime='now')).encode()
+        bodies = [json.dumps(dict(query=f'SELECT count(*) AS n FROM {target}',
+                                  startTime='1h', endTime='now')).encode() for target in streams]
         try:
             for i in range(int(seconds * query_rate)):
+                body = bodies[i % stream_count]
                 due = start + i / query_rate
                 wait_due(due)
                 began = (time.monotonic(), time.time())
@@ -204,7 +219,7 @@ def exercise(port, pid, seconds, rate, output, *, payload, rows, stream,
                     raise
                 finally:
                     item = observation(i, due, began, (time.monotonic(), time.time()), anchor)
-                    item.update(count=n, error=error, error_kind=kind)
+                    item.update(stream=streams[i % stream_count], count=n, error=error, error_kind=kind)
                     queries.append(item)
         except Exception:
             abort.set()
@@ -215,7 +230,8 @@ def exercise(port, pid, seconds, rate, output, *, payload, rows, stream,
     monitor_thread = threading.Thread(target=monitor, name='resource-monitor')
     before = after = after_drain = client_before = client_after = None
     elapsed = drain_seconds = None
-    result = dict(duration_s=seconds, rows_per_request=rows, requests=count, workers=workers,
+    result = dict(streams=streams, routing='request_id modulo stream count',
+                  duration_s=seconds, rows_per_request=rows, requests=count, workers=workers,
                   offered_start_wall_s=anchor[1] + start - anchor[0],
                   offered_rows_per_s=rate * rows, query_requests_per_s=query_rate,
                   payload_bytes=body_bytes, payload_sha256=hashlib.sha256(payload).hexdigest(),
@@ -250,16 +266,23 @@ def exercise(port, pid, seconds, rate, output, *, payload, rows, stream,
             raise AssertionError('incomplete query accounting')
         if errors:
             raise RuntimeError(errors)
-        validate_query_counts(queries, observations, rows, warmup)
+        for target in streams:
+            validate_query_counts([q for q in queries if q['stream'] == target],
+                                  [o for o in observations if o['stream'] == target],
+                                  rows, warmup // stream_count)
         phase[0] = 'verify_after_load'
-        verify_requests(port, stream, rows, count + warmup)
+        verify_dataset(port, streams, rows, count + warmup)
         phase[0] = 'drain'
         drain_before = snapshot(pid)
-        drain_seconds = drain(root, stream, drain_timeout)
+        drain_seconds = drain(root, streams, drain_timeout)
+        result['load_end_to_drain_s'] = time.monotonic() - (start + elapsed)
         after_drain = snapshot(pid)
+        result['storage'] = storage_summary(root, streams, (count + warmup) * rows,
+                                            disk_before, disk_counters(pid))
+        result['vm_hwm_bytes'] = after_drain['vm_hwm_bytes']
         result['drain_cpu_s'] = after_drain['cpu_s'] - drain_before['cpu_s']
         phase[0] = 'verify_after_drain'
-        verify_requests(port, stream, rows, count + warmup)
+        verify_dataset(port, streams, rows, count + warmup)
         result['verified_rows_before_and_after_drain'] = (count + warmup) * rows
         result['verified_unique_request_rows'] = True
     except BaseException as error:
@@ -327,6 +350,10 @@ def add_arguments(parser, *, seconds=300, rate=20):
     parser.add_argument('--requests-per-second', type=float, default=rate)
     parser.add_argument('--pairs', type=int, default=1)
     parser.add_argument('--cpus', default='2,4,6,8')
+    parser.add_argument('--streams', type=int, default=1,
+                        help='round-robin streams at unchanged aggregate rate, four warmups each')
+    parser.add_argument('--no-trace-io', action='store_true',
+                        help='disable strace syscall accounting to avoid tracing overhead')
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--diagnostics', action='store_true', help='100 ms bounded process/thread/host diagnostics in every arm')
     parser.add_argument('--diagnostic-max-mib', type=int, default=256)
@@ -342,6 +369,8 @@ def validate_arguments(parser, args):
         parser.error('seconds must be 1..3600 and pairs 1..100')
     if not math.isfinite(args.requests_per_second) or not 1 <= args.seconds * args.requests_per_second <= MAX_REQUESTS:
         parser.error('offered request count must be 1..100000')
+    if not 1 <= args.streams <= min(64, int(args.seconds * args.requests_per_second)):
+        parser.error('streams must be 1..64 with at least one timed request per stream')
     if not 1 <= args.workers <= 16 or not 1 <= args.diagnostic_max_mib <= 1024:
         parser.error('workers must be 1..16 and diagnostic-max-mib 1..1024')
     for value in (args.max_lag_seconds, args.request_timeout, args.drain_timeout):
@@ -370,7 +399,7 @@ def run_experiments(args, action, persisted_check):
             output = root / (name + '-samples.json')
             result = run_arm(getattr(args, arm).resolve(), root, arm, pair, [], args.cpus,
                              lambda port, pid: action(port, pid, output),
-                             persisted_restart_check=persisted_check)
+                             persisted_restart_check=persisted_check, trace_io=not args.no_trace_io)
             result.update(arm=arm, pair=pair, arm_order=order)
             document = json.loads(output.read_text())
             document['result'] = result
@@ -381,11 +410,16 @@ def run_experiments(args, action, persisted_check):
 
 
 def workload_options(args):
-    return dict(workers=args.workers, diagnostics=args.diagnostics,
+    return dict(stream_count=args.streams, workers=args.workers, diagnostics=args.diagnostics,
                 diagnostic_max_bytes=args.diagnostic_max_mib * 2**20,
                 phase_align=not args.no_phase_align, max_lag=args.max_lag_seconds,
                 request_timeout=args.request_timeout, drain_timeout=args.drain_timeout,
                 max_staging_bytes=args.max_staging_mib * 2**20)
+
+
+def verify_restart(port, args, base, rows):
+    requests = int(args.seconds * args.requests_per_second) + 4 * args.streams
+    return verify_dataset(port, stream_names(base, args.streams), rows, requests)
 
 
 def main():
@@ -396,8 +430,7 @@ def main():
     run_experiments(args,
                     lambda port, pid, output: test(port, pid, args.seconds, args.requests_per_second,
                                                   output, **workload_options(args)),
-                    lambda port: verify_requests(port, 'benchsustained', 1000,
-                                                 int(args.seconds * args.requests_per_second) + 4))
+                    lambda port: verify_restart(port, args, 'benchsustained', 1000))
 
 
 if __name__ == '__main__':

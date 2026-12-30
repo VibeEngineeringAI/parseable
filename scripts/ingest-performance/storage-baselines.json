@@ -1,0 +1,16 @@
+[
+  {
+    "name": "local-store",
+    "runner": "sustained.py",
+    "arguments": ["--streams", "1", "--seconds", "300", "--requests-per-second", "20", "--workers", "4"],
+    "payload_sha256": "a30c9650dbd8de772cd13e6dd8c5f213898afd6cf9ad224aec1a4057c084f0f9",
+    "rows_including_warmup": 6004000
+  },
+  {
+    "name": "multi-stream",
+    "runner": "mixed.py",
+    "arguments": ["--streams", "4", "--seconds", "60", "--requests-per-second", "2", "--queries-per-second", "2", "--workers", "4", "--rows", "8204", "--fields", "127"],
+    "payload_sha256": "7b49574473610f89591dfcb92ca7bc471d1ba1aba9a7c0346f434e99117bec4c",
+    "rows_including_warmup": 1115744
+  }
+]

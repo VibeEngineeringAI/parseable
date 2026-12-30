@@ -5,9 +5,9 @@ import hashlib
 import json
 import math
 
-from run import identified, verify_requests
+from run import identified
 from sustained import (CLIENT_BODY_BUDGET, HTTP_LIMIT, MAX_REQUESTS, add_arguments,
-                       exercise, run_experiments, validate_arguments, workload_options)
+                       exercise, run_experiments, validate_arguments, verify_restart, workload_options)
 
 
 def compact_payload(rows=8204, fields=127):
@@ -22,15 +22,16 @@ def compact_payload(rows=8204, fields=127):
     return b'[' + b','.join(prefix + str(i).encode() + b'}' for i in range(rows)) + b']'
 
 
-def preflight(payload, rows, fields, requests, workers):
+def preflight(payload, rows, fields, requests, workers, streams=1):
     """Check an actual encoded request, including its identity, before starting any server."""
-    body = identified(payload, requests + 3)
+    last_id = requests + 4 * streams - 1
+    body = identified(payload, last_id)
     if len(body) >= HTTP_LIMIT:
         raise ValueError(f'HTTP body is {len(body)} bytes; must be below {HTTP_LIMIT}')
     if (workers + 2) * max(len(payload), len(body)) > CLIENT_BODY_BUDGET:
         raise ValueError('client body budget exceeded')
     decoded = json.loads(body)
-    expected_id = f'{requests + 3:08d}'
+    expected_id = f'{last_id:08d}'
     if len(decoded) != rows or any(len(row) != fields or row['request_id'] != expected_id
                                   or row['row_id'] != i for i, row in enumerate(decoded)):
         raise AssertionError('encoded body failed field/identity preflight')
@@ -59,7 +60,7 @@ def main():
     payload = compact_payload(args.rows, args.fields)
     try:
         metadata = preflight(payload, args.rows, args.fields,
-                             int(args.seconds * args.requests_per_second), args.workers)
+                             int(args.seconds * args.requests_per_second), args.workers, args.streams)
     except ValueError as error:
         parser.error(str(error))
     print(json.dumps(dict(preflight=metadata)), flush=True)
@@ -72,8 +73,7 @@ def main():
         return result
 
     run_experiments(args, action,
-                    lambda port: verify_requests(port, 'benchmixed', args.rows,
-                                                 int(args.seconds * args.requests_per_second) + 4))
+                    lambda port: verify_restart(port, args, 'benchmixed', args.rows))
 
 
 if __name__ == '__main__':
