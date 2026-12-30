@@ -32,6 +32,8 @@ use std::{
     time::Duration,
 };
 
+use chrono::{NaiveDate, Utc};
+use parseable_common::time::extract_datetime;
 use parseable_hottier::{
     DiskBudget, StreamKey,
     planner::{self, WorkItem},
@@ -40,9 +42,10 @@ use tracing::{debug, info, warn};
 
 use super::{GLOBAL_HOTTIER, HotTierError, HotTierManager, StreamSyncState};
 use crate::{
+    handlers::http::health_check::is_shutting_down,
     metrics::HOT_TIER_DOWNLOAD_OUTCOMES,
-    parseable::{DEFAULT_TENANT, PARSEABLE},
-    storage::partial_path,
+    parseable::{DEFAULT_TENANT, PARSEABLE, Stream},
+    storage::{object_storage::is_registered, partial_path},
     tenants::TENANT_METADATA,
 };
 
@@ -61,32 +64,36 @@ pub(crate) struct UploadedFile {
     pub size: u64,
 }
 
-/// Keeps `files` in the hot tier of their stream if this node has one.
+/// Keeps `files` in the hot tier of `stream`, the instance that uploaded them,
+/// if this node has one.
 pub(crate) async fn keep_uploaded_files(
-    stream: &str,
+    stream: &Arc<Stream>,
     tenant_id: &Option<String>,
     files: impl Iterator<Item = UploadedFile>,
 ) {
     let Some(manager) = GLOBAL_HOTTIER.get() else {
         return;
     };
-    if !manager.check_stream_hot_tier_exists(stream, tenant_id)
+    if is_shutting_down()
+        || !manager.check_stream_hot_tier_exists(&stream.stream_name, tenant_id)
         || tenant_id
             .as_deref()
             .is_some_and(|tenant| TENANT_METADATA.is_workspace_suspended(tenant))
     {
         return;
     }
-    let (stream, tenant_id, files) = (stream.to_owned(), tenant_id.clone(), files.collect());
+    let (instance, tenant_id, files) = (stream.clone(), tenant_id.clone(), files.collect());
     // On its own task: a caller that goes away must not release the locks
     // while a blocking link or copy is still running.
     let kept = tokio::spawn(async move {
         let Some(budget) = manager.shared_disk_budget().await else {
             return;
         };
+        let stream = &instance.stream_name;
         let window = PARSEABLE.options.hot_tier_latest_minutes;
+        let wanted = |files| still_wanted(files, &instance, &tenant_id);
         match manager
-            .adopt(&stream, &tenant_id, files, window, &budget)
+            .adopt(stream, &tenant_id, files, wanted, window, &budget)
             .await
         {
             Ok(0) => {}
@@ -107,13 +114,42 @@ pub(crate) async fn keep_uploaded_files(
     }
 }
 
+/// Which of the `files` of `stream` may still go into the hot tier. To be asked
+/// under the lock of the hot tier, as all of this can change until then.
+fn still_wanted(
+    files: Vec<UploadedFile>,
+    stream: &Arc<Stream>,
+    tenant_id: &Option<String>,
+) -> Vec<UploadedFile> {
+    // A shutdown aborts the regular passes and what they have reserved. And a
+    // stream of the same name has its own files and quota.
+    if is_shutting_down() || !is_registered(stream, tenant_id) {
+        return Vec::new();
+    }
+    let retention = stream.get_retention();
+    let first_date = retention.and_then(|it| it.retain_until(Utc::now().date_naive()));
+    retained(files, first_date)
+}
+
+/// Retention takes the same lock when it prunes the hot tier. What it has
+/// deleted before is older than `first_date`, and what is put there earlier it
+/// deletes itself.
+fn retained(mut files: Vec<UploadedFile>, first_date: Option<NaiveDate>) -> Vec<UploadedFile> {
+    if let Some(first) = first_date {
+        files.retain(|file| extract_datetime(&file.path).is_some_and(|at| at.date() >= first));
+    }
+    files
+}
+
 impl HotTierManager {
-    /// Returns how many of `files` are new in the hot tier.
+    /// Returns how many of `files` are new in the hot tier. Of those, `wanted`
+    /// picks the ones to keep once nothing else changes the hot tier.
     async fn adopt(
         &self,
         stream: &str,
         tenant_id: &Option<String>,
         files: Vec<UploadedFile>,
+        wanted: impl FnOnce(Vec<UploadedFile>) -> Vec<UploadedFile>,
         latest_minutes: u64,
         disk_budget: &DiskBudget,
     ) -> Result<u64, HotTierError> {
@@ -136,21 +172,26 @@ impl HotTierManager {
             // The hot tier was switched off in the meantime, and maybe on again.
             return Ok(0);
         }
+        // Only a pass knows the newest file of the stream, where the window
+        // ends. Without one, a backlog could be taken for the latest files.
+        let Some(watermark) = state.runtime.lock().await.source_watermark() else {
+            return Ok(0);
+        };
+        let files = wanted(files);
+        if files.is_empty() {
+            return Ok(0);
+        }
         let quota = self.read_hot_tier_config(stream, tenant_id).await?.size;
         let stream_root = self.stream_root(stream, tenant_id);
 
-        let watermark = state.runtime.lock().await.source_watermark();
         let cache_root = self.hot_tier_path;
         let (work, mut staged, link) = tokio::task::spawn_blocking(move || {
             let sizes = files.iter().map(|file| (file.path.as_str(), file.size));
             let valid = planner::local_file_matches_expected_size;
             let mut work = planner::build_work(sizes, latest_minutes, cache_root, valid).items;
-            // The window ends at the newest file of the stream, which is not
-            // necessarily among the uploads.
-            if let Some(watermark) = watermark {
-                let cutoff = watermark - chrono::Duration::minutes(latest_minutes as i64);
-                work.retain(|item| item.timestamp > cutoff);
-            }
+            // The newest file is not necessarily among the uploads.
+            let cutoff = watermark - chrono::Duration::minutes(latest_minutes as i64);
+            work.retain(|item| item.timestamp > cutoff);
             let link =
                 (files.first()).is_some_and(|file| same_filesystem(&file.staged, cache_root));
             let staged: HashMap<_, _> = files

@@ -21,6 +21,7 @@ use std::num::NonZeroU32;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use chrono::NaiveDate;
 use clokwerk::AsyncScheduler;
 use clokwerk::Job;
 use clokwerk::TimeUnits;
@@ -113,6 +114,14 @@ pub struct Task {
     description: String,
     action: Action,
     days: NonZeroU32,
+}
+
+impl Retention {
+    /// The first date that is kept on `today`, if any date is deleted at all.
+    pub(crate) fn retain_until(&self, today: NaiveDate) -> Option<NaiveDate> {
+        let days = self.tasks.iter().map(|task| task.days.get()).min()?;
+        Some(action::get_retain_until(today, u64::from(days)))
+    }
 }
 
 impl Task {
@@ -323,7 +332,7 @@ mod action {
         }
     }
 
-    fn get_retain_until(current_date: NaiveDate, days: u64) -> NaiveDate {
+    pub(super) fn get_retain_until(current_date: NaiveDate, days: u64) -> NaiveDate {
         current_date - Days::new(days)
     }
 

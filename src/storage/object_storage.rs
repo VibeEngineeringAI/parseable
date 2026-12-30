@@ -1968,7 +1968,12 @@ async fn sync_staged_stream(
 ) -> Result<StreamSync, ObjectStorageError> {
     let stream_name = stream.stream_name.clone();
     let phase = limits
-        .stream_sync(upload_staged_parquet(&storage, stream, &tenant_id, limits))
+        .stream_sync(upload_staged_parquet(
+            &storage,
+            stream.clone(),
+            &tenant_id,
+            limits,
+        ))
         .await?;
     let (upload_context, uploaded_files) = match phase {
         UploadPhase::Published {
@@ -1986,7 +1991,7 @@ async fn sync_staged_stream(
         path: file.manifest_file.file_path.clone(),
         size: file.manifest_file.file_size,
     });
-    keep_uploaded_files(&stream_name, &tenant_id, kept).await;
+    keep_uploaded_files(&stream, &tenant_id, kept).await;
 
     // Calculate stats after snapshot update so uploads are visible before stats work starts.
     calculate_stats_for_uploaded_files(
@@ -2006,7 +2011,7 @@ async fn sync_staged_stream(
 }
 
 /// Whether `stream` is still the live, non-deleting instance registered under its name.
-fn is_registered(stream: &Arc<Stream>, tenant_id: &Option<String>) -> bool {
+pub(crate) fn is_registered(stream: &Arc<Stream>, tenant_id: &Option<String>) -> bool {
     !stream.is_deleting()
         && PARSEABLE
             .get_stream(&stream.stream_name, tenant_id)

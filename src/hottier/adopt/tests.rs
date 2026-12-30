@@ -22,7 +22,7 @@ use parseable_hottier::STREAM_HOT_TIER_FILENAME;
 use tempfile::TempDir;
 
 use super::*;
-use crate::utils::disk::DiskUtil;
+use crate::{storage::retention::Retention, utils::disk::DiskUtil};
 
 const SIZE: u64 = 100;
 
@@ -34,8 +34,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A stream `logs` whose hot tier has room for `files` files.
-    fn new(files: u64) -> Self {
+    /// A stream `logs` whose hot tier has room for `files` files, after a pass
+    /// that has found one of 12:01.
+    async fn new(files: u64) -> Self {
         let root = tempfile::tempdir().unwrap().keep();
         let root: &'static Path = Box::leak(root.into_boxed_path());
         let (sender, _) = tokio::sync::mpsc::unbounded_channel();
@@ -51,6 +52,7 @@ impl Fixture {
             root,
         };
         fixture.enable(files);
+        fixture.set_watermark(1).await;
         fixture
     }
 
@@ -76,9 +78,23 @@ impl Fixture {
         }
     }
 
+    async fn set_watermark(&self, minute: u32) {
+        let at = format!("2026-07-16T12:{minute:02}:00Z").parse().unwrap();
+        let state = self.state().await;
+        state.runtime.lock().await.set_source_watermark(at);
+    }
+
     async fn adopt(&self, files: Vec<UploadedFile>) -> Result<u64, HotTierError> {
+        self.adopt_wanted(files, |files| files).await
+    }
+
+    async fn adopt_wanted(
+        &self,
+        files: Vec<UploadedFile>,
+        wanted: impl FnOnce(Vec<UploadedFile>) -> Vec<UploadedFile>,
+    ) -> Result<u64, HotTierError> {
         self.manager
-            .adopt("logs", &None, files, 15, &self.budget)
+            .adopt("logs", &None, files, wanted, 15, &self.budget)
             .await
     }
 
@@ -103,7 +119,7 @@ fn path(minute: u32) -> String {
 
 #[tokio::test]
 async fn uploaded_file_is_linked_and_accounted_for_once() {
-    let fixture = Fixture::new(3);
+    let fixture = Fixture::new(3).await;
     let file = fixture.uploaded(1);
     let staged = file.staged.clone();
     let inode = fs::metadata(&staged).unwrap().ino();
@@ -124,7 +140,7 @@ async fn uploaded_file_is_linked_and_accounted_for_once() {
 
 #[tokio::test]
 async fn link_takes_no_disk_space_but_a_copy_does() {
-    let mut fixture = Fixture::new(3);
+    let mut fixture = Fixture::new(3).await;
     let usage = DiskUtil {
         total_space: 1000,
         available_space: 250,
@@ -180,12 +196,12 @@ fn copy_appears_complete_or_not_at_all() {
 
 #[tokio::test]
 async fn late_uploads_do_not_replace_newer_files() {
-    let fixture = Fixture::new(2);
+    let fixture = Fixture::new(2).await;
     let newest = vec![fixture.uploaded(40), fixture.uploaded(41)];
     assert_eq!(fixture.adopt(newest).await.unwrap(), 2);
-    let watermark = "2026-07-16T12:41:00Z".parse().unwrap();
+    fixture.set_watermark(41).await;
     let state = fixture.state().await;
-    state.runtime.lock().await.set_source_watermark(watermark);
+    let watermark = state.runtime.lock().await.source_watermark();
 
     // In the window, but there is no room, and out of it.
     for late in [30, 5] {
@@ -198,12 +214,12 @@ async fn late_uploads_do_not_replace_newer_files() {
     assert_eq!(fixture.adopt(vec![fixture.uploaded(42)]).await.unwrap(), 1);
     assert_eq!(fixture.kept().await, (vec![41, 42], 2 * SIZE));
     let runtime = state.runtime.lock().await;
-    assert_eq!(runtime.source_watermark(), Some(watermark));
+    assert_eq!(runtime.source_watermark(), watermark);
 }
 
 #[tokio::test]
 async fn failed_link_is_left_to_the_next_pass() {
-    let fixture = Fixture::new(2);
+    let fixture = Fixture::new(2).await;
     let file = fixture.uploaded(1);
     fs::write(&file.staged, b"another length").unwrap();
 
@@ -216,7 +232,7 @@ async fn failed_link_is_left_to_the_next_pass() {
 
 #[tokio::test]
 async fn running_pass_is_not_waited_for() {
-    let fixture = Fixture::new(2);
+    let fixture = Fixture::new(2).await;
     let state = fixture.state().await;
     let pass = state.sync.lock().await;
     assert_eq!(fixture.adopt(vec![fixture.uploaded(1)]).await.unwrap(), 0);
@@ -226,13 +242,14 @@ async fn running_pass_is_not_waited_for() {
 
 #[tokio::test]
 async fn nothing_is_put_into_a_hot_tier_that_was_removed() {
-    let fixture = Fixture::new(2);
+    let fixture = Fixture::new(2).await;
     fixture.manager.remove_stream("logs", &None).await;
     assert!(fixture.adopt(vec![fixture.uploaded(1)]).await.is_err());
     assert!(!fixture.root.join("logs").exists());
 
     // Removed while the uploads waited for their turn, and created again.
     fixture.enable(2);
+    fixture.set_watermark(1).await;
     let old = fixture.state().await;
     let removal = old.sync.lock().await;
     let (kept, ()) = tokio::join!(fixture.adopt(vec![fixture.uploaded(1)]), async {
@@ -248,7 +265,7 @@ async fn nothing_is_put_into_a_hot_tier_that_was_removed() {
 
 #[tokio::test]
 async fn removal_waits_for_uploads_and_takes_their_files() {
-    let fixture = Fixture::new(2);
+    let fixture = Fixture::new(2).await;
     let state = fixture.state().await;
     let adopting = state.sync.lock().await;
     let removal = fixture.manager.remove_stream("logs", &None);
@@ -263,13 +280,135 @@ async fn removal_waits_for_uploads_and_takes_their_files() {
 
 #[tokio::test]
 async fn deleted_tenants_get_no_files() {
-    let fixture = Fixture::new(2);
+    let fixture = Fixture::new(2).await;
     let tenant = Some("gone".to_owned());
     let file = fixture.uploaded(1);
     let kept = fixture
         .manager
-        .adopt("logs", &tenant, vec![file], 15, &fixture.budget)
+        .adopt("logs", &tenant, vec![file], |it| it, 15, &fixture.budget)
         .await;
     assert_eq!(kept.unwrap(), 0);
     assert!(!fixture.root.join("gone").exists());
+}
+
+/// While it is removed, no state is loaded that would outlive it.
+#[tokio::test]
+async fn removal_without_a_state_shuts_out_uploads() {
+    let fixture = Fixture::new(2).await;
+    fixture.manager.invalidate_state("logs", &None).await;
+    let key: StreamKey = (None, "logs".to_owned());
+    let removing = fixture.manager.state_init_lock(&key).await;
+    let removing = removing.lock().await;
+    let upload = fixture.adopt(vec![fixture.uploaded(1)]);
+    let removal = fixture.manager.remove_stream("logs", &None);
+    tokio::pin!(upload, removal);
+    for _ in 0..3 {
+        assert!(futures::poll!(&mut removal).is_pending());
+        assert!(futures::poll!(&mut upload).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(removing);
+    let (kept, ()) = tokio::join!(upload, removal);
+    assert!(kept.is_err());
+    assert!(!fixture.root.join("logs").exists());
+    assert!(fixture.manager.state_cache.read().await.is_empty());
+}
+
+/// A second lock would let a load run while the hot tier is deleted.
+#[tokio::test]
+async fn whoever_waits_for_a_state_waits_for_the_same_lock() {
+    let fixture = Fixture::new(2).await;
+    let manager = &fixture.manager;
+    let key: StreamKey = (None, "logs".to_owned());
+    manager.invalidate_state("logs", &None).await;
+
+    let waiting = manager.state_init_lock(&key).await;
+    let is_same = async || Arc::ptr_eq(&waiting, &manager.state_init_lock(&key).await);
+    fixture.state().await;
+    assert!(is_same().await, "after a load");
+    manager.remove_stream("logs", &None).await;
+    assert!(is_same().await, "after a removal");
+    assert!(manager.get_or_load_state("logs", &None).await.is_err());
+    assert!(is_same().await, "after a failed load");
+    drop(waiting);
+
+    // Nobody has it anymore, and the next lock clears it away.
+    assert!(manager.get_or_load_state("logs", &None).await.is_err());
+    let other: StreamKey = (None, "other".to_owned());
+    let _other = manager.state_init_lock(&other).await;
+    let locks = manager.state_init_locks.lock().await;
+    assert_eq!(locks.keys().collect::<Vec<_>>(), [&other]);
+}
+
+#[tokio::test]
+async fn backlog_is_not_kept_before_the_first_pass() {
+    let fixture = Fixture::new(2).await;
+    fixture.manager.invalidate_state("logs", &None).await;
+    let state = fixture.state().await;
+    assert!(state.runtime.lock().await.source_watermark().is_none());
+    assert_eq!(fixture.adopt(vec![fixture.uploaded(1)]).await.unwrap(), 0);
+    assert_eq!(fixture.kept().await, (vec![], 0));
+}
+
+/// A deletion or a shutdown may come while an upload waits for its turn.
+#[tokio::test]
+async fn uploads_are_checked_again_after_the_wait() {
+    let fixture = Fixture::new(2).await;
+    let state = fixture.state().await;
+    let pass = state.sync.lock().await;
+    let wanted = std::cell::Cell::new(true);
+    let files = vec![fixture.uploaded(1)];
+    let upload = fixture.adopt_wanted(files, |files| if wanted.get() { files } else { vec![] });
+    tokio::pin!(upload);
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut upload).await;
+    assert!(early.is_err());
+    wanted.set(false);
+    drop(pass);
+    assert_eq!(upload.await.unwrap(), 0);
+    assert_eq!(fixture.kept().await, (vec![], 0));
+}
+
+#[tokio::test]
+async fn only_the_registered_stream_keeps_its_files() {
+    crate::parseable::install_default_test_parseable();
+    let fixture = Fixture::new(2).await;
+    let name = format!("adopt-{}", ulid::Ulid::new()).to_lowercase();
+    let create = || {
+        let metadata = crate::metadata::LogStreamMetadata::default();
+        let options = PARSEABLE.options.clone();
+        PARSEABLE
+            .streams
+            .get_or_create(options, name.clone(), metadata, None, &None)
+    };
+    let wanted = |stream| still_wanted(vec![fixture.uploaded(1)], stream, &None).len();
+    let old = create();
+    assert_eq!(wanted(&old), 1);
+    old.mark_deleting();
+    assert_eq!(wanted(&old), 0);
+
+    PARSEABLE.streams.delete(&name, &None);
+    let new = create();
+    old.clear_deleting();
+    assert_eq!((wanted(&old), wanted(&new)), (0, 1));
+    PARSEABLE.streams.delete(&name, &None);
+}
+
+#[test]
+fn what_retention_deletes_is_not_kept() {
+    let retention: Retention = serde_json::from_value(serde_json::json!([
+        {"description": "", "action": "delete", "duration": "2d"}
+    ]))
+    .unwrap();
+    let day = |day| NaiveDate::from_ymd_opt(2026, 7, day).unwrap();
+    let kept = |today| {
+        let file = UploadedFile {
+            staged: PathBuf::new(),
+            path: path(1),
+            size: SIZE,
+        };
+        retained(vec![file], retention.retain_until(today)).len()
+    };
+    // The file is of July 16.
+    assert_eq!((kept(day(18)), kept(day(19))), (1, 0));
+    assert_eq!(Retention::default().retain_until(day(19)), None);
 }

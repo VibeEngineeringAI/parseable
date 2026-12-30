@@ -25,7 +25,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex, OnceLock,
+        Arc, Mutex as StdMutex, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -276,7 +276,8 @@ pub struct HotTierManager {
     hot_tier_path: &'static Path,
     tenant_gates: AsyncMutex<HashMap<String, Arc<AsyncRwLock<bool>>>>,
     state_cache: AsyncRwLock<HashMap<StreamKey, Arc<StreamSyncState>>>,
-    state_init_locks: AsyncMutex<HashMap<StreamKey, Arc<AsyncMutex<()>>>>,
+    /// Alive for as long as somebody holds or waits for them.
+    state_init_locks: AsyncMutex<HashMap<StreamKey, Weak<AsyncMutex<()>>>>,
     tasks: AsyncRwLock<HashMap<StreamKey, StreamTasks>>,
     sender: mpsc::UnboundedSender<HotTierMessage>,
 }
@@ -407,16 +408,20 @@ impl HotTierManager {
         .await;
     }
 
-    /// Lazy-load and cache reconstructible local state for a (tenant, stream) pair.
+    /// The lock under which the state of a stream is loaded, and its hot tier
+    /// deleted. Everyone gets the same one while anyone has it.
     async fn state_init_lock(&self, key: &StreamKey) -> Arc<AsyncMutex<()>> {
-        self.state_init_locks
-            .lock()
-            .await
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        let mut locks = self.state_init_locks.lock().await;
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
     }
 
+    /// Lazy-load and cache reconstructible local state for a (tenant, stream) pair.
     async fn get_or_load_state(
         &self,
         stream: &str,
@@ -462,11 +467,7 @@ impl HotTierManager {
             runtime: AsyncMutex::new(runtime),
             ..StreamSyncState::default()
         });
-        self.state_cache
-            .write()
-            .await
-            .insert(key.clone(), state.clone());
-        self.state_init_locks.lock().await.remove(&key);
+        self.state_cache.write().await.insert(key, state.clone());
         Ok(state)
     }
 
@@ -507,9 +508,13 @@ impl HotTierManager {
     /// Stop the hot tier of a stream and delete its files.
     async fn remove_stream(&self, stream: &str, tenant_id: &Option<String>) {
         self.abort_stream_tasks(stream, tenant_id).await;
-        // Uploads put files into the hot tier, too. Those that got this far
-        // finish first, and later ones find that the state is gone.
-        let state = self.get_or_load_state(stream, tenant_id).await.ok();
+        let key: StreamKey = (tenant_id.clone(), stream.to_owned());
+        // Uploads put files into the hot tier, too. Those that have its state
+        // finish first, and then find that it is gone. The others cannot load
+        // it before the directory is gone, and with it the configuration.
+        let init_lock = self.state_init_lock(&key).await;
+        let _init_guard = init_lock.lock().await;
+        let state = self.state_cache.read().await.get(&key).cloned();
         let _sync = match &state {
             Some(state) => Some(state.sync.lock().await),
             None => None,
@@ -549,10 +554,6 @@ impl HotTierManager {
 
         self.state_cache
             .write()
-            .await
-            .retain(|(state_tenant, _), _| state_tenant != &tenant);
-        self.state_init_locks
-            .lock()
             .await
             .retain(|(state_tenant, _), _| state_tenant != &tenant);
 
