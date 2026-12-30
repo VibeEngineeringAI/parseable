@@ -61,6 +61,8 @@ fn schema() -> Arc<Schema> {
 }
 
 fn new_stream(name: &str, staging: &Path, format: &ObjectStoreFormat) -> Arc<Stream> {
+    // The service does it before an answer, for the directory of the process.
+    file_numbers::keep_reserved(staging).unwrap();
     let options = Options {
         local_staging_path: staging.to_path_buf(),
         row_group_size: 262_144,

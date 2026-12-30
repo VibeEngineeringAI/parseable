@@ -80,15 +80,18 @@ struct Numbers {
 static NUMBERS: LazyLock<Mutex<HashMap<PathBuf, Numbers>>> = LazyLock::new(Default::default);
 
 /// Reserves more numbers if few are left, which writes to the disk. The others
-/// do not, once this was called, so that they can be called under locks.
+/// never use the disk, so that they can be called under locks. They fail if
+/// this did not succeed once.
 pub(crate) fn keep_reserved(staging: &Path) -> io::Result<()> {
-    with(staging, |numbers| {
-        if numbers.left() < KEPT_RESERVED {
-            let directory = numbers.last.directory;
-            numbers.reserved = reserve(staging, directory, numbers.reserved)?;
-        }
-        Ok(())
-    })
+    let mut all = NUMBERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(numbers) = all.get_mut(staging) else {
+        all.insert(staging.to_owned(), read(staging)?);
+        return Ok(());
+    };
+    if numbers.left() < KEPT_RESERVED {
+        numbers.reserved = reserve(staging, numbers.last.directory, numbers.reserved)?;
+    }
+    Ok(())
 }
 
 /// The number of the file started last in the staging directory `staging`,
@@ -130,13 +133,10 @@ impl Numbers {
 
 fn with<T>(staging: &Path, run: impl FnOnce(&mut Numbers) -> io::Result<T>) -> io::Result<T> {
     let mut all = NUMBERS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(numbers) = all.get_mut(staging) {
-        return run(numbers);
+    match all.get_mut(staging) {
+        Some(numbers) => run(numbers),
+        None => Err(io::Error::other("no file numbers are reserved")),
     }
-    let mut numbers = read(staging)?;
-    let result = run(&mut numbers);
-    all.insert(staging.to_owned(), numbers);
-    result
 }
 
 fn read(staging: &Path) -> io::Result<Numbers> {
@@ -199,10 +199,30 @@ mod tests {
         super::next(staging, Rows::Answered).unwrap()
     }
 
+    fn restart(staging: &Path) {
+        forget(staging);
+        keep_reserved(staging).unwrap();
+    }
+
+    /// Conversions hold locks meanwhile, and ask once for each file.
+    #[test]
+    fn only_reserving_uses_the_disk() {
+        let staging = tempfile::tempdir().unwrap();
+        let staging = staging.path();
+        for rows in [Rows::Answered, Rows::Recovered] {
+            assert!(super::next(staging, rows).is_err());
+        }
+        assert!(last(staging).is_err());
+        assert_eq!(staging.read_dir().unwrap().count(), 0);
+        keep_reserved(staging).unwrap();
+        assert_eq!(next(staging), last(staging).unwrap());
+    }
+
     #[test]
     fn numbers_only_go_up_whatever_the_clock_says() {
         let staging = tempfile::tempdir().unwrap();
         let staging = staging.path();
+        keep_reserved(staging).unwrap();
         let first = next(staging);
         assert_eq!(FileNumber::of(first.into_id()), first);
         assert_eq!(last(staging).unwrap(), first);
@@ -212,7 +232,7 @@ mod tests {
 
         // Nothing in the state depends on the time, so a restart with another
         // clock is a restart.
-        forget(staging);
+        restart(staging);
         let recovered = super::next(staging, Rows::Recovered).unwrap();
         let after_restart = last(staging).unwrap();
         assert_eq!(after_restart.directory, first.directory);
@@ -232,8 +252,8 @@ mod tests {
                 first.directory | MAX + 1
             ),
         ] {
-            forget(staging);
             fs::write(staging.join(STATE_FILE), state).unwrap();
+            restart(staging);
             let last = last(staging).unwrap();
             assert_ne!(last.directory, first.directory);
             assert!(last.directory <= MAX && last.number <= MAX);
@@ -248,6 +268,7 @@ mod tests {
     fn numbers_beyond_those_reserved_are_written_first() {
         let staging = tempfile::tempdir().unwrap();
         let staging = staging.path();
+        keep_reserved(staging).unwrap();
         let first = next(staging);
         let recovered = |_| super::next(staging, Rows::Recovered);
         let before = (0..RESERVED_AT_ONCE)
@@ -262,7 +283,7 @@ mod tests {
         }
         let used = last(staging).unwrap();
         assert_eq!(used.number, first.number + RESERVED_AT_ONCE);
-        forget(staging);
+        restart(staging);
         assert!(recovered(0).unwrap().number > used.number);
     }
 
@@ -272,6 +293,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let staging = &parent.path().join("staging");
         fs::create_dir(staging).unwrap();
+        keep_reserved(staging).unwrap();
         while with(staging, |numbers| Ok(numbers.left())).unwrap() > LEFT_FOR_ANSWERS {
             next(staging);
         }
