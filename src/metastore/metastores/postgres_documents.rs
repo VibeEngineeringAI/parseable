@@ -588,6 +588,7 @@ impl PostgresDocuments {
         })
     }
 
+    #[cfg(test)]
     pub fn manifest_chunks<'a>(
         &'a self,
         paths: &'a [String],

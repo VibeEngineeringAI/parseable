@@ -351,6 +351,7 @@ impl Lookup<'_> {
 
 use crate::storage::{
     ObjectStorage, ObjectStorageError,
+    listed_bodies::strong_e_tag,
     object_storage::{ConditionalGetMetadata, ConditionalMetadataError},
 };
 use relative_path::RelativePath;
@@ -428,6 +429,31 @@ pub(crate) async fn read_object_manifest(
         Ok(body) => Ok(Some(Arc::new(decode_manifest_blocking(body).await?))),
         Err(ObjectStorageError::NoSuchKey(_)) => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Reads a manifest without the cache, with the strong ETag its body was
+/// served under, if the store has those.
+pub(super) async fn read_versioned_manifest(
+    storage: &dyn ObjectStorage,
+    path: &RelativePath,
+    tenant: &Option<String>,
+) -> Result<(Option<String>, Bytes), ObjectStorageError> {
+    match storage.get_metadata_versioned(path, tenant).await {
+        Ok(Some(object)) => {
+            record_manifest_get(tenant, Some(object.bytes.len() as u64));
+            let e_tag = object.version.e_tag.as_deref().and_then(strong_e_tag);
+            Ok((e_tag.map(str::to_owned), object.bytes))
+        }
+        Ok(None) => {
+            record_manifest_get(tenant, None);
+            Err(ObjectStorageError::NoSuchKey(path.to_string()))
+        }
+        Err(ConditionalMetadataError::Storage(e)) => Err(e),
+        // The store cannot say which version it serves: read it every time.
+        Err(ConditionalMetadataError::Unsupported(_) | ConditionalMetadataError::Conflict) => {
+            Ok((None, storage.get_object(path, tenant).await?))
+        }
     }
 }
 

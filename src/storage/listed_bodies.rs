@@ -189,7 +189,7 @@ fn is_read_repeatedly(object: &ObjectMeta) -> bool {
 
 /// A weak ETag does not promise identical bytes. Azure lists ETags without the
 /// quotes it serves them with.
-fn strong_e_tag(e_tag: &str) -> Option<&str> {
+pub(crate) fn strong_e_tag(e_tag: &str) -> Option<&str> {
     let e_tag = e_tag.trim();
     if e_tag.starts_with("W/") {
         return None;

@@ -2559,4 +2559,113 @@ mod wire_tests {
         other.schema_objects("logs", &None).await.unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 3);
     }
+    /// The hot tier lists the manifests of its dates on every pass, but reads
+    /// only those that the listing shows to have changed since the last one.
+    #[tokio::test]
+    async fn hot_tier_inventory_reads_only_changed_manifests() {
+        use crate::{
+            catalog::manifest::{File, Manifest},
+            hottier::SourceInventory,
+            metastore::{
+                metastore_traits::Metastore,
+                metastores::object_store_metastore::ObjectStoreMetastore,
+            },
+        };
+
+        let manifest = |sizes: &[u64]| {
+            let files = sizes.iter().map(|size| File {
+                file_path: format!("logs/{size}.parquet"),
+                file_size: *size,
+                ..File::default()
+            });
+            serde_json::to_string(&Manifest {
+                files: files.collect(),
+                ..Manifest::default()
+            })
+            .unwrap()
+        };
+        // Node, version in the listing, version the body is served in, body.
+        // `None` is a manifest that disappears between the two.
+        type Stored = (&'static str, u32, Option<(u32, String)>);
+        let objects: Arc<Mutex<Vec<Stored>>> = Arc::new(Mutex::new(vec![
+            ("a", 1, Some((1, manifest(&[1, 2])))),
+            ("b", 1, Some((1, manifest(&[3])))),
+        ]));
+        let gets = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let (objects, gets) = (objects.clone(), gets.clone());
+            serve_keep_alive(move |request| {
+                let objects = objects.lock().unwrap();
+                if let Some(name) = request.path.strip_suffix(".manifest.json") {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    let node = name.rsplit('/').next().unwrap();
+                    let (.., stored) = objects.iter().find(|(n, ..)| *n == node).unwrap();
+                    return match stored {
+                        Some((version, body)) => {
+                            (200, format!("etag: \"{version}\"\r\n"), body.clone())
+                        }
+                        None => (404, String::new(), String::new()),
+                    };
+                }
+                let contents: String = objects
+                    .iter()
+                    .map(|(node, version, _)| {
+                        format!(
+                            "<Contents><Key>logs/date=2026-01-01/{node}.manifest.json</Key>\
+                             <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                             <ETag>&quot;{version}&quot;</ETag><Size>9</Size></Contents>"
+                        )
+                    })
+                    .collect();
+                let listing = format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                );
+                (200, String::new(), listing)
+            })
+            .await
+        };
+        let store = ObjectStoreMetastore {
+            storage: config(&server.base_url).construct_client(),
+        };
+        let dates = ["date=2026-01-01".to_owned()];
+        let read = |known: SourceInventory| {
+            let (store, dates, gets) = (&store, &dates, &gets);
+            async move {
+                let result = store
+                    .get_manifest_inventory("logs", &None, dates, &known)
+                    .await;
+                (result, gets.swap(0, Ordering::SeqCst))
+            }
+        };
+        let sizes = |inventory: &SourceInventory| {
+            let files = inventory.values().flat_map(|manifest| &manifest.files);
+            files.map(|(_, size)| *size).collect::<Vec<_>>()
+        };
+
+        let (first, requests) = read(SourceInventory::new()).await;
+        let first = first.unwrap();
+        assert_eq!((sizes(&first), requests), (vec![1, 2, 3], 2));
+        let (same, requests) = read(first.clone()).await;
+        assert_eq!((sizes(&same.unwrap()), requests), (vec![1, 2, 3], 0));
+
+        // Overwritten once more after the listing: the body that was read is
+        // kept under its own version, so the next pass reads it again.
+        objects.lock().unwrap()[0] = ("a", 2, Some((3, manifest(&[1, 2, 4]))));
+        let (changed, requests) = read(first.clone()).await;
+        let changed = changed.unwrap();
+        assert_eq!((sizes(&changed), requests), (vec![1, 2, 4, 3], 1));
+        let (_, requests) = read(changed.clone()).await;
+        assert_eq!(requests, 1);
+        objects.lock().unwrap()[0].1 = 3;
+        let (settled, requests) = read(changed.clone()).await;
+        assert_eq!((sizes(&settled.unwrap()), requests), (vec![1, 2, 4, 3], 0));
+
+        // Gone from the listing: gone from the inventory. Gone after it: the
+        // pass fails rather than working with an incomplete inventory.
+        objects.lock().unwrap().pop();
+        let (fewer, _) = read(changed.clone()).await;
+        assert_eq!(sizes(&fewer.unwrap()), [1, 2, 4]);
+        objects.lock().unwrap()[0] = ("a", 4, None);
+        assert!(read(changed).await.0.is_err());
+    }
 }

@@ -14,12 +14,12 @@ macro_rules! postgres_list_streams {
         Ok($s.storage.list_streams($t).await?)
     };
 }
-macro_rules! postgres_manifest_files_for_dates {
-    (true, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $body:block) => {
+macro_rules! postgres_manifest_inventory {
+    (true, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $known:expr, $body:block) => {
         $body
     };
-    (false, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $body:block) => {
-        $s.get_manifest_files_for_dates_streaming($stream, $tenant, $dates)
+    (false, $s:ident, $stream:expr, $tenant:expr, $dates:expr, $known:expr, $body:block) => {
+        $s.manifest_inventory_streaming($stream, $tenant, $dates, $known)
             .await
     };
 }
@@ -77,6 +77,7 @@ use crate::{
         modal::{Metadata, NodeMetadata, NodeType},
         users::USERS_ROOT_DIR,
     },
+    hottier::{ManifestFiles, SourceInventory},
     metastore::{
         MetastoreError,
         metastore_traits::{
@@ -1108,20 +1109,24 @@ impl Metastore for $name {
         Ok(result?)
     }
 
-    /// Fetch manifest files for the given date keys in parallel.
+    /// Fetch the manifests of the given date keys in parallel.
+    ///
+    /// The LIST of a date carries the ETag of each manifest, so one that has
+    /// the ETag it was last read with costs no request of its own.
     ///
     /// Per-date work runs concurrently via `futures::future::try_join_all`
     /// so a slow LIST on one date does not block the others. Each date's
     /// timing is logged at info level so any pathologically slow dates
     /// (S3 retries, oversized prefixes) are visible without needing extra
     /// span instrumentation.
-    async fn get_manifest_files_for_dates(
+    async fn get_manifest_inventory(
         &self,
         stream_name: &str,
         tenant_id: &Option<String>,
         dates: &[String],
-    ) -> Result<BTreeMap<String, Vec<Manifest>>, MetastoreError> {
-        postgres_manifest_files_for_dates!($local_listing, self, stream_name, tenant_id, dates, {
+        known: &SourceInventory,
+    ) -> Result<SourceInventory, MetastoreError> {
+        postgres_manifest_inventory!($local_listing, self, stream_name, tenant_id, dates, known, {
             let inventory_limit = Arc::new(tokio::sync::Semaphore::new(16));
             let date_futures = dates.iter().map(|date| {
                 let stream = stream_name.to_string();
@@ -1154,35 +1159,51 @@ impl Metastore for $name {
                                 list_ms = t_list.elapsed().as_millis() as u64,
                                 "manifest fetch: date prefix not found"
                             );
-                            return Ok::<(String, Vec<Manifest>), MetastoreError>((date, Vec::new()));
+                            return Ok::<_, MetastoreError>(Vec::new());
                         }
                         Err(e) => return Err(e.into()),
                     };
                     let list_ms = t_list.elapsed().as_millis() as u64;
 
-                    let manifest_paths: Vec<String> = resp
+                    let listed: Vec<_> = resp
                         .objects
-                        .iter()
-                        .filter(|name| name.location.filename().unwrap().ends_with("manifest.json"))
-                        .map(|name| name.location.to_string())
+                        .into_iter()
+                        .filter(|object| object.location.filename().unwrap().ends_with("manifest.json"))
                         .collect();
-                    let manifest_count = manifest_paths.len();
+                    let manifest_count = listed.len();
 
                     let t_gets = std::time::Instant::now();
-                    let manifests = futures::stream::iter(manifest_paths)
-                        .map(|path| {
+                    let manifests = futures::stream::iter(listed)
+                        .map(|object| {
                             let tenant = tenant.clone();
                             let inventory_limit = inventory_limit.clone();
                             async move {
+                                let path = object.location.to_string();
+                                let listed = object
+                                    .e_tag
+                                    .as_deref()
+                                    .and_then(crate::storage::listed_bodies::strong_e_tag);
+                                if let Some(unchanged) = known
+                                    .get(&path)
+                                    .filter(|files| listed.is_some() && files.version.as_deref() == listed)
+                                {
+                                    return Ok::<_, MetastoreError>((path, unchanged.clone()));
+                                }
                                 let _permit = inventory_limit
                                     .acquire_owned()
                                     .await
                                     .expect("inventory semaphore remains open");
-                                let bytes = self
-                                    .storage
-                                    .get_object(&RelativePathBuf::from(path), &tenant)
+                                // The version comes with the body, not from the listing,
+                                // which an overwrite may have made outdated already.
+                                let (version, bytes) =
+                                    crate::metastore::decoded_manifest_cache::read_versioned_manifest(
+                                        &*self.storage,
+                                        RelativePath::new(&path),
+                                        &tenant,
+                                    )
                                     .await?;
-                                Ok::<Manifest, MetastoreError>(decode_manifest_blocking(bytes).await?)
+                                let manifest = decode_manifest_blocking(bytes).await?;
+                                Ok((path, Arc::new(ManifestFiles::new(version, manifest))))
                             }
                         })
                         .buffer_unordered(16)
@@ -1203,21 +1224,15 @@ impl Metastore for $name {
                             "manifest fetch per-date timing"
                         );
                     }
-                    Ok((date, manifests))
+                    Ok(manifests)
                 }
             });
 
-            let results: Vec<(String, Vec<Manifest>)> =
-                futures::future::try_join_all(date_futures).await?;
-
-            let mut result_file_list: BTreeMap<String, Vec<Manifest>> = BTreeMap::new();
-            for (date, manifests) in results {
-                if !manifests.is_empty() {
-                    result_file_list.insert(date, manifests);
-                }
-            }
-
-            Ok(result_file_list)
+            Ok(futures::future::try_join_all(date_futures)
+                .await?
+                .into_iter()
+                .flatten()
+                .collect())
         })
     }
 
