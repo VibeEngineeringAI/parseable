@@ -1422,7 +1422,7 @@ fn known_scalar_schema(
     Some(fields)
 }
 
-fn is_known_scalar_type(data_type: &DataType) -> bool {
+pub(super) fn is_known_scalar_type(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Boolean
@@ -4418,6 +4418,328 @@ mod direct_batch_tests {
                 "mismatch for {value:?} (bits={:#018x})",
                 value.to_bits()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod stored_type_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::DEFAULT_TIMESTAMP_KEY;
+    use parseable_otel::metrics::SERIES_HASH_COLUMN;
+
+    /// What `into_recordbatch` makes of `records` in a V1 or V0 dataset without partitions
+    /// whose stored fields are `stored`
+    fn batch_for(
+        stored: &HashMap<String, Arc<Field>>,
+        records: Value,
+        version: SchemaVersion,
+        infer_timestamp: bool,
+    ) -> anyhow::Result<(RecordBatch, bool)> {
+        Event::new(records, Utc::now()).into_recordbatch(
+            stored,
+            false,
+            None,
+            version,
+            &HashMap::new(),
+            infer_timestamp,
+        )
+    }
+
+    fn stored_fields<const N: usize>(fields: [(&str, DataType); N]) -> HashMap<String, Arc<Field>> {
+        fields
+            .into_iter()
+            .map(|(name, ty)| (name.to_owned(), Arc::new(Field::new(name, ty, true))))
+            .collect()
+    }
+
+    /// Commits the fields of `batch` as `merge_into_schema` does for a first event
+    fn commit(stored: &mut HashMap<String, Arc<Field>>, batch: &RecordBatch) {
+        let merged = Schema::try_merge([
+            Schema::new(stored.values().cloned().collect::<Fields>()),
+            batch.schema().as_ref().clone(),
+        ])
+        .unwrap();
+        *stored = merged
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), field.clone()))
+            .collect();
+    }
+
+    fn cells(batch: &RecordBatch, name: &str) -> Vec<String> {
+        let column = batch
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("no column {name} in {:?}", batch.schema()));
+        (0..batch.num_rows())
+            .map(|row| arrow::util::display::array_value_to_string(column, row).unwrap())
+            .collect()
+    }
+
+    const MS: DataType = DataType::Timestamp(TimeUnit::Millisecond, None);
+    const TIME: &str = "2026-01-02T03:04:05.678Z";
+
+    /// A text column with a name like a time that holds text like a time stays text when a
+    /// batch also brings a field that the dataset lacks. It had become a timestamp, and the
+    /// whole batch was refused as its schema could not be merged with the stored one.
+    #[test]
+    fn a_new_field_does_not_change_the_type_of_a_stored_text_column() {
+        let stored = stored_fields([
+            ("body_ts", DataType::Float64),
+            ("body_ts_utf8", DataType::Utf8),
+            ("msg", DataType::Utf8),
+        ]);
+        // Each is renamed to the stored sibling in this very batch, or has its name already
+        for (records, expected) in [
+            (
+                json!([
+                    {"body_ts": 1.5, "msg": "number"},
+                    {"body_ts": TIME, "msg": "text", "added": "x"},
+                    {"msg": "unrelated"},
+                ]),
+                ["", TIME, ""],
+            ),
+            (
+                json!([
+                    {"body_ts_utf8": "03:04", "msg": "a"},
+                    {"body_ts_utf8": TIME, "msg": "b"},
+                    {"body_ts_utf8": TIME, "msg": "c", "added": 1},
+                ]),
+                ["03:04", TIME, TIME],
+            ),
+        ] {
+            let (batch, is_first) = batch_for(&stored, records, SchemaVersion::V1, true).unwrap();
+            assert!(is_first);
+            assert_eq!(cells(&batch, "body_ts_utf8"), expected);
+            assert!(batch.column_by_name("added").is_some());
+            let mut committed = stored.clone();
+            commit(&mut committed, &batch);
+            for (name, field) in &stored {
+                assert_eq!(&committed[name], field);
+            }
+        }
+    }
+
+    /// A field that is only ever null has no type to store, so each batch that has it brings a
+    /// field that the dataset lacks.
+    #[test]
+    fn a_field_that_is_always_null_is_accepted_every_time() {
+        let mut stored = stored_fields([
+            ("body_ts", DataType::Float64),
+            ("body_ts_utf8", DataType::Utf8),
+        ]);
+        let before = stored.clone();
+        for _ in 0..3 {
+            let (batch, is_first) = batch_for(
+                &stored,
+                json!([{"body_ts": TIME, "parent": null}]),
+                SchemaVersion::V1,
+                true,
+            )
+            .unwrap();
+            assert!(is_first);
+            assert_eq!(cells(&batch, "body_ts_utf8"), [TIME]);
+            commit(&mut stored, &batch);
+            stored.remove(DEFAULT_TIMESTAMP_KEY);
+            assert_eq!(stored, before);
+        }
+    }
+
+    /// For every type of a stored column and value it takes: a batch gives the column the same
+    /// type and cells with and without a field that the dataset lacks.
+    #[test]
+    fn a_new_field_leaves_every_stored_column_as_it_is() {
+        let numbers = [json!(0), json!(7), json!(-7), json!(1.5), json!(u64::MAX)];
+        let texts = [
+            json!(TIME),
+            json!("Fri, 02 Jan 2026 03:04:05 +0000"),
+            json!("2026-01-02 03:04:05"),
+            json!("text"),
+        ];
+        let values = || {
+            numbers
+                .iter()
+                .chain(&texts)
+                .chain([&Value::Bool(true), &Value::Null])
+        };
+        let mut compared = 0;
+        for ty in [
+            DataType::Boolean,
+            DataType::Int64,
+            DataType::UInt64,
+            DataType::Float64,
+            DataType::Utf8,
+            MS,
+            DataType::Timestamp(TimeUnit::Second, None),
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+        ] {
+            for name in ["created", "_time", "n", SERIES_HASH_COLUMN] {
+                // Every sibling that a conflict can rename to is stored as well, as text or
+                // as what its name says
+                let mut stored = stored_fields([(name, ty.clone())]);
+                for (suffix, ty) in [
+                    ("utf8", DataType::Utf8),
+                    ("int64", DataType::Int64),
+                    ("uint64", DataType::UInt64),
+                    ("float64", DataType::Float64),
+                    ("bool", DataType::Boolean),
+                ] {
+                    let name = format!("{name}_{suffix}");
+                    stored.insert(name.clone(), Arc::new(Field::new(name, ty, true)));
+                }
+                for (first, second) in values().cartesian_product(values()) {
+                    // `_time` arrives as `@time` in the first record
+                    let arrives = name.strip_prefix('_').map(|name| format!("@{name}"));
+                    let arrives = arrives.as_deref().unwrap_or(name);
+                    let known = json!([{arrives: first}, {name: second}]);
+                    for version in [SchemaVersion::V0, SchemaVersion::V1] {
+                        for infer in [true, false] {
+                            let case = format!("{name}: {ty}, {known}, {version:?}, {infer}");
+                            // A batch may be refused without the new field, too
+                            let Ok((without, false)) =
+                                batch_for(&stored, known.clone(), version, infer)
+                            else {
+                                continue;
+                            };
+                            for added in [json!("x"), json!(TIME), json!(2), Value::Null] {
+                                let mut records = known.clone();
+                                records[1]["added"] = added.clone();
+                                let (with, is_first) = batch_for(&stored, records, version, infer)
+                                    .unwrap_or_else(|e| panic!("{case}, {added}: {e}"));
+                                assert!(is_first);
+                                for field in without.schema().fields() {
+                                    if field.name() == DEFAULT_TIMESTAMP_KEY {
+                                        continue;
+                                    }
+                                    let name = field.name();
+                                    assert_eq!(field.data_type(), stored[name].data_type());
+                                    assert_eq!(
+                                        with.column_by_name(name),
+                                        without.column_by_name(name),
+                                        "{name} of {case}, {added}"
+                                    );
+                                }
+                                compared += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 5000, "{compared}");
+    }
+
+    /// Only the types of stored columns are kept: a new field gets the type that it gets in an
+    /// empty dataset.
+    #[test]
+    fn a_new_field_gets_the_type_it_gets_in_an_empty_dataset() {
+        let stored = stored_fields([("created", DataType::Utf8), ("n", DataType::Int64)]);
+        for version in [SchemaVersion::V0, SchemaVersion::V1] {
+            for infer in [true, false] {
+                for value in [
+                    json!(TIME),
+                    json!("text"),
+                    json!(3),
+                    json!(1.5),
+                    json!(true),
+                ] {
+                    let record = json!([{"@start_time": value.clone(), "count": value}]);
+                    let (alone, _) =
+                        batch_for(&HashMap::new(), record.clone(), version, infer).unwrap();
+                    let mut joined = record;
+                    joined[0]["created"] = json!(TIME);
+                    joined[0]["n"] = json!(3);
+                    let (joined, _) = batch_for(&stored, joined, version, infer).unwrap();
+                    for name in ["_start_time", "count"] {
+                        assert_eq!(joined.column_by_name(name), alone.column_by_name(name));
+                    }
+                    assert_eq!(
+                        joined.column_by_name("created").unwrap().data_type(),
+                        &DataType::Utf8
+                    );
+                    assert_eq!(
+                        joined.column_by_name("n").unwrap().data_type(),
+                        &DataType::Int64
+                    );
+                }
+            }
+        }
+    }
+
+    /// The column that objects are renamed to can gain children, so nested columns keep the type
+    /// of the batch, which is merged into the stored one.
+    #[test]
+    fn a_stored_nested_column_still_gains_children() {
+        let child = |name: &str, ty| Field::new(name, ty, true);
+        let one = DataType::Struct(vec![child("a", DataType::Utf8)].into());
+        let both =
+            DataType::Struct(vec![child("a", DataType::Utf8), child("b", DataType::Int64)].into());
+        let mut stored = stored_fields([("nested", DataType::Utf8), ("nested_struct", one)]);
+        let records = json!([{"nested": {"a": "x", "b": 1}, "added": "y"}]);
+        let (batch, _) = batch_for(&stored, records, SchemaVersion::V1, true).unwrap();
+        assert_eq!(
+            batch.column_by_name("nested_struct").unwrap().data_type(),
+            &both
+        );
+        commit(&mut stored, &batch);
+        assert_eq!(stored["nested_struct"].data_type(), &both);
+    }
+
+    /// Datasets with a time partition or a custom partition convert each record on its own or
+    /// in groups; both keep the stored types.
+    #[test]
+    fn partitioned_datasets_keep_the_types_of_stored_columns() {
+        let stored = stored_fields([
+            ("at", MS),
+            ("region", DataType::Utf8),
+            ("body_ts", DataType::Float64),
+            ("body_ts_utf8", DataType::Utf8),
+        ]);
+        let record = |ts: Value, added: Option<Value>| {
+            let mut record = json!({"at": TIME, "region": "west", "body_ts": ts});
+            if let Some(added) = added {
+                record["added"] = added;
+            }
+            (record, 1)
+        };
+        let (at, region) = ("at".to_owned(), "region".to_owned());
+        for (custom, time) in [(Some(&region), None), (None, Some(&at))] {
+            let events = Event::partitioned_events(
+                vec![
+                    record(json!(1.5), None),
+                    record(json!(TIME), None),
+                    record(json!(TIME), Some(json!("x"))),
+                    record(json!(TIME), Some(Value::Null)),
+                ],
+                Utc::now(),
+                "test",
+                &stored,
+                false,
+                custom,
+                time,
+                SchemaVersion::V1,
+                &HashMap::new(),
+                TelemetryType::Logs,
+                &None,
+                true,
+                true,
+            )
+            .unwrap();
+            let mut texts = Vec::new();
+            for event in events.iter() {
+                for field in event.rb.schema().fields() {
+                    if let Some(stored) = stored.get(field.name()) {
+                        assert_eq!(field.data_type(), stored.data_type(), "{}", field.name());
+                    }
+                }
+                if event.rb.column_by_name("body_ts_utf8").is_some() {
+                    texts.extend(cells(&event.rb, "body_ts_utf8"));
+                }
+            }
+            texts.retain(|text| !text.is_empty());
+            assert_eq!(texts, [TIME; 3]);
         }
     }
 }

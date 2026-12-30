@@ -3644,6 +3644,107 @@ mod ingest_body_tests {
         assert_eq!(rows, rows_before + 4);
     }
 
+    /// A number, then text that is no time, then text that is one, under one name: the text goes
+    /// to a text column, and stays there when a request also brings a field that the stream
+    /// lacks. That request had been refused, with every row in it.
+    #[tokio::test]
+    async fn a_request_with_a_new_field_keeps_the_types_of_stored_columns() {
+        if !in_deployed_process("a_request_with_a_new_field_keeps_the_types_of_stored_columns") {
+            return;
+        }
+        use arrow_schema::DataType;
+        let stream = new_stream_name("storedtypes");
+        for body in [
+            r#"[{"body_ts":1.5,"msg":"number"}]"#,
+            r#"[{"body_ts":"03:04:05","msg":"text"}]"#,
+            // Every field is known
+            r#"[{"body_ts":"2026-01-02T03:04:05Z","msg":"a time"}]"#,
+            // One is not, or never will be
+            r#"[{"body_ts":"2026-01-02T03:04:06Z","msg":"a","added":"x"},{"msg":"unrelated"}]"#,
+            r#"[{"body_ts":"2026-01-02T03:04:07Z","msg":"b","parent":null},{"msg":"unrelated"}]"#,
+            r#"[{"body_ts":"2026-01-02T03:04:08Z","msg":"c","parent":null},{"body_ts":2}]"#,
+        ] {
+            let answer = post(&stream, body).await;
+            println!("{body}: {:?}", answer.as_ref().map_err(|e| e.to_string()));
+            assert_eq!(answer.unwrap().status(), StatusCode::OK);
+        }
+        let (schema, batches) = staged(&stream);
+        let type_of = |name: &str| schema.field_with_name(name).unwrap().data_type().clone();
+        assert_eq!(type_of("body_ts"), DataType::Float64);
+        assert_eq!(type_of("body_ts_utf8"), DataType::Utf8);
+        assert_eq!(type_of("added"), DataType::Utf8);
+        assert!(schema.field_with_name("parent").is_err());
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 9);
+        let filled = |name: &str| -> usize {
+            batches
+                .iter()
+                .map(|batch| batch.column_by_name(name).unwrap())
+                .map(|column| column.len() - column.null_count())
+                .sum()
+        };
+        assert_eq!((filled("body_ts"), filled("body_ts_utf8")), (2, 5));
+    }
+
+    /// The same for OTLP logs with JSON text as their body, whose fields become `body_*`
+    #[tokio::test]
+    async fn otlp_logs_with_a_new_field_keep_the_types_of_stored_columns() {
+        if !in_deployed_process("otlp_logs_with_a_new_field_keep_the_types_of_stored_columns") {
+            return;
+        }
+        use arrow_schema::DataType;
+        let stream = new_stream_name("otelstoredtypes");
+        let app = actix_web::test::init_service(
+            App::new().route("/v1/logs", web::post().to(handle_otel_logs_ingestion)),
+        )
+        .await;
+        for bodies in [
+            [r#"{"ts":1.5,"msg":"number"}"#, r#"{"msg":"unrelated"}"#],
+            [r#"{"ts":"03:04:05","msg":"text"}"#, "unrelated"],
+            [
+                r#"{"ts":"2026-01-02T03:04:05Z","msg":"a time"}"#,
+                "unrelated",
+            ],
+            [
+                r#"{"ts":"2026-01-02T03:04:06Z","msg":"a","added":"x"}"#,
+                "unrelated",
+            ],
+            [
+                r#"{"ts":"2026-01-02T03:04:07Z","msg":"b","parent":null}"#,
+                "unrelated",
+            ],
+            [
+                r#"{"ts":"2026-01-02T03:04:08Z","msg":"c","parent":null}"#,
+                r#"{"ts":2}"#,
+            ],
+        ] {
+            let records = bodies.map(|body| serde_json::json!({"body": {"stringValue": body}}));
+            let request = TestRequest::post()
+                .uri("/v1/logs")
+                .insert_header((CONTENT_TYPE, "application/json"))
+                .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                .insert_header((LOG_SOURCE_KEY, "otel-logs"))
+                .set_payload(
+                    serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": records}]}]})
+                        .to_string(),
+                )
+                .to_request();
+            let answer = actix_web::test::call_service(&app, request).await;
+            let status = answer.status();
+            let answer = to_bytes(answer.into_body()).await.unwrap();
+            println!("{bodies:?}: {status} {answer:?}");
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (schema, batches) = staged(&stream);
+        let type_of = |name: &str| schema.field_with_name(name).unwrap().data_type().clone();
+        assert_eq!(type_of("body_ts"), DataType::Float64);
+        assert_eq!(type_of("body_ts_utf8"), DataType::Utf8);
+        assert_eq!(type_of("body_added"), DataType::Utf8);
+        assert!(schema.field_with_name("body_parent").is_err());
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 12);
+    }
+
     /// Creates a user-defined V1 JSON stream directly in `PARSEABLE`, as
     /// `PUT /api/v1/logstream/{stream}` does.
     async fn create_json_stream(stream: &str) {
