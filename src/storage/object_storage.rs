@@ -1003,11 +1003,14 @@ pub trait ObjectStorage: std::any::Any + Debug + Send + Sync {
         path: &RelativePath,
         tenant_id: &Option<String>,
     ) -> Result<ObjectMeta, ObjectStorageError>;
+    /// Downloads the object at `path`, which its manifest entry says is `size`
+    /// bytes, to `write_path`. Fails if the store reports another size.
     async fn parallel_chunked_download(
         &self,
         path: &RelativePath,
         tenant_id: &Option<String>,
         write_path: PathBuf,
+        size: u64,
     ) -> Result<(), ObjectStorageError>;
     async fn get_object(
         &self,

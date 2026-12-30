@@ -2238,9 +2238,10 @@ mod tests {
             path: &RelativePath,
             tenant_id: &Option<String>,
             write_path: PathBuf,
+            size: u64,
         ) -> Result<(), ObjectStorageError> {
             self.inner
-                .parallel_chunked_download(path, tenant_id, write_path)
+                .parallel_chunked_download(path, tenant_id, write_path, size)
                 .await
         }
         async fn get_object(

@@ -19,7 +19,6 @@
 use std::{
     collections::HashSet,
     num::NonZeroUsize,
-    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -30,7 +29,6 @@ use crate::{
         increment_bytes_scanned_in_object_store_calls_by_date,
         increment_files_scanned_in_object_store_calls_by_date,
         increment_object_store_calls_by_date,
-        increment_partial_file_scans_in_object_store_calls_by_date,
     },
     parseable::{DEFAULT_TENANT, LogStream, PARSEABLE},
     storage::RETRY_TIMEOUT_SECS,
@@ -62,12 +60,11 @@ use tracing::error;
 use super::{
     CONNECT_TIMEOUT_SECS, DEFAULT_MAX_OBJECT_STORE_REQUESTS, ObjectStorage, ObjectStorageError,
     ObjectStorageProvider, PARSEABLE_ROOT_DIRECTORY, REQUEST_TIMEOUT_SECS,
-    STREAM_METADATA_FILE_NAME,
+    STREAM_METADATA_FILE_NAME, hot_download,
     listed_bodies::{self, StoreScope},
     listing_url,
     metrics_layer::MetricLayer,
     object_storage::{max_upload_memory_bytes, parseable_json_path, stream_data_listing_prefix},
-    partial_path,
     s3::{
         GCS_MULTIPART_LIMITS, read_file_for_single_put, scaled_multipart_part_size,
         upload_file_parts, use_single_put,
@@ -203,112 +200,6 @@ pub struct Gcs {
 }
 
 impl Gcs {
-    async fn _parallel_download(
-        &self,
-        path: &RelativePath,
-        tenant_id: &Option<String>,
-        write_path: PathBuf,
-    ) -> Result<(), ObjectStorageError> {
-        let partial = partial_path(&write_path)?;
-        match self
-            ._parallel_download_inner(path, tenant_id, partial.clone())
-            .await
-        {
-            Ok(()) => {
-                if let Err(e) = tokio::fs::rename(&partial, &write_path).await {
-                    let _ = tokio::fs::remove_file(&partial).await;
-                    return Err(e.into());
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&partial).await;
-                Err(e)
-            }
-        }
-    }
-
-    #[tracing::instrument(
-        name = "gcs.parallel_download",
-        skip(self, partial_path),
-        fields(path = %path, tenant = ?tenant_id, total_bytes = tracing::field::Empty, chunks = tracing::field::Empty),
-        err
-    )]
-    async fn _parallel_download_inner(
-        &self,
-        path: &RelativePath,
-        tenant_id: &Option<String>,
-        partial_path: PathBuf,
-    ) -> Result<(), ObjectStorageError> {
-        let tenant_str = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
-        let date = Utc::now().date_naive().to_string();
-        let src = to_object_store_path(path);
-
-        let meta = self.client.head(&src).await?;
-        increment_object_store_calls_by_date("HEAD", &date, tenant_str);
-        let total = meta.size;
-
-        if let Some(parent) = partial_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let file = tokio::fs::File::create(&partial_path).await?;
-        file.set_len(total).await?;
-        let std_file = Arc::new(file.into_std().await);
-
-        let chunk = PARSEABLE.options.hot_tier_download_chunk_size;
-        let concurrency = PARSEABLE.options.hot_tier_download_concurrency;
-        let ranges: Vec<Range<u64>> = (0..total)
-            .step_by(chunk as usize)
-            .map(|s| s..(s + chunk).min(total))
-            .collect();
-        let chunk_count = ranges.len() as u64;
-        tracing::Span::current()
-            .record("total_bytes", total)
-            .record("chunks", chunk_count);
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency as usize));
-
-        futures::stream::iter(ranges)
-            .map(|r| {
-                let src = src.clone();
-                let std_file = std_file.clone();
-                let semaphore = semaphore.clone();
-                async move {
-                    let _permit = semaphore.acquire_owned().await.map_err(|e| {
-                        ObjectStorageError::Custom(format!("semaphore closed: {e}"))
-                    })?;
-                    let bytes = self.client.get_range(&src, r.clone()).await?;
-                    let expected = (r.end - r.start) as usize;
-                    if bytes.len() != expected {
-                        return Err(ObjectStorageError::Custom(format!(
-                            "short ranged read for {src}: expected {expected} bytes for {r:?}, got {}",
-                            bytes.len()
-                        )));
-                    }
-                    let offset = r.start;
-                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                        crate::storage::write_all_at(&std_file, &bytes, offset)
-                    })
-                    .await
-                    .map_err(|e| ObjectStorageError::Custom(format!("join: {e}")))??;
-                    Ok::<_, ObjectStorageError>(())
-                }
-            })
-            .buffer_unordered(concurrency as usize)
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        increment_object_store_calls_by_date("GET", &date, tenant_str);
-        increment_files_scanned_in_object_store_calls_by_date("GET", 1, &date, tenant_str);
-        increment_bytes_scanned_in_object_store_calls_by_date("GET", total, &date, tenant_str);
-        increment_partial_file_scans_in_object_store_calls_by_date(
-            "GET",
-            chunk_count,
-            &date,
-            tenant_str,
-        );
-        Ok(())
-    }
-
     /// The body of an object with the ETag it was served under.
     #[tracing::instrument(
         name = "gcs.get_object",
@@ -607,8 +498,9 @@ impl ObjectStorage for Gcs {
         path: &RelativePath,
         tenant_id: &Option<String>,
         write_path: PathBuf,
+        size: u64,
     ) -> Result<(), ObjectStorageError> {
-        self._parallel_download(path, tenant_id, write_path).await
+        hot_download::download(self.client.as_ref(), path, tenant_id, write_path, size).await
     }
     async fn get_buffered_reader(
         &self,

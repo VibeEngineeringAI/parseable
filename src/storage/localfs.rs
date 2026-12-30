@@ -408,6 +408,7 @@ impl ObjectStorage for LocalFS {
         path: &RelativePath,
         _tenant_id: &Option<String>,
         write_path: PathBuf,
+        _size: u64,
     ) -> Result<(), ObjectStorageError> {
         let src = self.path_in_root(path);
         let partial = super::partial_path(&write_path)?;

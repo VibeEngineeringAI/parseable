@@ -1293,6 +1293,7 @@ impl HotTierManager {
                 &RelativePathBuf::from(item.path.clone()),
                 &context.tenant_id,
                 local_path.clone(),
+                item.size,
             )
             .await;
         let valid = result.is_ok()
