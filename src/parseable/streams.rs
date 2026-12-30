@@ -1359,6 +1359,8 @@ pub(crate) enum LifecyclePhase {
     RecoveryWaitingForFlush,
     /// Part recovery selected these orphan candidates.
     RecoveryCandidates(Vec<PathBuf>),
+    /// The caller knows whether there are leftover rows.
+    LeftoverRowsChecked,
     /// Startup preparation recovered parts and is about to flush.
     StartupRecovered,
     /// Part recovery chose this Arrow name and is about to rename an orphan.
@@ -3154,8 +3156,7 @@ impl Stream {
         capture_parquet: impl FnOnce(&Path) -> T,
     ) -> Result<(StagingCapture, T, Vec<String>, FileNumber), StagingError> {
         if self.has_leftover_rows() {
-            let err = "rows of an earlier run are not registered yet";
-            return Err(std::io::Error::other(err).into());
+            return Err(StagingError::LeftoverRows(self.stream_name.clone()));
         }
         let (capture, (parquet, unfinished)) = self.capture_staging_sources(schema, |path| {
             // Nothing is published meanwhile, so what is unfinished now has no
@@ -3354,6 +3355,21 @@ impl Stream {
         if let Some(hook) = hook {
             hook(phase);
         }
+    }
+
+    /// Has leftover rows once somebody looked whether it does, as a dataset
+    /// that is loaded while it is queried.
+    #[cfg(test)]
+    pub(crate) fn leave_rows_after_first_look(self: &Arc<Self>) {
+        let stream = Arc::downgrade(self);
+        *self.lifecycle_hook.lock().unwrap() = Some(Arc::new(move |phase| {
+            if phase == LifecyclePhase::LeftoverRowsChecked
+                && let Some(stream) = stream.upgrade()
+            {
+                let leftover = &stream.leftover_rows;
+                leftover.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }));
     }
 
     /// Calls `hook` when a Parquet file is complete and about to be published.
@@ -5896,8 +5912,11 @@ impl Stream {
 
     /// Whether queries miss rows that an earlier run left in staging.
     pub(crate) fn has_leftover_rows(&self) -> bool {
-        self.leftover_rows
-            .load(std::sync::atomic::Ordering::Acquire)
+        let leftover_rows = &self.leftover_rows;
+        let leftover_rows = leftover_rows.load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(test)]
+        self.lifecycle_phase(LifecyclePhase::LeftoverRowsChecked);
+        leftover_rows
     }
 
     /// Lets queries read the rows that an earlier run left in staging. What
@@ -12859,6 +12878,7 @@ mod tests {
             LifecyclePhase::RecoveryStarted => "RecoveryStarted",
             LifecyclePhase::RecoveryWaitingForFlush => "RecoveryWaitingForFlush",
             LifecyclePhase::RecoveryCandidates(_) => "RecoveryCandidates",
+            LifecyclePhase::LeftoverRowsChecked => "LeftoverRowsChecked",
             LifecyclePhase::StartupRecovered => "StartupRecovered",
             LifecyclePhase::RecoveryPublishing(_) => "RecoveryPublishing",
             LifecyclePhase::ConversionClaimed(_) => "ConversionClaimed",

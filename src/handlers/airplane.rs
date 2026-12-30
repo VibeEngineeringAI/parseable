@@ -38,7 +38,8 @@ use crate::handlers::http::query::{Query as TicketQuery, into_query};
 use crate::handlers::livetail::cross_origin_config;
 use crate::metrics::QUERY_EXECUTE_TIME;
 use crate::option::Mode;
-use crate::parseable::{DEFAULT_TENANT, PARSEABLE, file_numbers};
+use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StagingError, file_numbers};
+use crate::query::error::ExecuteError;
 use crate::query::staged_rows::CoveredFiles;
 use crate::query::{
     QUERY_SESSION, Query, ReadOnlySql, RequestScopedStaging, execute_with_temporary_staging,
@@ -206,7 +207,14 @@ impl FlightService for AirServiceImpl {
         // map payload to query
         let query = into_query(&ticket, sql, &session_state, time_range)
             .await
-            .map_err(|_| Status::internal(QUERY_REFUSED))?;
+            .map_err(|_| {
+                // It may have been loaded meanwhile. The querier takes a
+                // dataset that is refused for another reason, and that has no
+                // columns, for one without rows.
+                refuse_leftover_rows(&streams)
+                    .err()
+                    .unwrap_or_else(|| Status::internal(QUERY_REFUSED))
+            })?;
 
         let temporary_staging = if staged_rows.is_some() {
             Some(Arc::new(RequestScopedStaging::own_rows()))
@@ -249,7 +257,7 @@ impl FlightService for AirServiceImpl {
         let (records, _) =
             execute_with_temporary_staging(query, false, &None, temporary_staging.clone())
                 .await
-                .map_err(|err| Status::internal(err.to_string()))?;
+                .map_err(execution_failed)?;
 
         let records = match records {
             actix_web::Either::Left(rbs) => rbs,
@@ -339,12 +347,22 @@ fn refuse_leftover_rows(datasets: &[String]) -> Result<(), Status> {
             .get_stream(dataset, &None)
             .is_ok_and(|stream| stream.has_leftover_rows())
         {
-            return Err(Status::unavailable(format!(
-                "Starting: rows of {dataset} from before the restart cannot be read yet"
-            )));
+            let refusal = StagingError::LeftoverRows(dataset.clone());
+            return Err(Status::unavailable(refusal.to_string()));
         }
     }
     Ok(())
+}
+
+/// The capture of staged rows refuses too, if the dataset was loaded after
+/// [`refuse_leftover_rows`]. That is the same to the querier.
+fn execution_failed(err: ExecuteError) -> Status {
+    let causes = std::iter::successors(Some(&err as &dyn std::error::Error), |err| err.source());
+    let mut causes = causes.filter_map(|cause| cause.downcast_ref());
+    match causes.find(|cause| matches!(cause, StagingError::LeftoverRows(_))) {
+        Some(refusal) => Status::unavailable(refusal.to_string()),
+        None => Status::internal(err.to_string()),
+    }
 }
 
 async fn can_answer_with_staged_rows() -> bool {

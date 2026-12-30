@@ -475,6 +475,24 @@ async fn rows_from_before_a_restart_are_waited_for() {
     }
 }
 
+/// A dataset can be loaded after the answer was not refused at first. A
+/// querier takes other errors for no rows, if the dataset has no columns yet.
+#[tokio::test]
+async fn rows_that_are_left_after_the_first_look_are_waited_for() {
+    // Found when the rows are captured, and when the query cannot be planned.
+    for column in ["id", "no_such_column"] {
+        let mut node = Ingestor::new().await;
+        node.push();
+        node.stream.leave_rows_after_first_look();
+        let mut ticket = node.ticket(&format!("select {column} from \"{}\"", node.name));
+        ticket["stagedRows"] = json!([node.range.0, node.range.1]);
+        let refused = ask(ticket).await.err().unwrap();
+        assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+        let expected = StagingError::LeftoverRows(node.name.clone()).to_string();
+        assert_eq!(refused.message(), expected);
+    }
+}
+
 /// A file that cannot be recovered at first may be later. Its rows stay out of
 /// the answers until it is uploaded, as earlier answers did not have them.
 #[tokio::test]

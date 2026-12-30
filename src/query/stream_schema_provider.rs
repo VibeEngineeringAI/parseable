@@ -1042,7 +1042,8 @@ impl StandardTableProvider {
         let capture = tokio::task::spawn_blocking(move || {
             let (records, parquet, mut files, last) = stream
                 .capture_staged_rows(&storage_schema, lease_uncommitted_parquet)
-                .map_err(|error| capture_failed(&error))?;
+                .map_err(|error| DataFusionError::External(Box::new(error)))
+                .map_err(|error| error.context("Cannot capture staged rows"))?;
             let parquet = parquet?;
             files.extend(
                 parquet
