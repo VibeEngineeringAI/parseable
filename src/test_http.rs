@@ -176,3 +176,37 @@ where
     });
     server
 }
+
+/// Answers with `200 OK` over TLS, as `127.0.0.1` with a certificate of the CA
+/// in [`flight_test_certs`](crate::utils::arrow::flight_test_certs).
+pub(crate) async fn serve_tls() -> TestServer {
+    use crate::{
+        handlers::http::modal::ssl_acceptor::get_ssl_acceptor, utils::arrow::flight_test_certs,
+    };
+    let certs = flight_test_certs::write();
+    let file = |name| Some(certs.path().join(name));
+    let config = get_ssl_acceptor(&file("node.pem"), &file("node.key"), &None);
+    let config = Arc::new(config.unwrap().unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = TestServer {
+        base_url: format!("https://{}/", listener.local_addr().unwrap()),
+        connections: connections.clone(),
+    };
+    // It ends with the process.
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for socket in listener.incoming() {
+            connections.fetch_add(1, Ordering::SeqCst);
+            let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut client = rustls::StreamOwned::new(tls, socket.unwrap());
+            if matches!(client.read(&mut [0; 4096]), Ok(read) if read > 0) {
+                let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = client.write_all(answer);
+                client.conn.send_close_notify();
+                let _ = client.flush();
+            }
+        }
+    });
+    server
+}

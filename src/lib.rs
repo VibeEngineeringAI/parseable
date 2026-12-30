@@ -64,7 +64,7 @@ pub mod tool_executor;
 pub mod users;
 pub mod utils;
 pub mod validator;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 // Public re-exports of crates being used in enterprise
 pub use arrow_array;
@@ -74,6 +74,7 @@ pub use async_trait;
 pub use catalog as parseable_catalog;
 pub use datafusion;
 pub use datafusion_proto;
+use handlers::http::modal::ssl_acceptor::trusted_ca_certs;
 pub use handlers::http::modal::{
     ParseableServer, ingest_server::IngestServer, query_server::QueryServer, server::Server,
 };
@@ -85,8 +86,9 @@ use parseable::PARSEABLE;
 pub use parseable_common::{
     LOCAL_SYNC_INTERVAL, LOCK_EXPECT, OBJECT_STORE_DATA_GRANULARITY, STORAGE_UPLOAD_INTERVAL,
 };
-use reqwest::{Client, ClientBuilder};
+use reqwest::{Certificate, Client, ClientBuilder};
 pub use rustls;
+use rustls::RootCertStore;
 pub use sysinfo;
 pub use utils as parseable_utils;
 pub use {clap, tracing_actix_web, tracing_opentelemetry, tracing_subscriber};
@@ -107,12 +109,36 @@ pub static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
         .expect("Construction of client shouldn't fail")
 });
 
-//separate client is created for intra cluster communication
-//allow invalid certificates for connecting other nodes in the cluster
-//required when querier/prism server tries to connect to other nodes via IP address directly
-//but the certificate is valid for a specific domain name
+/// The HTTP client for calls to other nodes of the cluster. It trusts the
+/// certificates in `P_TRUSTED_CA_CERTS_DIR` besides the public roots. With
+/// `P_TLS_SKIP_VERIFY` it accepts any certificate, such as one for a domain
+/// name from a node that is registered with its IP address.
 pub static INTRA_CLUSTER_CLIENT: Lazy<Client> = Lazy::new(|| {
-    ClientBuilder::new()
+    let options = &PARSEABLE.options;
+    intra_cluster_client(
+        options.trusted_ca_certs_path.as_deref(),
+        options.tls_skip_verify,
+    )
+});
+
+/// Certificates in `ca_certs` that cannot be used are left out: without a
+/// client no node could be called, whatever its certificate.
+pub(crate) fn intra_cluster_client(ca_certs: Option<&Path>, skip_verify: bool) -> Client {
+    let ca_certs = trusted_ca_certs(ca_certs).unwrap_or_else(|err| {
+        tracing::error!("Calls to other nodes go without the trusted CA certificates: {err:#}");
+        Vec::new()
+    });
+    let ca_certs = ca_certs.into_iter().filter_map(|cert| {
+        // What `build` does with it, which would fail as a whole.
+        let usable = RootCertStore::empty().add(cert.clone());
+        if let Err(err) = usable {
+            tracing::error!("Skipped a trusted CA certificate for calls to other nodes: {err}");
+            return None;
+        }
+        Certificate::from_der(&cert).ok()
+    });
+    ca_certs
+        .fold(ClientBuilder::new(), ClientBuilder::add_root_certificate)
         .connect_timeout(Duration::from_secs(3)) // set a timeout of 3s for each connection setup
         .timeout(Duration::from_secs(30)) // set a timeout of 30s for each request
         .pool_idle_timeout(Duration::from_secs(90)) // set a timeout of 90s for each idle connection
@@ -121,10 +147,10 @@ pub static INTRA_CLUSTER_CLIENT: Lazy<Client> = Lazy::new(|| {
         .brotli(true) // brotli compress for all requests
         .use_rustls_tls() // use only the rustls backend
         .http1_only() // use only http/1.1
-        .danger_accept_invalid_certs(PARSEABLE.options.tls_skip_verify)
+        .danger_accept_invalid_certs(skip_verify)
         .build()
         .expect("Construction of client shouldn't fail")
-});
+}
 
 // Counts what a test thread allocates, see `test_alloc::measure`
 #[cfg(test)]
