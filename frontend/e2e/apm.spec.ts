@@ -137,6 +137,14 @@ test('APM custom partition queries preserve explicit bounds and quote the select
   await expect(page.getByText('Dataset time window (observed"at)', { exact: false })).toBeVisible();
 });
 
+// Chromium drops trailing zero milliseconds and zero seconds from datetime-local
+// values, and `fill` rejects a value that the input does not keep as written.
+const dateTimeLocal = (instant: string) =>
+  instant
+    .slice(0, -1)
+    .replace(/\.?0+$/, '')
+    .replace(/(:\d\d):00$/, '$1');
+
 test('APM preserves dependency view, search and latency metric across ranges and same-bounds refresh, then resets on dataset change', async ({
   page,
 }) => {
@@ -177,8 +185,8 @@ test('APM preserves dependency view, search and latency metric across ranges and
   // Convert the current bounds to an absolute range: Refresh must execute even
   // when changeRange writes the same search parameters.
   await page.getByRole('button', { name: 'Choose absolute time range' }).click();
-  await page.getByLabel('From', { exact: true }).fill(rangedTopology.capturedStart.slice(0, -1));
-  await page.getByLabel('To', { exact: true }).fill(rangedTopology.capturedEnd.slice(0, -1));
+  await page.getByLabel('From', { exact: true }).fill(dateTimeLocal(rangedTopology.capturedStart));
+  await page.getByLabel('To', { exact: true }).fill(dateTimeLocal(rangedTopology.capturedEnd));
   await page.getByRole('button', { name: 'Apply', exact: true }).click();
   await expect(page.getByLabel('Time range', { exact: true })).toHaveValue('custom');
   await expect(page.getByRole('region', { name: 'Service dependencies' })).toBeVisible();
