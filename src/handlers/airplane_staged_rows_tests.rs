@@ -493,6 +493,30 @@ async fn rows_that_are_left_after_the_first_look_are_waited_for() {
     }
 }
 
+/// The shutdown sync converts all rows, whatever was left before.
+#[tokio::test]
+async fn shutdown_converts_leftover_rows() {
+    let mut node = Ingestor::new().await;
+    for _ in 0..2 {
+        node.push();
+        node.stream.flush(true).unwrap();
+    }
+    let left = node.stream.data_path.join("processing_1");
+    std::fs::create_dir(&left).unwrap();
+    let interrupted = node.stream.arrow_files().remove(0);
+    std::fs::rename(&interrupted, left.join(interrupted.file_name().unwrap())).unwrap();
+    node.restart();
+    node.push();
+    assert!(node.stream.has_leftover_rows());
+    node.convert();
+    assert!(node.stream.arrow_files().is_empty());
+    assert!(node.stream.inprocess_arrow_files().is_empty());
+    node.restart();
+    assert!(!node.stream.has_leftover_rows());
+    node.upload().await;
+    node.expect(&node.answer().await, 30).await;
+}
+
 /// Something that cannot be listed may have rows, until it can be.
 #[tokio::test]
 async fn directories_that_cannot_be_listed_are_waited_for() {

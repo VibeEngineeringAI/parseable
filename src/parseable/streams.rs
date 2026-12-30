@@ -6221,7 +6221,7 @@ impl Stream {
         tenant_id: &Option<String>,
     ) -> Result<(), StagingError> {
         let recovery = self.flush_for_conversion(init_signal, shutdown_signal, tenant_id)?;
-        self.convert_flushed(shutdown_signal, tenant_id, recovery)
+        self.convert_flushed(init_signal, shutdown_signal, tenant_id, recovery)
     }
 
     fn flush_for_conversion(
@@ -6293,13 +6293,14 @@ impl Stream {
 
     fn convert_flushed(
         &self,
+        init_signal: bool,
         shutdown_signal: bool,
         tenant_id: &Option<String>,
         recovery: Option<Result<(), StagingError>>,
     ) -> Result<(), StagingError> {
         match recovery {
             Some(result) => self.convert_after_journal_resolution(
-                true,
+                init_signal,
                 shutdown_signal,
                 tenant_id,
                 None,
@@ -6569,7 +6570,7 @@ impl Streams {
                         if stream.is_deleted() {
                             return Ok(());
                         }
-                        stream.convert_flushed(shutdown_signal, &tenant, recovery)
+                        stream.convert_flushed(init_signal, shutdown_signal, &tenant, recovery)
                     }))
                     .unwrap_or_else(|_| {
                         Err(std::io::Error::other("conversion worker panicked").into())
