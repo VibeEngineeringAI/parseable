@@ -154,7 +154,31 @@ fn capture_error(path: &Path, error: impl std::fmt::Display) -> DataFusionError 
     ))
 }
 
+impl LeasedFile {
+    pub(super) fn name(&self) -> Option<&str> {
+        self.original.file_name()?.to_str()
+    }
+}
+
+/// What a file means that is removed before it could be leased.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removed {
+    Error,
+    /// Files are removed once they are committed, so whoever reads the
+    /// manifests after this has its rows from there.
+    Committed,
+}
+
+/// For a querier that reads the manifests afterwards.
+pub(super) fn lease_uncommitted_parquet(directory: &Path) -> Result<Vec<LeasedFile>> {
+    lease_parquet(directory, Removed::Committed)
+}
+
 pub(super) fn lease_staging_parquet(directory: &Path) -> Result<Vec<LeasedFile>> {
+    lease_parquet(directory, Removed::Error)
+}
+
+fn lease_parquet(directory: &Path, removed: Removed) -> Result<Vec<LeasedFile>> {
     reclaim_staging_leases(directory);
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -176,7 +200,7 @@ pub(super) fn lease_staging_parquet(directory: &Path) -> Result<Vec<LeasedFile>>
         }
     }
     paths.sort_by(|a, b| b.cmp(a));
-    capture_paths(directory, paths)
+    capture_paths(directory, paths, removed)
 }
 
 #[cfg(test)]
@@ -192,7 +216,11 @@ pub(crate) fn capture_staging_parquet_for_test(directory: &Path) -> Result<Vec<P
         .map(|files| files.into_iter().map(|captured| captured.file).collect())
 }
 
-fn capture_paths(directory: &Path, paths: Vec<PathBuf>) -> Result<Vec<LeasedFile>> {
+fn capture_paths(
+    directory: &Path,
+    paths: Vec<PathBuf>,
+    removed: Removed,
+) -> Result<Vec<LeasedFile>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -204,7 +232,18 @@ fn capture_paths(directory: &Path, paths: Vec<PathBuf>) -> Result<Vec<LeasedFile
         let leased = lease.path().join(format!("{index}.lease"));
         // Fail closed on unsupported hard links, cross-device links, permission
         // errors and upload cleanup winning this race. RAII rolls back all links.
-        fs::hard_link(&original, &leased).map_err(|error| capture_error(&original, error))?;
+        match fs::hard_link(&original, &leased) {
+            Ok(()) => {}
+            Err(error)
+                if removed == Removed::Committed
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && lease.path().is_dir() =>
+            {
+                // Its name can still be there for a moment while it is removed.
+                continue;
+            }
+            Err(error) => return Err(capture_error(&original, error)),
+        }
         let metadata = leased
             .metadata()
             .map_err(|error| capture_error(&original, error))?;
@@ -332,6 +371,10 @@ pub(super) fn validate_staging_parquet_with_schema(
     // Their Arc clones keep these links alive even if the plan is dropped while
     // its stream is still running. No execution wrapper or custom reader needed.
     Ok(captured)
+}
+
+pub(super) fn into_files(files: Vec<CapturedFile>) -> Vec<PartitionedFile> {
+    files.into_iter().map(|captured| captured.file).collect()
 }
 
 pub(super) fn exclude_uploaded(
@@ -537,13 +580,58 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let existing = write_file(directory.path(), "rows.parquet", vec![1]);
         let missing = directory.path().join("deleted-after-listing.parquet");
-        let result = capture_paths(directory.path(), vec![existing, missing]);
+        let result = capture_paths(directory.path(), vec![existing, missing], Removed::Error);
         let error = result
             .err()
             .expect("must fail instead of returning incomplete rows")
             .to_string();
         assert!(error.contains("deleted-after-listing.parquet"), "{error}");
         assert!(lease_directories(directory.path()).is_empty());
+    }
+
+    /// A querier that reads the manifests afterwards finds the rows there, and
+    /// is not told that it has them.
+    #[test]
+    fn files_committed_during_the_listing_are_left_to_the_querier() {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = write_file(directory.path(), "rows.parquet", vec![1]);
+        let committed = directory.path().join("committed-after-listing.parquet");
+        let paths = vec![committed, existing];
+        let files = capture_paths(directory.path(), paths, Removed::Committed).unwrap();
+        let names: Vec<_> = files.iter().filter_map(LeasedFile::name).collect();
+        assert_eq!(names, ["rows.parquet"]);
+    }
+
+    /// A link can fail before the name of the file is gone. Seen on btrfs with
+    /// many queries at the same time, not on tmpfs.
+    #[test]
+    fn files_removed_while_they_are_leased_are_no_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        let removing = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while removing.load(std::sync::atomic::Ordering::Relaxed) {
+                        lease_uncommitted_parquet(directory).map(drop).unwrap();
+                    }
+                });
+            }
+            let removers = [0, 1, 2].map(|remover| {
+                scope.spawn(move || {
+                    for number in 0..1000 {
+                        let file = directory.join(format!("{remover}-{number}.parquet"));
+                        fs::write(&file, "rows").unwrap();
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                        fs::remove_file(&file).unwrap();
+                    }
+                })
+            });
+            for remover in removers {
+                remover.join().unwrap();
+            }
+            removing.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 
     #[test]
@@ -566,7 +654,7 @@ mod tests {
         let existing = write_file(directory.path(), "rows.parquet", vec![1]);
         let dangling = directory.path().join("dangling.parquet");
         std::os::unix::fs::symlink(directory.path().join("missing-target"), &dangling).unwrap();
-        let error = capture_paths(directory.path(), vec![existing, dangling])
+        let error = capture_paths(directory.path(), vec![existing, dangling], Removed::Error)
             .err()
             .unwrap()
             .to_string();

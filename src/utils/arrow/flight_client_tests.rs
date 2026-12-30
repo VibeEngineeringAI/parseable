@@ -19,6 +19,7 @@
 //! What the querier asks ingestors for, and how, against real sockets.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -42,9 +43,10 @@ use tokio::{
 };
 use tonic::{Code, Request, Response, Status, Streaming, transport::Server};
 
-use super::{flight_tls, into_flight_data, read_ingestors, run_do_get_rpc, run_do_get_rpc_on_all};
+use super::{RecentRowsRequest, flight_tls, read_ingestors, run_do_get_rpc, run_do_get_rpc_on_all};
 use crate::{
     handlers::http::modal::{IngestorMetadata, NodeType, ssl_acceptor::server_builder},
+    query::staged_rows::StagedCoverage,
     utils::arrow::flight_test_certs,
 };
 
@@ -59,6 +61,10 @@ struct Ingestor {
     refuses: fn(&[u8]) -> Option<Status>,
     /// Ends its answers with an error, after the row.
     breaks_off: bool,
+    /// What the schema of its answers says about them, if anything.
+    metadata: HashMap<String, String>,
+    /// How many queries wait for an answer, and the most that ever did.
+    waiting: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Ingestor {
@@ -75,6 +81,8 @@ impl Ingestor {
                 _ => None,
             },
             breaks_off: false,
+            metadata: HashMap::new(),
+            waiting: Arc::default(),
         }
     }
 
@@ -105,10 +113,20 @@ impl FlightService for Ingestor {
         if let Some(status) = (self.refuses)(&ticket.ticket) {
             return Err(status);
         }
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            waiting.0 += 1;
+            waiting.1 = waiting.1.max(waiting.0);
+        }
         self.together.wait().await;
+        self.waiting.lock().unwrap().0 -= 1;
         let value = Arc::new(Int64Array::from(vec![self.value])) as _;
         let batch = RecordBatch::try_from_iter([("value", value)]).unwrap();
-        let answer = into_flight_data(vec![batch]).map_err(|status| *status)?;
+        let schema = batch.schema().as_ref().clone();
+        let schema = schema.with_metadata(self.metadata.clone());
+        let batches = futures::stream::iter([Ok(batch)]);
+        let answer = super::encode_flight_batches(batches, Some(Arc::new(schema)));
+        let answer = answer.map_err(|status| *status)?;
         let error = self.breaks_off.then(|| Err(Status::internal("private")));
         Ok(answer.map(|rows| rows.chain(stream::iter(error)).boxed()))
     }
@@ -171,6 +189,23 @@ async fn start_on(mut server: Server, ingestor: Ingestor) -> u16 {
             .serve_with_incoming(incoming),
     );
     port
+}
+
+/// The recent rows of one dataset.
+async fn rows_of(
+    ingestors: Vec<IngestorMetadata>,
+    stream: &str,
+    ticket: &str,
+    whole_rows: Option<&str>,
+) -> Result<Vec<RecordBatch>, Status> {
+    let request = RecentRowsRequest {
+        stream: stream.to_owned(),
+        ticket: ticket.to_owned(),
+        whole_rows: whole_rows.map(str::to_owned),
+    };
+    let mut rows = run_do_get_rpc_on_all(&ingestors, &[request]).await?;
+    assert_eq!(rows.len(), 1);
+    Ok(rows.remove(0).batches)
 }
 
 fn metadata(port: u16) -> IngestorMetadata {
@@ -256,7 +291,7 @@ async fn https_ingestors_answer_over_tls() {
     ] {
         let answer = ask(host, ca_certs, skip_verify).await;
         match refused {
-            None => assert_eq!(values(&answer.unwrap()), [5]),
+            None => assert_eq!(values(&answer.unwrap().batches), [5]),
             Some(reason) => {
                 let status = answer.unwrap_err();
                 assert_eq!(status.code(), Code::Unavailable);
@@ -283,7 +318,7 @@ async fn https_ingestors_present_their_intermediate_certificates() {
             Ok(mut client) => {
                 assert!(answers);
                 let rows = super::do_get(&mut client, "{}").await.unwrap();
-                assert_eq!(values(&rows), [5]);
+                assert_eq!(values(&rows.batches), [5]);
             }
             Err(status) => {
                 let causes = super::causes(&status);
@@ -375,7 +410,7 @@ async fn ingestors_are_asked_together_and_answer_in_order() {
         };
         nodes.push(metadata(start(ingestor).await));
     }
-    let answers = run_do_get_rpc_on_all(nodes, "logs", "{}", None);
+    let answers = rows_of(nodes, "logs", "{}", None);
     let rows = tokio::time::timeout(Duration::from_secs(20), answers)
         .await
         .expect("ingestors were asked one after the other");
@@ -389,9 +424,7 @@ async fn ingestor_that_lacks_a_column_is_asked_for_whole_rows() {
     let ingestor = Ingestor::new(5);
     let asked = ingestor.asked.clone();
     let ingestor = metadata(start(ingestor).await);
-    let ask = |ticket, whole_rows| {
-        run_do_get_rpc_on_all(vec![ingestor.clone()], "logs", ticket, whole_rows)
-    };
+    let ask = |ticket, whole_rows| rows_of(vec![ingestor.clone()], "logs", ticket, whole_rows);
     let refused = ask("unknown column", None).await;
     assert_eq!(refused.unwrap_err().code(), Code::Internal);
     let rows = ask("unknown column", Some("{}")).await;
@@ -404,6 +437,125 @@ async fn ingestor_that_lacks_a_column_is_asked_for_whole_rows() {
         asked,
         ["unknown column", "unknown column", "{}", "too much"]
     );
+}
+
+fn coverage(number: u64) -> StagedCoverage {
+    let last = serde_json::json!({"directory": 7, "number": number});
+    StagedCoverage {
+        files: vec![format!("{number}.data.parquet")],
+        last: serde_json::from_value(last).unwrap(),
+    }
+}
+
+/// The files of an ingestor are left out only on its own word, which older
+/// ones do not give. One that is asked again says what its second answer has.
+#[tokio::test]
+async fn ingestors_say_which_files_their_answers_cover() {
+    let covering = |number| coverage(number).add_to(&Schema::empty()).metadata.clone();
+    let with = |value, metadata| Ingestor {
+        metadata,
+        ..Ingestor::new(value)
+    };
+    let current = metadata(start(with(1, covering(3))).await);
+    let older = metadata(start(with(2, HashMap::new())).await);
+    let request = |ticket: &str| RecentRowsRequest {
+        stream: "logs".to_owned(),
+        ticket: ticket.to_owned(),
+        whole_rows: Some("{}".to_owned()),
+    };
+    for ticket in ["{}", "unknown column"] {
+        let ingestors = [older.clone(), current.clone()];
+        let answers = run_do_get_rpc_on_all(&ingestors, &[request(ticket)]).await;
+        let answers = answers.unwrap();
+        assert_eq!(values(&answers[0].batches), [2, 1]);
+        assert_eq!(answers[0].covered, [coverage(3)]);
+    }
+
+    // It covers something, so its rows cannot count as if it did not.
+    let mut unreadable = covering(3);
+    unreadable.values_mut().for_each(|json| *json = "{}".into());
+    let unreadable = metadata(start(with(3, unreadable)).await);
+    let answers = run_do_get_rpc_on_all(&[current, unreadable], &[request("{}")]).await;
+    assert_eq!(answers.unwrap_err().code(), Code::Internal);
+}
+
+/// One that is starting has rows it cannot read yet, whatever it says about its
+/// schema. So it is not taken for one without rows, nor asked for more.
+#[tokio::test]
+async fn ingestors_that_are_starting_have_rows() {
+    for columns in [None, Some(Vec::new())] {
+        let ingestor = Ingestor {
+            columns,
+            ..Ingestor::refusing(|_| Some(Status::unavailable("Starting")))
+        };
+        let asked = ingestor.asked.clone();
+        let node = metadata(start(ingestor).await);
+        let status = rows_of(vec![node], "logs", "{}", Some("whole")).await;
+        let status = status.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(status.message().ends_with("is not available"), "{status}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+}
+
+/// The limit is for all datasets of a query together, and none waits for the
+/// answers to another.
+#[tokio::test]
+async fn ingestors_are_asked_for_several_datasets_at_once() {
+    const FANOUT: usize = super::INGESTOR_FANOUT;
+    let together = Arc::new(Barrier::new(FANOUT));
+    let waiting = Arc::new(Mutex::default());
+    let mut nodes = Vec::new();
+    for value in 0..FANOUT as i64 / 2 {
+        let ingestor = Ingestor {
+            together: together.clone(),
+            waiting: Arc::clone(&waiting),
+            ..Ingestor::new(value)
+        };
+        nodes.push(metadata(start(ingestor).await));
+    }
+    let requests = ["a", "b", "c", "d"].map(|stream| RecentRowsRequest {
+        stream: stream.to_owned(),
+        ticket: "{}".to_owned(),
+        whole_rows: None,
+    });
+    let answers = run_do_get_rpc_on_all(&nodes, &requests);
+    let answers = tokio::time::timeout(Duration::from_secs(20), answers)
+        .await
+        .expect("one dataset was asked for after the other");
+    let expected: Vec<_> = (0..FANOUT as i64 / 2).collect();
+    for answer in answers.unwrap() {
+        assert_eq!(values(&answer.batches), expected);
+    }
+    assert_eq!(*waiting.lock().unwrap(), (0, FANOUT));
+}
+
+/// Every dataset that lacks rows is named, with the ingestors at fault.
+#[tokio::test]
+async fn datasets_that_are_incomplete_are_named() {
+    let answers = metadata(start(Ingestor::new(1)).await);
+    let port = closed_port().await;
+    let request = |stream: &str, ticket: &str| RecentRowsRequest {
+        stream: stream.to_owned(),
+        ticket: ticket.to_owned(),
+        whole_rows: None,
+    };
+    let unreachable = |stream| {
+        format!(
+            "Recent rows of {stream} are incomplete: ingestor 127.0.0.1:{port} cannot be reached"
+        )
+    };
+    let nodes = [answers, metadata(port)];
+    let requests = [request("logs", "{}"), request("other", "{}")];
+    let status = run_do_get_rpc_on_all(&nodes, &requests).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    let expected = [unreachable("logs"), unreachable("other")].join("; ");
+    assert_eq!(status.message(), expected);
+    // To try again does not help with this one.
+    let requests = [request("other", "{}"), request("logs", "too much")];
+    let status = run_do_get_rpc_on_all(&nodes, &requests).await.unwrap_err();
+    assert_eq!(status.code(), Code::Internal);
+    assert!(status.message().contains("logs") && status.message().contains("other"));
 }
 
 /// A port that refuses connections, as that of a stopped ingestor does.
@@ -421,9 +573,7 @@ async fn ingestors_that_fail_are_named_instead_of_skipped() {
     let mut nodes: Vec<_> = [stopped[0], answers, stopped[1]].map(metadata).into();
     nodes[0].domain_name = format!("http://admin:secret@127.0.0.1:{}/", stopped[0]);
     let token = nodes[0].token.clone();
-    let status = run_do_get_rpc_on_all(nodes, "logs", "{}", Some("{}"))
-        .await
-        .unwrap_err();
+    let status = rows_of(nodes, "logs", "{}", Some("{}")).await.unwrap_err();
     // The code that tells clients to try again.
     assert_eq!(status.code(), Code::Unavailable);
     assert_eq!(
@@ -448,7 +598,7 @@ async fn ingestors_that_hang_up_cannot_be_reached() {
             client.read_exact(&mut [0; 24]).await.unwrap();
         }
     });
-    let status = run_do_get_rpc_on_all(vec![node], "logs", "{}", Some("{}"))
+    let status = rows_of(vec![node], "logs", "{}", Some("{}"))
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::Unavailable);
@@ -488,7 +638,7 @@ async fn refusals_of_an_ingestor_are_errors_of_the_cluster() {
     ];
     for (refuses, code, reason) in refusals {
         let port = start(Ingestor::refusing(refuses)).await;
-        let status = run_do_get_rpc_on_all(vec![metadata(port)], "logs", "{}", Some("{}"))
+        let status = rows_of(vec![metadata(port)], "logs", "{}", Some("{}"))
             .await
             .unwrap_err();
         assert_eq!(status.code(), code);
@@ -513,7 +663,7 @@ async fn ingestors_that_never_received_the_stream_have_no_rows() {
         nodes.push(metadata(start(ingestor).await));
     }
     for whole_rows in [None, Some("{}")] {
-        let rows = run_do_get_rpc_on_all(nodes.clone(), "logs", "{}", whole_rows).await;
+        let rows = rows_of(nodes.clone(), "logs", "{}", whole_rows).await;
         assert_eq!(values(&rows.unwrap()), [1]);
     }
 }
@@ -529,7 +679,7 @@ async fn ingestors_whose_answer_breaks_off_have_rows() {
             ..Ingestor::new(1)
         };
         let port = start(ingestor).await;
-        let status = run_do_get_rpc_on_all(vec![metadata(port)], "logs", "{}", Some("{}"))
+        let status = rows_of(vec![metadata(port)], "logs", "{}", Some("{}"))
             .await
             .unwrap_err();
         assert_eq!(status.code(), Code::Internal);
@@ -589,7 +739,7 @@ async fn start_resetting() -> u16 {
 #[tokio::test]
 async fn ingestors_that_reset_a_query_did_not_refuse_it() {
     let node = metadata(start_resetting().await);
-    let status = run_do_get_rpc_on_all(vec![node], "logs", "{}", Some("{}"))
+    let status = rows_of(vec![node], "logs", "{}", Some("{}"))
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::Unavailable);
@@ -762,6 +912,7 @@ async fn ingestors_are_asked_for_the_columns_a_query_reads() {
     let tickets = async |sql: &str| {
         let query = serde_json::json!({"query": sql, "startTime": "10m", "endTime": "now"});
         let query = serde_json::from_value(query).unwrap();
+        let range = super::TimeRange::parse_query_time("10m", "now").unwrap();
         let plan = ctx.state().create_logical_plan(sql).await.unwrap();
         let asked_for = |ticket: String| {
             let ticket: serde_json::Value = serde_json::from_str(&ticket).unwrap();
@@ -769,10 +920,15 @@ async fn ingestors_are_asked_for_the_columns_a_query_reads() {
                 (&ticket["startTime"], &ticket["endTime"]),
                 (&"10m".into(), &"now".into())
             );
+            // This one does not depend on the clock of the ingestor.
+            let asked = Ticket::new(ticket.to_string());
+            let staged = super::staged_rows_range(&asked).unwrap();
+            assert_eq!((staged.start, staged.end), (range.start, range.end));
             ticket["query"].as_str().unwrap().to_owned()
         };
-        let (ticket, whole_rows) = super::recent_rows_tickets(&query, "logs", &plan, &schema, None);
-        (asked_for(ticket), whole_rows.map(asked_for))
+        let request = super::recent_rows_request(&query, &range, "logs", &plan, &schema, None);
+        assert_eq!(request.stream, "logs");
+        (asked_for(request.ticket), request.whole_rows.map(asked_for))
     };
     let whole_rows = r#"select * from "logs""#.to_owned();
     assert_eq!(

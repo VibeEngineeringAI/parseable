@@ -71,6 +71,9 @@ pub enum StagingError {
     Json(#[from] serde_json::Error),
     #[error("Ingest staging queue overloaded: {0}")]
     Overloaded(String),
+    /// Of the dataset named. An answer without them would silently lack rows.
+    #[error("Starting: rows of {0} from before the restart cannot be read yet")]
+    LeftoverRows(String),
 }
 
 const _: () = assert!(std::mem::size_of::<StagingError>() <= 96);

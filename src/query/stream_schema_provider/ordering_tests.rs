@@ -1042,7 +1042,7 @@ async fn listed_table(store: &TempDir, file: &StoredFile) -> Arc<dyn TableProvid
         .populate_via_listing(storage.clone(), &time_filters)
         .await
         .unwrap()
-        .build(schema, |prefixes| storage.query_prefixes(prefixes))
+        .build(schema, |prefixes| storage.query_prefixes(prefixes), None)
         .unwrap()
         .expect("the copied file is listed")
 }

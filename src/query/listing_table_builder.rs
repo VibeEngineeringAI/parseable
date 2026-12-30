@@ -30,7 +30,7 @@ use datafusion::{
             parquet::ParquetFormat,
         },
         listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
-        physical_plan::{FileScanConfig, FileSource},
+        physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource},
         table_schema::TableSchema,
     },
     error::DataFusionError,
@@ -46,7 +46,7 @@ use crate::{
     storage::ObjectStorage, utils::time::TimeRange,
 };
 
-use super::PartialTimeFilter;
+use super::{PartialTimeFilter, staged_rows::CoveredFiles};
 
 const LEGACY_LISTING_CONCURRENCY: usize = 16;
 
@@ -266,6 +266,7 @@ impl ListingTableBuilder {
         self,
         schema: Arc<Schema>,
         map: impl Fn(Vec<String>) -> Vec<ListingTableUrl>,
+        covered: Option<Listed>,
     ) -> Result<Option<Arc<ListingTable>>, DataFusionError> {
         if self.listing.is_empty() {
             return Ok(None);
@@ -276,7 +277,10 @@ impl ListingTableBuilder {
             None => ParquetFormat::default(),
         }
         .with_enable_pruning(true);
-        let file_format = UnorderedParquetFormat(parquet_format);
+        let file_format = UnorderedParquetFormat {
+            parquet: parquet_format,
+            covered,
+        };
         let listing_options =
             ListingOptions::new(Arc::new(file_format)).with_file_extension(".parquet");
         let config = ListingTableConfig::new_with_multi_paths(map(self.listing))
@@ -296,23 +300,35 @@ impl ListingTableBuilder {
 /// that claim lets DataFusion drop a sort or stop a TopK scan early and return the wrong rows.
 /// Statistics are still read for pruning.
 #[derive(Debug)]
-struct UnorderedParquetFormat(ParquetFormat);
+struct UnorderedParquetFormat {
+    parquet: ParquetFormat,
+    /// Files that are not read, as the query has their rows already. A listing
+    /// also finds those that are uploaded and not in a manifest yet.
+    covered: Option<Listed>,
+}
+
+/// Covered files, in a store that is listed.
+#[derive(Debug)]
+pub struct Listed {
+    pub covered: Arc<CoveredFiles>,
+    pub is_local: bool,
+}
 
 #[async_trait::async_trait]
 impl FileFormat for UnorderedParquetFormat {
     fn get_ext(&self) -> String {
-        self.0.get_ext()
+        self.parquet.get_ext()
     }
 
     fn get_ext_with_compression(
         &self,
         file_compression_type: &FileCompressionType,
     ) -> Result<String, DataFusionError> {
-        self.0.get_ext_with_compression(file_compression_type)
+        self.parquet.get_ext_with_compression(file_compression_type)
     }
 
     fn compression_type(&self) -> Option<FileCompressionType> {
-        self.0.compression_type()
+        self.parquet.compression_type()
     }
 
     async fn infer_schema(
@@ -321,7 +337,7 @@ impl FileFormat for UnorderedParquetFormat {
         store: &Arc<dyn ObjectStore>,
         objects: &[ObjectMeta],
     ) -> Result<SchemaRef, DataFusionError> {
-        self.0.infer_schema(state, store, objects).await
+        self.parquet.infer_schema(state, store, objects).await
     }
 
     async fn infer_stats(
@@ -331,7 +347,9 @@ impl FileFormat for UnorderedParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<Statistics, DataFusionError> {
-        self.0.infer_stats(state, store, table_schema, object).await
+        self.parquet
+            .infer_stats(state, store, table_schema, object)
+            .await
     }
 
     async fn infer_ordering(
@@ -360,13 +378,32 @@ impl FileFormat for UnorderedParquetFormat {
     async fn create_physical_plan(
         &self,
         state: &dyn Session,
-        conf: FileScanConfig,
+        mut conf: FileScanConfig,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-        self.0.create_physical_plan(state, conf).await
+        if let Some(Listed { covered, is_local }) = &self.covered {
+            let unknown = Statistics::new_unknown(conf.file_schema());
+            let file_groups = conf
+                .file_groups
+                .iter()
+                .map(|group| {
+                    let files = group.iter();
+                    files
+                        .filter(|file| !covered.has_listed_path(file.path(), *is_local))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into()
+                })
+                .collect();
+            conf = FileScanConfigBuilder::from(conf)
+                .with_file_groups(file_groups)
+                .with_statistics(unknown)
+                .build();
+        }
+        self.parquet.create_physical_plan(state, conf).await
     }
 
     fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> {
-        self.0.file_source(table_schema)
+        self.parquet.file_source(table_schema)
     }
 }
 
@@ -1066,9 +1103,11 @@ mod tests {
         );
 
         let table = builder
-            .build(Arc::clone(&schema), |prefixes| {
-                storage.query_prefixes(prefixes)
-            })
+            .build(
+                Arc::clone(&schema),
+                |prefixes| storage.query_prefixes(prefixes),
+                None,
+            )
             .unwrap()
             .expect("leaf parquet under minute=05 must produce a ListingTable");
 

@@ -36,7 +36,8 @@ pub use staging::{
     set_memory_staging_external_pressure, total_memory_staging_bytes,
 };
 pub(crate) use streams::IngestSnapshot;
-pub use streams::{Stream, StreamNotFound, StreamRef, Streams};
+pub(crate) use streams::file_numbers;
+pub use streams::{FileNumber, Stream, StreamNotFound, StreamRef, Streams};
 use tokio::try_join;
 use tracing::error;
 
@@ -156,7 +157,11 @@ pub(crate) fn install_test_parseable_with_flatten_level<const LEVEL: usize>() {
     fn factory<const LEVEL: usize>() -> Parseable {
         use crate::storage::object_storage::ObjectStorageProvider;
         // Kept for the life of the test process: the global outlives every test
-        let root = tempfile::tempdir().expect("a temporary directory").keep();
+        let directory = tempfile::tempdir().expect("a temporary directory").keep();
+        let (root, staging) = (directory.join("store"), directory.join("staging"));
+        for directory in [&root, &staging] {
+            std::fs::create_dir(directory).expect("a directory for the test server");
+        }
         let provider = Arc::new(crate::storage::FSConfig { root });
         let storage = provider.construct_client();
         let metastore = Arc::new(
@@ -164,7 +169,11 @@ pub(crate) fn install_test_parseable_with_flatten_level<const LEVEL: usize>() {
                 storage: storage.clone(),
             },
         );
-        let mut options = crate::cli::Options::default();
+        let mut options = crate::cli::Options {
+            local_staging_path: staging,
+            execution_batch_size: 8192,
+            ..crate::cli::Options::default()
+        };
         if LEVEL != 0 {
             options.event_flatten_level = LEVEL;
         }
