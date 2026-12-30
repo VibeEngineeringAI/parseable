@@ -3745,6 +3745,145 @@ mod ingest_body_tests {
         assert_eq!(rows, 12);
     }
 
+    /// The type of `column` in a stream and its non-null cells, sorted
+    fn staged_cells(stream: &str, column: &str) -> (arrow_schema::DataType, Vec<String>) {
+        let (schema, batches) = staged(stream);
+        let mut cells: Vec<_> = batches
+            .iter()
+            .filter_map(|batch| batch.column_by_name(column))
+            .flat_map(|column| {
+                (0..column.len())
+                    .filter(|&row| column.is_valid(row))
+                    .map(|row| arrow::util::display::array_value_to_string(column, row).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        cells.sort();
+        let ty = schema.field_with_name(column).unwrap().data_type().clone();
+        (ty, cells)
+    }
+
+    /// The first request with a column named like a time has a timestamp and other text in it: it
+    /// is stored, as text, and so is what follows. It had been refused, every time, with every
+    /// row in it; for a stream with a custom partition, too, whose records are converted one by
+    /// one.
+    #[tokio::test]
+    async fn a_new_time_column_with_other_text_is_stored() {
+        if !in_deployed_process("a_new_time_column_with_other_text_is_stored") {
+            return;
+        }
+        use arrow_schema::{DataType, TimeUnit};
+        const MIXED: [&str; 2] = [
+            r#"[{"seen_ts":"2026-01-02T03:04:05Z","region":"a"},{"seen_ts":"-","region":"b"},{"region":"a"}]"#,
+            r#"[{"seen_ts":"-","region":"b"},{"region":"a"},{"seen_ts":"2026-01-02T03:04:05Z","region":"a"}]"#,
+        ];
+        const TIMES: &str = r#"[{"seen_ts":"2026-01-02T03:04:06Z","region":"a"},{"seen_ts":"2024-01-01 00:00:00","region":"b"}]"#;
+        const TEXT: &str = r#"[{"seen_ts":"","region":"a"},{"seen_ts":"n/a","region":"b"}]"#;
+        const ADDED: &str = r#"[{"seen_ts":"2026-01-02T03:04:07Z","region":"a","added":"x"},{"seen_ts":"n/a","region":"b"}]"#;
+        for partition in [None, Some("region")] {
+            let stream = |name: &str| {
+                let stream = new_stream_name(name);
+                async move {
+                    create_json_stream(&stream).await;
+                    if let Some(partition) = partition {
+                        PARSEABLE
+                            .get_stream(&stream, &None)
+                            .unwrap()
+                            .set_custom_partition(Some(&partition.to_owned()));
+                    }
+                    stream
+                }
+            };
+            for mixed in MIXED {
+                let stream = stream("mixedtimes").await;
+                for body in [mixed, TIMES, TEXT, mixed, ADDED] {
+                    let answer = post(&stream, body).await;
+                    println!(
+                        "{partition:?} {body}: {:?}",
+                        answer.as_ref().map_err(|e| e.to_string())
+                    );
+                    assert_eq!(answer.unwrap().status(), StatusCode::OK);
+                }
+                let (ty, cells) = staged_cells(&stream, "seen_ts");
+                assert_eq!(ty, DataType::Utf8);
+                assert_eq!(
+                    cells,
+                    [
+                        "",
+                        "-",
+                        "-",
+                        "2024-01-01 00:00:00",
+                        "2026-01-02T03:04:05Z",
+                        "2026-01-02T03:04:05Z",
+                        "2026-01-02T03:04:06Z",
+                        "2026-01-02T03:04:07Z",
+                        "n/a",
+                        "n/a"
+                    ]
+                );
+                assert_eq!(staged_cells(&stream, "region").1.len(), 12);
+            }
+            // Nothing but times is still a timestamp
+            let stream = stream("onlytimes").await;
+            assert_eq!(post(&stream, TIMES).await.unwrap().status(), StatusCode::OK);
+            let (ty, cells) = staged_cells(&stream, "seen_ts");
+            assert_eq!(ty, DataType::Timestamp(TimeUnit::Millisecond, None));
+            assert_eq!(cells, ["2024-01-01T00:00:00", "2026-01-02T03:04:06"]);
+        }
+    }
+
+    /// The same for OTLP logs with JSON text as their body
+    #[tokio::test]
+    async fn a_new_time_column_with_other_text_is_stored_from_otlp_logs() {
+        if !in_deployed_process("a_new_time_column_with_other_text_is_stored_from_otlp_logs") {
+            return;
+        }
+        use arrow_schema::DataType;
+        let app = actix_web::test::init_service(
+            App::new().route("/v1/logs", web::post().to(handle_otel_logs_ingestion)),
+        )
+        .await;
+        for mixed in [["2026-01-02T03:04:05Z", "-"], ["-", "2026-01-02T03:04:05Z"]] {
+            let stream = new_stream_name("otelmixedtimes");
+            for texts in [mixed, ["2026-01-02T03:04:06Z"; 2], ["", "n/a"], mixed] {
+                let records = texts.map(|text| {
+                    let body = serde_json::json!({"ts": text}).to_string();
+                    serde_json::json!({"body": {"stringValue": body}})
+                });
+                let request = TestRequest::post()
+                    .uri("/v1/logs")
+                    .insert_header((CONTENT_TYPE, "application/json"))
+                    .insert_header((STREAM_NAME_HEADER_KEY, stream.as_str()))
+                    .insert_header((LOG_SOURCE_KEY, "otel-logs"))
+                    .set_payload(
+                        serde_json::json!({"resourceLogs": [{"scopeLogs": [{"logRecords": records}]}]})
+                            .to_string(),
+                    )
+                    .to_request();
+                let answer = actix_web::test::call_service(&app, request).await;
+                let status = answer.status();
+                let answer = to_bytes(answer.into_body()).await.unwrap();
+                println!("{texts:?}: {status} {answer:?}");
+                assert_eq!(status, StatusCode::OK);
+            }
+            let (ty, cells) = staged_cells(&stream, "body_ts");
+            assert_eq!(ty, DataType::Utf8);
+            assert_eq!(
+                cells,
+                [
+                    "",
+                    "-",
+                    "-",
+                    "2026-01-02T03:04:05Z",
+                    "2026-01-02T03:04:05Z",
+                    "2026-01-02T03:04:06Z",
+                    "2026-01-02T03:04:06Z",
+                    "n/a"
+                ]
+            );
+        }
+    }
+
     /// Creates a user-defined V1 JSON stream directly in `PARSEABLE`, as
     /// `PUT /api/v1/logstream/{stream}` does.
     async fn create_json_stream(stream: &str) {

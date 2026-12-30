@@ -1779,7 +1779,8 @@ fn stage_json_with_snapshot(
                 p_custom_fields,
                 telemetry_type,
                 tenant_id,
-                infer_timestamp,
+                // Decided for all records together, below
+                false,
             )
         };
         let events: Result<Vec<_>, _> = if data.len() >= 512 {
@@ -1787,7 +1788,11 @@ fn stage_json_with_snapshot(
         } else {
             data.into_iter().map(convert_one).collect()
         };
-        let events = events.map_err(PostError::Invalid)?;
+        let mut events = events.map_err(PostError::Invalid)?;
+        if infer_timestamp {
+            json::type_new_time_columns(&mut events, &schema, schema_version, p_custom_fields)
+                .map_err(PostError::Invalid)?;
+        }
         // Check the union of all events' fields against the limit and commit
         // it under one write lock before processing any event. The fields are
         // then reserved, so processing cannot fail on the limit partway through

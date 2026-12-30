@@ -19,7 +19,7 @@
 use self::error::StreamError;
 use super::cluster::utils::{IngestionStats, QueriedStats, StorageStats};
 use super::query::update_schema_when_distributed;
-use crate::event::format::override_data_type;
+use crate::event::format::override_data_types;
 use crate::hottier::{CURRENT_HOT_TIER_VERSION, GLOBAL_HOTTIER, StreamHotTier};
 use crate::metadata::SchemaVersion;
 use crate::metrics::{EVENTS_INGESTED_DATE, EVENTS_INGESTED_SIZE_DATE, EVENTS_STORAGE_SIZE_DATE};
@@ -197,7 +197,7 @@ pub async fn detect_schema(Json(json): Json<Value>) -> Result<impl Responder, St
             value @ Value::Object(_) => vec![value],
             _ => unreachable!("flatten would have failed beforehand"),
         };
-        let mut schema = match infer_json_schema_from_iterator(flattened_json_arr.iter().map(Ok)) {
+        let schema = match infer_json_schema_from_iterator(flattened_json_arr.iter().map(Ok)) {
             Ok(schema) => Arc::new(schema),
             Err(e) => {
                 return Err(StreamError::Custom {
@@ -206,9 +206,8 @@ pub async fn detect_schema(Json(json): Json<Value>) -> Result<impl Responder, St
                 });
             }
         };
-        for flattened_json in flattened_json_arr {
-            schema = override_data_type(schema, flattened_json, SchemaVersion::V1, true);
-        }
+        let schema =
+            override_data_types(schema, None, &flattened_json_arr, SchemaVersion::V1, true);
         Ok((web::Json(schema), StatusCode::OK))
     } else {
         // error out if the JSON is heavily nested
