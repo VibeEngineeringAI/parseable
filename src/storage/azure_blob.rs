@@ -1159,7 +1159,7 @@ impl ObjectStorage for BlobStore {
     fn query_prefixes(&self, prefixes: Vec<String>) -> Vec<ListingTableUrl> {
         prefixes
             .into_iter()
-            .map(|prefix| listing_url(self.store_url(), &format!("{}/{prefix}", self.container)))
+            .map(|prefix| listing_url(self.store_url(), &prefix))
             .collect()
     }
 

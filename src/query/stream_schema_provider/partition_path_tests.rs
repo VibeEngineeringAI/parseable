@@ -30,7 +30,7 @@ use std::{
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field};
 use chrono::NaiveDate;
-use clap::{Args, FromArgMatches};
+use clap::Args;
 use datafusion::{physical_plan::collect, prelude::SessionContext};
 use object_store::{
     ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path as StorePath,
@@ -42,7 +42,7 @@ use temp_dir::TempDir;
 use super::*;
 use crate::{
     catalog::create_from_parquet_file,
-    storage::{LocalFS, ObjectStorageProvider, S3Config, to_object_store_path},
+    storage::{AzureBlobConfig, LocalFS, ObjectStorageProvider, S3Config, to_object_store_path},
     test_http::serve_keep_alive,
 };
 
@@ -94,32 +94,45 @@ fn manifest(storage: &dyn ObjectStorage, files: &[(RelativePathBuf, PathBuf)]) -
     files.iter().map(entry).collect()
 }
 
+fn client<C: Args + ObjectStorageProvider>(options: &[(&str, &str)]) -> Arc<dyn ObjectStorage> {
+    let arguments = options.iter().flat_map(|(name, value)| [*name, *value]);
+    let matches = C::augment_args(clap::Command::new("store"))
+        .get_matches_from(std::iter::once("store").chain(arguments));
+    C::from_arg_matches(&matches).unwrap().construct_client()
+}
+
 fn s3(endpoint: &str) -> Arc<dyn ObjectStorage> {
-    let options = [
+    client::<S3Config>(&[
         ("--endpoint-url", endpoint.trim_end_matches('/')),
         ("--access-key-id", "key"),
         ("--secret-key", "secret"),
         ("--region", "us-east-1"),
         ("--bucket-name", "partition-paths"),
-    ];
-    let arguments = options.iter().flat_map(|(name, value)| [*name, *value]);
-    let matches = S3Config::augment_args(clap::Command::new("s3"))
-        .get_matches_from(std::iter::once("s3").chain(arguments));
-    S3Config::from_arg_matches(&matches)
-        .unwrap()
-        .construct_client()
+    ])
+}
+
+fn azure(endpoint: &str) -> Arc<dyn ObjectStorage> {
+    client::<AzureBlobConfig>(&[
+        ("--endpoint-url", endpoint.trim_end_matches('/')),
+        ("--account", "account"),
+        ("--access-key", "a2V5"),
+        ("--container", "partition-paths"),
+    ])
 }
 
 /// A bucket with the files under the keys that uploads give them.
-async fn bucket(context: &SessionContext, files: &[(RelativePathBuf, PathBuf)]) -> Arc<InMemory> {
+async fn bucket(
+    context: &SessionContext,
+    store_url: url::Url,
+    files: &[(RelativePathBuf, PathBuf)],
+) -> Arc<InMemory> {
     let bucket = Arc::new(InMemory::new());
     for (key, path) in files {
         let body = fs::read(path).unwrap().into();
         let key = to_object_store_path(key);
         bucket.put(&key, body).await.unwrap();
     }
-    let url = ObjectStoreUrl::parse("s3://partition-paths").unwrap();
-    context.register_object_store(url.as_ref(), bucket.clone());
+    context.register_object_store(&store_url, bucket.clone());
     bucket
 }
 
@@ -214,32 +227,30 @@ async fn a_local_store_is_read_by_the_names_on_disk() {
     assert_eq!(listed(&context, storage).await, all());
 }
 
-#[tokio::test]
-async fn an_object_store_is_read_by_its_encoded_keys() {
+/// Reads all files from an object store. `client` makes one for an endpoint, and `listing` is its
+/// answer with the directories that it finds.
+async fn read_object_store(
+    client: fn(&str) -> Arc<dyn ObjectStorage>,
+    listing: fn(&[StorePath]) -> String,
+) {
     let staging = TempDir::new().unwrap();
     let staged = staged(&staging);
     let context = SessionContext::new();
-    let bucket = bucket(&context, &staged).await;
-    // The keys at the prefix that is asked for, or below it.
+    let bucket = bucket(&context, client("http://127.0.0.1:9").store_url(), &staged).await;
+    // The directories at the prefix that is asked for. The client names the bucket itself.
     let server = serve_keep_alive(move |request| {
-        let url = url::Url::parse(&format!("http://s3{}", request.path)).unwrap();
-        let query = |name| url.query_pairs().find(|(key, _)| key == name);
-        let prefix = query("prefix").map(|(_, value)| value.into_owned());
-        let prefix = StorePath::parse(prefix.unwrap_or_default()).unwrap();
-        let listing =
+        let url = url::Url::parse(&format!("http://store{}", request.path)).unwrap();
+        if url.path().trim_end_matches('/') != "/partition-paths" {
+            return (404, String::new(), String::new());
+        }
+        let prefix = url.query_pairs().find(|(key, _)| key == "prefix");
+        let prefix = StorePath::parse(prefix.map_or_else(String::new, |(_, v)| v.into())).unwrap();
+        let listed =
             futures::executor::block_on(bucket.list_with_delimiter(Some(&prefix))).unwrap();
-        let directories = listing
-            .common_prefixes
-            .iter()
-            .map(|path| format!("<CommonPrefixes><Prefix>{path}/</Prefix></CommonPrefixes>"));
-        let directories = directories.collect::<String>();
-        let listing = format!(
-            "<ListBucketResult><IsTruncated>false</IsTruncated>{directories}</ListBucketResult>"
-        );
-        (200, String::new(), listing)
+        (200, String::new(), listing(&listed.common_prefixes))
     })
     .await;
-    let storage = s3(&server.base_url);
+    let storage = client(&server.base_url);
     let files = manifest(storage.as_ref(), &staged);
     for (id, file) in files.iter().enumerate() {
         let rows = published(&context, storage.store_url(), vec![file.clone()]).await;
@@ -250,12 +261,40 @@ async fn an_object_store_is_read_by_its_encoded_keys() {
 }
 
 #[tokio::test]
+async fn s3_is_read_by_its_encoded_keys() {
+    read_object_store(s3, |directories| {
+        let directories = directories
+            .iter()
+            .map(|path| format!("<CommonPrefixes><Prefix>{path}/</Prefix></CommonPrefixes>"));
+        format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>{}</ListBucketResult>",
+            directories.collect::<String>()
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn azure_is_read_by_its_encoded_keys() {
+    read_object_store(azure, |directories| {
+        let directories = directories
+            .iter()
+            .map(|path| format!("<BlobPrefix><Name>{path}/</Name></BlobPrefix>"));
+        format!(
+            "<EnumerationResults><Blobs>{}</Blobs><NextMarker/></EnumerationResults>",
+            directories.collect::<String>()
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_hot_tier_is_read_by_the_names_on_disk() {
     let (staging, hot_tier) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let staged = staged(&staging);
     let context = SessionContext::new();
-    bucket(&context, &staged).await;
     let storage = s3("http://127.0.0.1:9");
+    bucket(&context, storage.store_url(), &staged).await;
     let mut files = manifest(storage.as_ref(), &staged);
     let root: &'static Path = Box::leak(hot_tier.path().to_owned().into_boxed_path());
     let manager = HotTierManager::new(root, tokio::sync::mpsc::unbounded_channel().0);
