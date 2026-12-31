@@ -185,6 +185,7 @@ impl HotTierManager {
         let stream_root = self.stream_root(stream, tenant_id);
 
         let cache_root = self.hot_tier_path;
+        let root = stream_root.clone();
         let (work, mut staged, link) = tokio::task::spawn_blocking(move || {
             let sizes = files.iter().map(|file| (file.path.as_str(), file.size));
             let valid = planner::local_file_matches_expected_size;
@@ -192,8 +193,7 @@ impl HotTierManager {
             // The newest file is not necessarily among the uploads.
             let cutoff = watermark - chrono::Duration::minutes(latest_minutes as i64);
             work.retain(|item| item.timestamp > cutoff);
-            let link =
-                (files.first()).is_some_and(|file| same_filesystem(&file.staged, cache_root));
+            let link = (files.first()).is_some_and(|file| can_link(&file.staged, &root));
             let staged: HashMap<_, _> = files
                 .into_iter()
                 .map(|file| (file.path, file.staged))
@@ -266,7 +266,7 @@ impl HotTierManager {
 
 /// How a staged file gets into the hot tier. Staging keeps it either way.
 enum Source {
-    /// Both are on one filesystem: the file gets a second name.
+    /// Both are on one mount: the file gets a second name.
     Link(PathBuf),
     Copy(PathBuf),
 }
@@ -311,19 +311,23 @@ fn copy_synced(from: &Path, to: &Path, size: u64) -> io::Result<()> {
     to.sync_data()
 }
 
-/// Whether a hard link between the two can work. Unknown counts as no.
-fn same_filesystem(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev());
-        matches!((device(a), device(b)), (Ok(a), Ok(b)) if a == b)
+/// Whether files of staging can get a second name in `stream_root`. Only a try
+/// tells: two mounts of one filesystem, as volumes of a container are, share
+/// their device number and refuse links all the same.
+fn can_link(staged: &Path, stream_root: &Path) -> bool {
+    let Some(name) = staged.file_name() else {
+        return false;
+    };
+    // A crash in between leaves what the next start removes as a partial file.
+    let Ok(probe) = partial_path(&stream_root.join(name)) else {
+        return false;
+    };
+    let _ = fs::remove_file(&probe);
+    let linked = fs::hard_link(staged, &probe).is_ok();
+    if linked {
+        let _ = fs::remove_file(&probe);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        false
-    }
+    linked
 }
 
 #[cfg(test)]

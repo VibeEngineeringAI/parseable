@@ -194,6 +194,65 @@ fn copy_appears_complete_or_not_at_all() {
     );
 }
 
+#[test]
+fn links_are_tried_and_leave_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("staged.parquet");
+    fs::write(&staged, b"rows").unwrap();
+    let root = dir.path().join("logs");
+    assert!(!can_link(&staged, &root), "there is no such directory");
+    fs::create_dir(&root).unwrap();
+
+    // Also with the leftover of a crash.
+    fs::write(root.join("staged.parquet.partial"), b"old").unwrap();
+    assert!(can_link(&staged, &root));
+    assert!(!can_link(&dir.path().join("gone"), &root));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert_eq!(fs::read(&staged).unwrap(), b"rows");
+}
+
+/// Volumes of a container: one filesystem, but two mounts of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn separate_mounts_of_one_filesystem_get_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (staging, cache) = (dir.path().join("staging"), dir.path().join("cache"));
+    fs::create_dir(&staging).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(staging.join("a.parquet"), [7; SIZE as usize]).unwrap();
+
+    // Mounting needs a namespace, which a thread of its own can enter.
+    let mounted = std::thread::spawn(move || {
+        let mount = |path: &Path, flags| {
+            let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let none = std::ptr::null();
+            // SAFETY: valid C strings, and null where the kernel ignores it.
+            unsafe { libc::mount(path.as_ptr(), path.as_ptr(), none, flags, none.cast()) == 0 }
+        };
+        // SAFETY: gives only this thread its own mounts.
+        let entered = unsafe { libc::unshare(libc::CLONE_NEWNS) == 0 };
+        // Private first, or the mounts would show up outside as well.
+        if !entered
+            || !mount(Path::new("/"), libc::MS_REC | libc::MS_PRIVATE)
+            || !mount(&staging, libc::MS_BIND)
+            || !mount(&cache, libc::MS_BIND)
+        {
+            return false;
+        }
+        let staged = staging.join("a.parquet");
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        assert_eq!(device(&staged), device(&cache));
+        assert!(!can_link(&staged, &cache));
+        let target = cache.join("minute=01/a.parquet");
+        Source::Copy(staged).install(&target, SIZE).unwrap();
+        assert_eq!(fs::read(target).unwrap(), [7; SIZE as usize]);
+        true
+    });
+    if !mounted.join().unwrap() {
+        eprintln!("skipped: no permission to mount");
+    }
+}
+
 #[tokio::test]
 async fn late_uploads_do_not_replace_newer_files() {
     let fixture = Fixture::new(2).await;
