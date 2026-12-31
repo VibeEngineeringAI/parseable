@@ -188,7 +188,7 @@ jobs:
           FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
           sudo apt-get update && sudo apt-get install -y lld
-          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.3.0-rk1 || echo v0.3.0)
           host=$(rustc -vV | sed -n 's/^host: //p')
           FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
@@ -352,7 +352,7 @@ jobs:
         env:
           FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
-          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.3.0-rk1 || echo v0.3.0)
           host=$(rustc -vV | sed -n 's/^host: //p')
           FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
@@ -480,7 +480,7 @@ jobs:
           FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
           sudo apt-get install -y lld
-          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.3.0-rk1 || echo v0.3.0)
           host=$(rustc -vV | sed -n 's/^host: //p')
           FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
@@ -600,7 +600,7 @@ jobs:
         env:
           FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
-          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.2.3-rk2 || echo v0.2.3)
+          forge_version=$([ "$FORGE_SOURCE" = "fork" ] && echo v0.3.0-rk1 || echo v0.3.0)
           host=$(rustc -vV | sed -n 's/^host: //p')
           FORGE_HOME="$HOME/.forge" ./.release-tools/scripts/install-forge.sh "$forge_version" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"

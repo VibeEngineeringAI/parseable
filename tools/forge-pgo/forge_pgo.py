@@ -2,7 +2,7 @@
 """Build the parseable server binary with Forge native whole-program PGO.
 
 Run through `./dev release [z|mixed]`, which selects the pinned VibeSWE/forge
-toolchain (`v0.2.3-rk2` or `PARSEABLE_FORGE_HOME`), its backend for Rust 1.100.1,
+toolchain (`v0.3.0-rk1` or `PARSEABLE_FORGE_HOME`), its backend for Rust 1.100.1,
 and matching Cargo.
 
   z      Compact release: opt-level="z" cold default with Cargo.toml's hot
