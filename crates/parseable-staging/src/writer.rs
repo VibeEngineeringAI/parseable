@@ -36,8 +36,8 @@ use arrow_array::{Array, RecordBatch, TimestampMillisecondArray};
 use arrow_ipc::{
     CompressionType, MetadataVersion,
     writer::{
-        DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions, StreamWriter,
-        write_message,
+        DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions,
+        StreamWriter, write_message,
     },
 };
 use arrow_schema::{ArrowError, Schema, SchemaRef};
@@ -94,8 +94,13 @@ static DEFERRED_DROP_BYTES: AtomicUsize = AtomicUsize::new(0);
 // A full Utf8 chunk uses (4095 + 1) * 4 = 16384 bytes of offsets.
 const MEMORY_BATCH_ROWS: usize = 4095;
 
+const STAGING_IPC_ALIGNMENT: usize = 8;
+
+const _: () = assert!(STAGING_IPC_ALIGNMENT.is_power_of_two() && STAGING_IPC_ALIGNMENT >= 8);
+
 fn staging_options() -> IpcWriteOptions {
-    IpcWriteOptions::try_new(8, false, MetadataVersion::V5).expect("valid staging IPC alignment")
+    IpcWriteOptions::try_new(STAGING_IPC_ALIGNMENT, false, MetadataVersion::V5)
+        .expect("valid staging IPC alignment")
 }
 
 const DEFAULT_ZSTD_LEVEL: i32 = -1;
@@ -257,6 +262,21 @@ fn with_preencode_context<T>(
     })
 }
 
+/// The encoded metadata already contains the body length. Frame only the
+/// header with Arrow and keep the aligned body in its original allocation.
+fn frame_split_message(
+    mut message: EncodedData,
+    options: &IpcWriteOptions,
+) -> Result<(Vec<u8>, Vec<u8>), ArrowError> {
+    let body = std::mem::take(&mut message.arrow_data);
+    if !body.len().is_multiple_of(STAGING_IPC_ALIGNMENT) {
+        return Err(ArrowError::MemoryError("Arrow data not aligned".to_owned()));
+    }
+    let mut header = Vec::with_capacity(message.ipc_message.len() + 8 + STAGING_IPC_ALIGNMENT);
+    write_message(&mut header, message, options)?;
+    Ok((header, body))
+}
+
 /// The IPC stream message of one record batch, encoded and compressed ahead
 /// of the staging writer: the bytes `DiskWriter::write` would append for it.
 ///
@@ -270,13 +290,20 @@ pub struct PreEncodedBatch {
     schema: SchemaRef,
     rows: usize,
     // Weak handles to the exact column `Arc<dyn Array>` instances encoded into
-    // `bytes`. Weak refs do not pin Arrow data buffers after the batch drops,
-    // keep each `ArcInner` address reserved against ABA allocator reuse, and
-    // prevent `Arc::get_mut` while this `PreEncodedBatch` exists.
+    // `header` and `body`. Weak refs do not pin Arrow data buffers after the
+    // batch drops, keep each `ArcInner` address reserved against ABA allocator
+    // reuse, and prevent `Arc::get_mut` while this `PreEncodedBatch` exists.
     columns: Vec<Weak<dyn Array>>,
     timestamp: TimestampBounds,
-    bytes: Vec<u8>,
+    // Framed IPC message header (continuation, metadata length, flatbuffer
+    // metadata, and alignment padding) produced via `write_message`.
+    header: Vec<u8>,
+    // Aligned IPC message body moved directly from `EncodedData::arrow_data`
+    // without an extra allocation or copy.
+    body: Vec<u8>,
 }
+
+const _: () = assert!(std::mem::size_of::<PreEncodedBatch>() <= 128);
 
 impl PreEncodedBatch {
     /// Encodes a batch that takes the compressed path, with the configured
@@ -332,7 +359,7 @@ impl PreEncodedBatch {
         if has_dictionary(rb.schema_ref()) {
             return Ok(None);
         }
-        let bytes = with_preencode_context(zstd_level, |context| {
+        let (header, body) = with_preencode_context(zstd_level, |context| {
             let mut dictionaries = DictionaryTracker::new(false);
             let (dictionary_messages, message) =
                 IpcDataGenerator::default().encode(rb, &mut dictionaries, options, context)?;
@@ -341,27 +368,30 @@ impl PreEncodedBatch {
                     "unexpected dictionary in a pre-encoded staging batch".to_owned(),
                 ));
             }
-            let mut bytes =
-                Vec::with_capacity(message.ipc_message.len() + message.arrow_data.len() + 128);
-            write_message(&mut bytes, message, options)?;
-            Ok(bytes)
+            frame_split_message(message, options)
         })?;
         Ok(Some(Self {
             schema: rb.schema(),
             rows: rb.num_rows(),
             columns: rb.columns().iter().map(Arc::downgrade).collect(),
             timestamp: timestamp_bounds(rb),
-            bytes,
+            header,
+            body,
         }))
     }
 
     /// Encoded length: the bytes this batch adds to its staging file.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.header.len() + self.body.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.header.is_empty() && self.body.is_empty()
+    }
+
+    fn write_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(&self.header)?;
+        writer.write_all(&self.body)
     }
 
     fn is_for(&self, rb: &RecordBatch) -> bool {
@@ -1471,9 +1501,8 @@ impl DiskWriter {
         let offset = self.position(); // after the schema, including on the first append
         let preencoded = preencoded.filter(|preencoded| self.accepts(preencoded, rb));
         if let Some(preencoded) = preencoded {
-            self.inner
-                .get_mut()
-                .write_all(&preencoded.bytes)
+            preencoded
+                .write_to(self.inner.get_mut())
                 .map_err(|err| StagingError::Arrow(err.into()))?;
         } else {
             let raw_options = staging_options();
@@ -4365,7 +4394,7 @@ mod staged_group_tests {
                     &options,
                 );
             write_message(&mut stream, schema_message, &options).unwrap();
-            stream.extend_from_slice(&encoded.bytes);
+            encoded.write_to(&mut stream).unwrap();
             let started = std::time::Instant::now();
             for _ in 0..ITERS {
                 let decoded = StreamReader::try_new(Cursor::new(stream.as_slice()), None)
@@ -4819,7 +4848,8 @@ mod staged_group_tests {
             rows: dictionary.num_rows(),
             columns: dictionary.columns().iter().map(Arc::downgrade).collect(),
             timestamp: TimestampBounds::Unknown,
-            bytes: b"not an IPC message".to_vec(),
+            header: b"not an IPC message".to_vec(),
+            body: Vec::new(),
         };
         writer
             .write_preencoded(&dictionary, Some(&foreign))
@@ -5548,5 +5578,52 @@ mod staged_group_tests {
         // Only the 10 acknowledged rows are queryable from `mem.pending`.
         assert_eq!(captured(&writer), (0..10).collect::<Vec<_>>());
         assert_eq!(budget.used(), 0);
+    }
+
+    fn incompressible_batch(rows: i32) -> RecordBatch {
+        let noise = (0..rows)
+            .map(|i| i.wrapping_mul(-1640531527) ^ (i << 13))
+            .collect::<Vec<_>>();
+        RecordBatch::try_new(id_schema(), vec![Arc::new(Int32Array::from(noise))]).unwrap()
+    }
+
+    #[test]
+    fn preencoded_split_framing_avoids_body_allocation_and_copy() {
+        let batch = incompressible_batch(20_000);
+        for compression in StagingIpcCompression::ALL {
+            let options = compression.write_options();
+            let mut context = IpcWriteContext::default();
+            let mut dictionaries = DictionaryTracker::new(false);
+            let (dicts, message) = IpcDataGenerator::default()
+                .encode(&batch, &mut dictionaries, &options, &mut context)
+                .unwrap();
+            assert!(dicts.is_empty());
+            let expected_ptr = message.arrow_data.as_ptr();
+            let expected_len = message.arrow_data.len();
+            let expected_cap = message.arrow_data.capacity();
+            assert!(
+                expected_len > DISK_WRITER_BUFFER_BYTES,
+                "test body must exceed BufWriter capacity"
+            );
+
+            let (framed, alloc) =
+                parseable_test_util::measure(|| frame_split_message(message, &options));
+            let (header, body) = framed.unwrap();
+            assert_eq!(
+                body.as_ptr(),
+                expected_ptr,
+                "{compression:?}: body buffer was reallocated or copied"
+            );
+            assert_eq!(body.len(), expected_len);
+            assert_eq!(body.capacity(), expected_cap);
+            assert!(
+                alloc.peak <= header.capacity().saturating_add(256),
+                "{compression:?}: framing peak {} exceeded header cap {} (body len {})",
+                alloc.peak,
+                header.capacity(),
+                body.len()
+            );
+            assert!(alloc.peak < expected_len / 16);
+        }
     }
 }

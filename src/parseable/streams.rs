@@ -87,7 +87,8 @@ use crate::{
     storage::{
         StreamType,
         field_stats::{
-            FIELD_STATS_RAYON_POOL, FieldStatsAccumulator, MAX_INLINE_FIELD_STATS_BYTES,
+            FIELD_STATS_RAYON_POOL, FieldStatsAccumulator, InlineFieldStats,
+            MAX_INLINE_FIELD_STATS_BYTES, PartialFieldStats,
         },
         object_storage::to_bytes,
         retention::Retention,
@@ -1264,7 +1265,11 @@ fn record_log_pipeline_thread(part_path: &Path, stage: LogPipelineStage) {
 #[derive(Default)]
 struct WrittenParquetArtifacts {
     parquet_metadata: Option<Arc<parquet::file::metadata::ParquetMetaData>>,
+    /// Statistics of the whole file, with the limit they were computed for.
     field_stats: Option<(usize, Vec<crate::storage::field_stats::FieldStat>)>,
+    /// Set instead of `field_stats` when an unclustered log conversion could
+    /// count only some fields exactly; the others are read from the file.
+    partial_field_stats: Option<(usize, PartialFieldStats)>,
 }
 
 /// Time one log conversion spent in each step of its pipeline. The steps
@@ -4384,6 +4389,13 @@ impl Stream {
                 stats,
             );
         }
+        if let Some((max_field_statistics, partial)) = artifacts.partial_field_stats {
+            crate::storage::field_stats::cache_staged_partial_field_stats(
+                &parquet_path,
+                max_field_statistics,
+                partial,
+            );
+        }
         self.retire_conversion_sources(&journal, tenant_id)?;
         if let Some(err) = schema_error {
             return Err(err);
@@ -4581,6 +4593,7 @@ impl Stream {
                 .stats
                 .zip(collect_stats_max)
                 .map(|(stats, max_stats)| (max_stats, stats.finish())),
+            partial_field_stats: None,
         })
     }
 
@@ -4773,7 +4786,6 @@ impl Stream {
                         &plans,
                         max_bytes,
                         stats,
-                        collect_stats_max.map(|max_stats| (self.stream_name.as_str(), max_stats)),
                         streamed_in_flight,
                         part_path,
                     )?;
@@ -4912,14 +4924,23 @@ impl Stream {
             close_ms = timings.close_duration.as_secs_f64() * 1000.0,
             "Log Arrow-to-Parquet phase timings"
         );
+        // Fields that were not counted exactly are read back from the file
+        // when its statistics are published; all of them when none was.
+        let mut field_stats = None;
+        let mut partial_field_stats = None;
+        if let Some((stats, max_stats)) = stats.zip(collect_stats_max) {
+            match stats.finish_inline(MAX_INLINE_FIELD_STATS_BYTES) {
+                Some(InlineFieldStats::Complete(stats)) => field_stats = Some((max_stats, stats)),
+                Some(InlineFieldStats::Partial(partial)) => {
+                    partial_field_stats = Some((max_stats, partial));
+                }
+                None => {}
+            }
+        }
         Ok(WrittenParquetArtifacts {
             parquet_metadata: Some(Arc::new(parquet_metadata)),
-            field_stats: stats.zip(collect_stats_max).and_then(|(stats, max_stats)| {
-                Some((
-                    max_stats,
-                    stats.finish_inline(MAX_INLINE_FIELD_STATS_BYTES)?,
-                ))
-            }),
+            field_stats,
+            partial_field_stats,
         })
     }
 
@@ -5108,6 +5129,7 @@ impl Stream {
         Ok(WrittenParquetArtifacts {
             parquet_metadata: Some(parquet_metadata),
             field_stats: stats_acc.map(|(max_stats, acc)| (max_stats, acc.finish())),
+            partial_field_stats: None,
         })
     }
 
@@ -7615,6 +7637,30 @@ mod log_parquet_pipeline_tests {
         assert!(artifacts.field_stats.is_none());
     }
 
+    /// Checks that the partial statistics of the file at `path`, completed
+    /// from it, are those of a reread of all its columns.
+    fn assert_partial_stats_resolve(
+        artifacts: WrittenParquetArtifacts,
+        stream_name: &str,
+        path: &Path,
+        schema: &Schema,
+    ) {
+        use crate::storage::field_stats::{cache_staged_partial_field_stats, resolve_field_stats};
+
+        assert!(artifacts.field_stats.is_none());
+        let (max_stats, partial) = artifacts.partial_field_stats.unwrap();
+        assert!(!partial.exact.is_empty() && !partial.reread.is_empty());
+        cache_staged_partial_field_stats(path, max_stats, partial);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // The first call takes the cached statistics, the second finds none.
+        let resolve =
+            || runtime.block_on(resolve_field_stats(stream_name, path, schema, max_stats));
+        let resolved = resolve().unwrap();
+        assert_eq!(resolved, resolve().unwrap(), "{}", path.display());
+    }
+
     #[test]
     fn unclustered_stats_match_sequential_or_defer_after_overflow() {
         let dir = TempDir::new().unwrap();
@@ -7652,8 +7698,9 @@ mod log_parquet_pipeline_tests {
                         .unwrap();
                     if rows == 300 {
                         assert_eq!(artifacts.field_stats, Some((5, expected.clone())));
+                        assert!(artifacts.partial_field_stats.is_none());
                     } else {
-                        assert!(artifacts.field_stats.is_none());
+                        assert_partial_stats_resolve(artifacts, "deferred-stats", &path, &schema);
                     }
                 });
                 let workers: Vec<_> = threads
@@ -8655,9 +8702,9 @@ mod log_parquet_pipeline_tests {
         }
 
         /// Statistics counted by every range and merged are those of all
-        /// rows counted in order, and are dropped where those would be.
+        /// rows counted in order, or partial where those would be.
         #[test]
-        fn streamed_field_stats_match_sequential_or_drop() {
+        fn streamed_field_stats_match_sequential_or_defer() {
             let dir = TempDir::new().unwrap();
             // 3 files x 4 batches x 70 rows: fewer distinct values than are
             // tracked exactly. 3 x 4 x 120: more timestamps than that.
@@ -8709,8 +8756,14 @@ mod log_parquet_pipeline_tests {
                                 Some((5, expected.clone())),
                                 "{write_path:?}"
                             );
+                            assert!(artifacts.partial_field_stats.is_none());
                         } else {
-                            assert!(artifacts.field_stats.is_none(), "{write_path:?}");
+                            assert_partial_stats_resolve(
+                                artifacts,
+                                "streamed-stats",
+                                &path,
+                                &schema,
+                            );
                         }
                     });
                     assert!(

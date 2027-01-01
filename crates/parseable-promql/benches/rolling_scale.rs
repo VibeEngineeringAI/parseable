@@ -14,7 +14,7 @@ use parseable_promql::{
     partition::{ScanPlan, ScanReply},
     shard::{SeriesShard, ShardReply, merge},
 };
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Write};
 use std::time::Instant;
 
 #[global_allocator]
@@ -33,8 +33,16 @@ impl Write for Scratch {
 
 impl Spill for Scratch {
     fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        self.0.seek(io::SeekFrom::Start(offset))?;
-        self.0.read_exact(dst)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(&self.0, dst, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek};
+            self.0.seek(io::SeekFrom::Start(offset))?;
+            self.0.read_exact(dst)
+        }
     }
 }
 

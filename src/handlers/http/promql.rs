@@ -13,7 +13,7 @@ mod cache;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hasher;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2232,8 +2232,16 @@ impl Write for QuerySpill {
 
 impl promql::Spill for QuerySpill {
     fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        self.reader.seek(io::SeekFrom::Start(offset))?;
-        self.reader.read_exact(dst)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(&self.reader, dst, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek};
+            self.reader.seek(io::SeekFrom::Start(offset))?;
+            self.reader.read_exact(dst)
+        }
     }
 }
 
