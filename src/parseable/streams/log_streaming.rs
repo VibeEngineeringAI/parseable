@@ -406,8 +406,8 @@ pub(super) struct StreamedLogEncoder<'a> {
     /// Whether each batch's columns are written in parallel: when there are
     /// fewer row groups than threads to encode them.
     pub(super) column_parallel: bool,
-    /// Stream name and limit of the inline statistics, if collected.
-    pub(super) stats: Option<(&'a str, usize)>,
+    /// The inline statistics each range starts from, if collected.
+    pub(super) stats: Option<&'a FieldStatsAccumulator>,
     /// Set once the statistics are dropped, so no worker counts more.
     pub(super) stats_dropped: &'a AtomicBool,
     pub(super) part_path: &'a Path,
@@ -645,9 +645,7 @@ impl StreamedLogEncoder<'_> {
         let mut stats = self
             .stats
             .filter(|_| !self.stats_dropped.load(Ordering::Relaxed))
-            .map(|(stream_name, max_stats)| {
-                FieldStatsAccumulator::new(stream_name, self.schema.as_ref(), max_stats)
-            });
+            .map(FieldStatsAccumulator::for_range);
         let mut open = None;
         let mut encoded = Vec::new();
         let mut next_index = first_index;
@@ -712,7 +710,8 @@ impl StreamedLogEncoder<'_> {
 }
 
 /// Merges the statistics of a range into those of the ranges before it.
-/// Either being dropped drops the result.
+/// Fields left to the reread by either are left to it by the result; either
+/// being dropped, with no field left, drops the result.
 pub(super) fn merge_range_stats(
     total: Option<FieldStatsAccumulator>,
     range: Option<FieldStatsAccumulator>,
@@ -733,7 +732,6 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
     plans: &[StreamedLogPlan],
     max_bytes: Option<usize>,
     stats: Option<FieldStatsAccumulator>,
-    stats_config: Option<(&str, usize)>,
     in_flight: usize,
     part_path: &Path,
 ) -> Result<
@@ -754,6 +752,7 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
     }
     let field_order = log_field_encode_order(schema);
     let stats_dropped = AtomicBool::new(stats.is_none());
+    let range_stats = stats.as_ref().map(FieldStatsAccumulator::for_range);
     let encoder = StreamedLogEncoder {
         factory: &factory,
         schema,
@@ -766,7 +765,7 @@ pub(super) fn write_streamed_log_parquet<W: Write + Send>(
         // With a row group for every thread, row groups alone keep the pool
         // busy; with fewer, each one writes its columns in parallel too.
         column_parallel: plans.len() < rayon::current_num_threads(),
-        stats: stats_config.filter(|_| stats.is_some()),
+        stats: range_stats.as_ref(),
         stats_dropped: &stats_dropped,
         part_path,
     };

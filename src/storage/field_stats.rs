@@ -75,6 +75,7 @@ use chrono::Utc;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -87,7 +88,8 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::{Debug, Write as _};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
@@ -166,10 +168,11 @@ const MAX_STAGED_FIELD_STATS_CACHE_ENTRIES: usize = 4096;
 const STAGED_FIELD_STATS_CACHE_TTL: Duration = Duration::from_secs(900);
 
 /// Approximate bytes of tracked distinct values an inline
-/// [`FieldStatsAccumulator`] may retain for one converted file. A conversion
-/// whose accumulator grows past it (or whose counts become approximate, see
-/// [`FieldStatsAccumulator::exceeds_inline_budget`]) drops the accumulator
-/// and leaves the statistics to the post-write reread of the Parquet file.
+/// [`FieldStatsAccumulator`] may retain for one converted file. An unclustered
+/// log conversion leaves the fields that do not fit, or that have too many
+/// distinct values to count exactly, to a reread of just their columns (see
+/// [`PartialFieldStats`]). A clustered one drops the whole accumulator (see
+/// [`FieldStatsAccumulator::exceeds_inline_budget`]) and rereads every column.
 /// It also bounds the size of one entry in the staged statistics cache.
 pub const MAX_INLINE_FIELD_STATS_BYTES: usize = 16 * 1024 * 1024;
 
@@ -182,9 +185,58 @@ const MAX_STAGED_FIELD_STATS_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const TRACKED_VALUE_OVERHEAD_BYTES: usize =
     std::mem::size_of::<String>() + std::mem::size_of::<i64>() + 8;
 
+/// Statistics of a converted file of which some fields were not counted
+/// exactly while it was written. They are not the statistics of the file until
+/// the columns in `reread` have been counted from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartialFieldStats {
+    /// Final statistics of the fields counted exactly, in schema order.
+    pub(crate) exact: Vec<FieldStat>,
+    /// Names of the fields to count from the written file.
+    pub(crate) reread: Vec<String>,
+}
+
+impl PartialFieldStats {
+    /// Heap bytes held, including unused capacity.
+    fn bytes(&self) -> usize {
+        field_stats_bytes(&self.exact)
+            + self.reread.capacity() * size_of::<String>()
+            + self.reread.iter().map(String::capacity).sum::<usize>()
+    }
+
+    /// The fields of `schema` that are left to count from the file.
+    fn reread_schema(&self, schema: &Schema) -> Schema {
+        let reread: HashSet<&str> = self.reread.iter().map(String::as_str).collect();
+        Schema::new(
+            schema
+                .fields()
+                .iter()
+                .filter(|field| reread.contains(field.name().as_str()))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// What an unclustered log conversion counted while writing its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InlineFieldStats {
+    Complete(Vec<FieldStat>),
+    Partial(PartialFieldStats),
+}
+
+impl InlineFieldStats {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Complete(stats) => field_stats_bytes(stats),
+            Self::Partial(partial) => partial.bytes(),
+        }
+    }
+}
+
 struct CachedFieldStats {
     max_field_statistics: usize,
-    stats: Vec<FieldStat>,
+    stats: InlineFieldStats,
     /// Heap bytes charged for this entry, including its key and headers.
     bytes: usize,
     inserted_at: Instant,
@@ -224,7 +276,7 @@ impl StagedFieldStatsCache {
         &mut self,
         path: &Path,
         max_field_statistics: usize,
-        stats: Vec<FieldStat>,
+        stats: InlineFieldStats,
         bytes: usize,
     ) {
         self.remove(path);
@@ -274,15 +326,53 @@ static STAGED_FIELD_STATS_CACHE: LazyLock<Mutex<StagedFieldStatsCache>> =
 /// reads the file back), and older entries are evicted so that all entries
 /// together stay within `MAX_STAGED_FIELD_STATS_CACHE_BYTES`.
 pub fn cache_staged_field_stats(path: &Path, max_field_statistics: usize, stats: Vec<FieldStat>) {
-    let bytes = field_stats_bytes(&stats);
+    cache_staged_inline_field_stats(
+        path,
+        max_field_statistics,
+        InlineFieldStats::Complete(stats),
+    );
+}
+
+/// Caches the exact part of a staged Parquet file's statistics, within the
+/// bounds of [`cache_staged_field_stats`], so that publication only reads the
+/// remaining columns back from the file.
+pub(crate) fn cache_staged_partial_field_stats(
+    path: &Path,
+    max_field_statistics: usize,
+    partial: PartialFieldStats,
+) {
+    cache_staged_inline_field_stats(
+        path,
+        max_field_statistics,
+        InlineFieldStats::Partial(partial),
+    );
+}
+
+fn cache_staged_inline_field_stats(
+    path: &Path,
+    max_field_statistics: usize,
+    stats: InlineFieldStats,
+) {
+    let bytes = stats.bytes();
     STAGED_FIELD_STATS_CACHE
         .lock()
         .insert(path, max_field_statistics, stats, bytes);
 }
 
 /// Takes and removes cached field statistics for `path` if present, fresh, and computed
-/// with the same `max_field_statistics` bound.
+/// with the same `max_field_statistics` bound. Partial statistics are removed
+/// but not returned: they are not those of the file.
 pub fn take_staged_field_stats(path: &Path, max_field_statistics: usize) -> Option<Vec<FieldStat>> {
+    match take_staged_inline_field_stats(path, max_field_statistics)? {
+        InlineFieldStats::Complete(stats) => Some(stats),
+        InlineFieldStats::Partial(_) => None,
+    }
+}
+
+fn take_staged_inline_field_stats(
+    path: &Path,
+    max_field_statistics: usize,
+) -> Option<InlineFieldStats> {
     let cached = STAGED_FIELD_STATS_CACHE.lock().remove(path)?;
     if cached.inserted_at.elapsed() < STAGED_FIELD_STATS_CACHE_TTL
         && cached.max_field_statistics == max_field_statistics
@@ -622,31 +712,50 @@ async fn ensure_dataset_stats_stream(tenant_id: &Option<String>) -> Result<(), P
     Ok(())
 }
 
-async fn resolve_field_stats(
+/// The statistics of a staged Parquet file for the fields of `schema`: those
+/// cached by its conversion, completed from the file where they are partial,
+/// or else all counted from the file. The result is the same either way.
+pub(crate) async fn resolve_field_stats(
     stream_name: &str,
     parquet_path: &Path,
     schema: &Schema,
     max_field_statistics: usize,
 ) -> Result<Vec<FieldStat>, PostError> {
-    if let Some(cached) = take_staged_field_stats(parquet_path, max_field_statistics) {
-        return Ok(filter_field_stats_for_schema(cached, schema));
-    }
-
-    collect_all_field_stats_from_parquet(stream_name, parquet_path, schema, max_field_statistics)
-        .await
-}
-
-async fn collect_all_field_stats_from_parquet(
-    stream_name: &str,
-    parquet_path: &Path,
-    schema: &Schema,
-    max_field_statistics: usize,
-) -> Result<Vec<FieldStat>, PostError> {
+    let partial = match take_staged_inline_field_stats(parquet_path, max_field_statistics) {
+        Some(InlineFieldStats::Complete(stats)) => {
+            return Ok(filter_field_stats_for_schema(stats, schema));
+        }
+        Some(InlineFieldStats::Partial(partial)) => Some(partial),
+        None => None,
+    };
     let stream_name = stream_name.to_string();
     let parquet_path = parquet_path.to_path_buf();
     let schema = schema.clone();
 
     tokio::task::spawn_blocking(move || {
+        if let Some(partial) = partial {
+            let reread = partial.reread_schema(&schema);
+            let mut stats = partial.exact;
+            if reread.fields().is_empty() {
+                return Ok(filter_field_stats_for_schema(stats, &schema));
+            }
+            match collect_field_stats_with_batch_size(
+                &stream_name,
+                &parquet_path,
+                &reread,
+                max_field_statistics,
+                FIELD_STATS_BATCH_ROWS,
+                true,
+            ) {
+                Ok(other) => {
+                    stats.extend(other);
+                    return Ok(filter_field_stats_for_schema(stats, &schema));
+                }
+                // Never combine whole-file counts with a subset of decoded rows.
+                // A full reread skips the same damaged batches for every column.
+                Err(e) => warn!(path = %parquet_path.display(), error = %e, "Retrying field statistics with a full read"),
+            }
+        }
         collect_all_field_stats_from_parquet_blocking(
             &stream_name,
             &parquet_path,
@@ -663,11 +772,15 @@ async fn collect_all_field_stats_from_parquet(
 pub struct FieldStatsAccumulator {
     max_field_statistics: usize,
     field_counts: Vec<(String, FieldCountState)>,
+    /// For each field, whether an accumulator of this conversion deferred it
+    /// to the reread. Shared by the accumulators of all its ranges, so that
+    /// none goes on counting a field another one already gave up on.
+    deferred: Arc<[AtomicBool]>,
 }
 
 impl FieldStatsAccumulator {
     pub fn new(stream_name: &str, schema: &Schema, max_field_statistics: usize) -> Self {
-        let field_counts = schema
+        let field_counts: Vec<_> = schema
             .fields()
             .iter()
             .map(|field| {
@@ -678,9 +791,37 @@ impl FieldStatsAccumulator {
                 )
             })
             .collect();
+        let deferred = field_counts
+            .iter()
+            .map(|_| AtomicBool::new(false))
+            .collect();
         Self {
             max_field_statistics,
             field_counts,
+            deferred,
+        }
+    }
+
+    /// An empty accumulator that counts other rows of the same conversion, to
+    /// be merged with `merge_inline`.
+    pub(crate) fn for_range(&self) -> Self {
+        Self {
+            max_field_statistics: self.max_field_statistics,
+            field_counts: self
+                .field_counts
+                .iter()
+                .map(|(name, state)| {
+                    (
+                        name.clone(),
+                        FieldCountState::new(
+                            state.stream_name.clone(),
+                            name.clone(),
+                            self.max_field_statistics,
+                        ),
+                    )
+                })
+                .collect(),
+            deferred: Arc::clone(&self.deferred),
         }
     }
 
@@ -688,49 +829,102 @@ impl FieldStatsAccumulator {
         self.update_fields(batch, false);
     }
 
-    /// A conversion can discard this accumulator at the first overflow. Do not
-    /// build a numeric sketch or format its keys just to discard the result.
+    /// Counts `batch` exactly. A field with more distinct values than it
+    /// tracks is deferred to the reread, without building a numeric sketch or
+    /// formatting its keys just to discard them; then so are the largest
+    /// fields until the rest retain at most `max_bytes`. Returns `None` once
+    /// every field is deferred.
     pub(crate) fn update_inline(mut self, batch: &RecordBatch, max_bytes: usize) -> Option<Self> {
-        (self.update_fields(batch, true) && !self.exceeds_inline_budget(max_bytes)).then_some(self)
+        self.update_fields(batch, true);
+        self.within_inline_budget(max_bytes)
     }
 
     /// Adds the counts of `other`, an accumulator for the same schema that
-    /// counted other rows of the same conversion with `update_inline`. Both
-    /// are exact, so the counts do not depend on the order rows are counted
-    /// in and the result is what one accumulator counting the rows of both
-    /// would hold. Returns `None` where that accumulator's `update_inline`
-    /// would have: when a field has more distinct values than it tracks
-    /// exactly, or when the counts retain more than `max_bytes`.
+    /// counted other rows of the same conversion with `update_inline`. Counts
+    /// of fields exact in both do not depend on the order rows are counted
+    /// in, so the result is what one accumulator counting the rows of both
+    /// would hold. A field deferred by either, or with more distinct values
+    /// together than are tracked exactly, is deferred, and so are the largest
+    /// fields over `max_bytes`. Returns `None` once every field is deferred.
     pub(crate) fn merge_inline(mut self, other: Self, max_bytes: usize) -> Option<Self> {
-        if self.is_approximate()
-            || other.is_approximate()
-            || self.field_counts.len() != other.field_counts.len()
-        {
+        if self.field_counts.len() != other.field_counts.len() {
             return None;
         }
-        for ((name, total), (other_name, state)) in
-            self.field_counts.iter_mut().zip(other.field_counts)
+        for (((name, total), (other_name, state)), deferred) in self
+            .field_counts
+            .iter_mut()
+            .zip(other.field_counts)
+            .zip(self.deferred.iter())
         {
-            if *name != other_name || !total.merge_exact(state) {
+            if *name != other_name {
                 return None;
             }
+            if !total.is_exact() || !state.is_exact() || !total.merge_exact(state) {
+                total.defer(deferred);
+            }
         }
-        (!self.exceeds_inline_budget(max_bytes)).then_some(self)
+        self.within_inline_budget(max_bytes)
     }
 
-    fn update_fields(&mut self, batch: &RecordBatch, exact_only: bool) -> bool {
-        if batch.num_rows() == 0 {
-            return true;
+    /// Defers the largest fields until the others retain at most `max_bytes`.
+    /// Returns `None` when that leaves none.
+    fn within_inline_budget(mut self, max_bytes: usize) -> Option<Self> {
+        let mut retained = self.retained_bytes();
+        if retained > max_bytes {
+            // Rank once on overflow. Repeatedly scanning for a maximum is
+            // quadratic when many columns exceed the budget together.
+            let mut fields: Vec<_> = self
+                .field_counts
+                .iter_mut()
+                .zip(self.deferred.iter())
+                .filter(|((_, state), _)| state.retained_bytes > 0)
+                .collect();
+            fields.sort_unstable_by_key(|((_, state), _)| state.retained_bytes);
+            for ((_, state), flag) in fields.into_iter().rev() {
+                retained = retained.saturating_sub(state.retained_bytes);
+                state.defer(flag);
+                if retained <= max_bytes {
+                    break;
+                }
+            }
         }
+        let all_deferred =
+            !self.field_counts.is_empty() && self.field_counts.iter().all(|(_, s)| s.deferred);
+        (!all_deferred).then_some(self)
+    }
+
+    /// Counts `batch`. With `exact_only`, fields that cannot be counted
+    /// exactly are deferred while the others are still counted.
+    fn update_fields(&mut self, batch: &RecordBatch, exact_only: bool) {
+        if batch.num_rows() == 0 {
+            return;
+        }
+        let Self {
+            field_counts,
+            deferred,
+            ..
+        } = self;
+        let deferred: &[AtomicBool] = deferred;
         run_in_field_stats_pool(|| {
-            self.field_counts
+            field_counts
                 .par_iter_mut()
-                .map_init(BatchScratch::default, |scratch, (name, total)| {
-                    batch.column_by_name(name).is_none_or(|array| {
-                        accumulate_array_chunks(total, array.as_ref(), scratch, exact_only)
-                    })
-                })
-                .all(|keep| keep)
+                .zip(deferred.par_iter())
+                .for_each_init(
+                    BatchScratch::default,
+                    |scratch, ((name, total), deferred)| {
+                        // Relaxed: the flag only saves work. A range that
+                        // misses it counts rows the merge then discards.
+                        if exact_only && (!total.is_exact() || deferred.load(Ordering::Relaxed)) {
+                            total.defer(deferred);
+                            return;
+                        }
+                        if let Some(array) = batch.column_by_name(name)
+                            && !accumulate_array_chunks(total, array.as_ref(), scratch, exact_only)
+                        {
+                            total.defer(deferred);
+                        }
+                    },
+                );
         })
     }
 
@@ -760,41 +954,62 @@ impl FieldStatsAccumulator {
         self.is_approximate() || self.retained_bytes() > max_bytes
     }
 
+    /// The statistics of all fields. Counts collected with `update_inline`
+    /// are finished with `finish_inline`, which reports deferred fields.
     pub fn finish(self) -> Vec<FieldStat> {
-        self.into_field_stats().collect()
-    }
-
-    /// Display strings (especially subnormal floats) can exceed the size of
-    /// the native table. Bound the result as it is built, using the cache's
-    /// own accounting, so an oversized result goes straight to the reread.
-    pub(crate) fn finish_inline(self, max_bytes: usize) -> Option<Vec<FieldStat>> {
-        let mut stats = Vec::new();
-        let mut value_bytes = 0;
-        for stat in self.into_field_stats() {
-            value_bytes += field_stat_value_bytes(&stat);
-            stats.push(stat);
-            if value_bytes + stats.capacity() * size_of::<FieldStat>() > max_bytes {
-                return None;
-            }
-        }
-        Some(stats)
-    }
-
-    fn into_field_stats(self) -> impl Iterator<Item = FieldStat> {
+        debug_assert!(self.field_counts.iter().all(|(_, state)| !state.deferred));
         let max_field_statistics = self.max_field_statistics;
         self.field_counts
             .into_iter()
-            .filter_map(move |(field_name, state)| {
-                if state.total_count == 0 {
-                    return None;
-                }
-                Some(FieldStat {
-                    field_name,
-                    count: state.total_count,
-                    distinct_count: state.distinct_count(),
-                    distinct_stats: state.into_distinct_stats(max_field_statistics),
-                })
-            })
+            .filter_map(|(name, state)| state.into_field_stat(name, max_field_statistics))
+            .collect()
+    }
+
+    /// The exact statistics counted inline, with the fields left to reread.
+    ///
+    /// Display strings (especially subnormal floats) can exceed the size of
+    /// the native table. Bound the result as it is built, using the cache's
+    /// own accounting: fields that do not fit in `max_bytes` are reread too.
+    /// Returns `None` when no field is left.
+    pub(crate) fn finish_inline(self, max_bytes: usize) -> Option<InlineFieldStats> {
+        let max_field_statistics = self.max_field_statistics;
+        let counted = self
+            .field_counts
+            .iter()
+            .filter(|(_, state)| state.total_count > 0)
+            .count();
+        let mut exact = Vec::with_capacity(counted);
+        let mut bytes = counted * size_of::<FieldStat>();
+        let mut reread = Vec::new();
+        for (field_name, state) in self.field_counts {
+            if state.deferred {
+                reread.push(field_name);
+                continue;
+            }
+            let Some(stat) = state.into_field_stat(field_name, max_field_statistics) else {
+                continue;
+            };
+            let value_bytes = field_stat_value_bytes(&stat);
+            if bytes + value_bytes > max_bytes {
+                reread.push(stat.field_name);
+            } else {
+                bytes += value_bytes;
+                exact.push(stat);
+            }
+        }
+        if reread.is_empty() {
+            return Some(InlineFieldStats::Complete(exact));
+        }
+        // The names of the reread fields count against the budget as well.
+        let mut names = reread.iter().map(String::capacity).sum::<usize>();
+        while bytes + names + reread.capacity() * size_of::<String>() > max_bytes {
+            let field = exact.pop()?;
+            bytes -= field_stat_value_bytes(&field);
+            names += field.field_name.capacity();
+            reread.push(field.field_name);
+        }
+        let partial = PartialFieldStats { exact, reread };
+        (!partial.exact.is_empty()).then_some(InlineFieldStats::Partial(partial))
     }
 }
 
@@ -829,6 +1044,7 @@ fn collect_all_field_stats_from_parquet_blocking(
         schema,
         max_field_statistics,
         FIELD_STATS_BATCH_ROWS,
+        false,
     )
 }
 
@@ -838,6 +1054,7 @@ fn collect_field_stats_with_batch_size(
     schema: &Schema,
     max_field_statistics: usize,
     batch_rows: usize,
+    projected: bool,
 ) -> Result<Vec<FieldStat>, PostError> {
     let file = File::open(parquet_path).map_err(|e| {
         PostError::Invalid(anyhow::anyhow!(
@@ -845,8 +1062,25 @@ fn collect_field_stats_with_batch_size(
             e
         ))
     })?;
-    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;
+    let builder = if projected {
+        let counted: HashSet<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let projection = ProjectionMask::roots(
+            builder.parquet_schema(),
+            builder
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| counted.contains(field.name().as_str()))
+                .map(|(root, _)| root),
+        );
+        builder.with_projection(projection)
+    } else {
+        builder
+    };
+    let mut reader = builder
         .with_batch_size(batch_rows)
         .build()
         .map_err(|e| PostError::Invalid(anyhow::anyhow!(e)))?;
@@ -855,6 +1089,7 @@ fn collect_field_stats_with_batch_size(
     for batch in &mut reader {
         let batch = match batch {
             Ok(batch) => batch,
+            Err(e) if projected => return Err(PostError::Invalid(anyhow::anyhow!(e))),
             Err(e) => {
                 warn!(
                     "Skipping undecodable parquet batch while calculating field stats for {}: {}",
@@ -1268,6 +1503,9 @@ fn accumulate_array_chunks<'a>(
                     } else {
                         accumulate_str_chunk(total, scratch, chunk_len, |i| arr.value(offset + i));
                     }
+                    if exact_only && total.hll.is_some() {
+                        return false;
+                    }
                 }
                 return !exact_only || total.hll.is_none();
             }
@@ -1289,6 +1527,9 @@ fn accumulate_array_chunks<'a>(
                     } else {
                         accumulate_str_chunk(total, scratch, chunk_len, |i| arr.value(offset + i));
                     }
+                    if exact_only && total.hll.is_some() {
+                        return false;
+                    }
                 }
                 return !exact_only || total.hll.is_none();
             }
@@ -1307,6 +1548,9 @@ fn accumulate_array_chunks<'a>(
     for offset in (0..len).step_by(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD) {
         let chunk_len = (len - offset).min(MIN_TRACKED_DISTINCT_VALUES_PER_FIELD);
         accumulate_generic_chunk(total, scratch, array, offset, chunk_len);
+        if exact_only && total.hll.is_some() {
+            return false;
+        }
     }
     !exact_only || total.hll.is_none()
 }
@@ -1393,6 +1637,8 @@ struct FieldCountState {
     log_cardinality_cap: bool,
     /// Approximate heap bytes of the active candidate table and its labels.
     retained_bytes: usize,
+    /// Left to the reread of the written file; no counts are kept.
+    deferred: bool,
 }
 
 impl FieldCountState {
@@ -1422,7 +1668,26 @@ impl FieldCountState {
             min_count_hint: i64::MAX,
             log_cardinality_cap,
             retained_bytes: 0,
+            deferred: false,
         }
+    }
+
+    /// Whether every distinct value seen is counted.
+    fn is_exact(&self) -> bool {
+        !self.deferred && self.hll.is_none()
+    }
+
+    /// Releases the counts and leaves the field to the reread, here and, by
+    /// setting `shared`, in the other accumulators of the conversion.
+    fn defer(&mut self, shared: &AtomicBool) {
+        shared.store(true, Ordering::Relaxed);
+        self.deferred = true;
+        self.total_count = 0;
+        self.counts = FxHashMap::default();
+        self.native = None;
+        self.hll = None;
+        self.min_count_hint = i64::MAX;
+        self.retained_bytes = 0;
     }
 
     fn use_native(&mut self, kind: NativeKind) -> bool {
@@ -1676,6 +1941,16 @@ impl FieldCountState {
         } else {
             tracked
         }
+    }
+
+    /// `None` when the field was in no counted batch.
+    fn into_field_stat(self, field_name: String, max_field_statistics: usize) -> Option<FieldStat> {
+        (self.total_count != 0).then(|| FieldStat {
+            field_name,
+            count: self.total_count,
+            distinct_count: self.distinct_count(),
+            distinct_stats: self.into_distinct_stats(max_field_statistics),
+        })
     }
 
     fn into_distinct_stats(self, max_field_statistics: usize) -> Vec<DistinctStat> {
@@ -2998,7 +3273,7 @@ mod tests {
     #[test]
     fn staged_cache_charges_capacity_and_evicts_the_oldest_entry() {
         use super::{
-            MAX_INLINE_FIELD_STATS_BYTES, MAX_STAGED_FIELD_STATS_CACHE_BYTES,
+            InlineFieldStats, MAX_INLINE_FIELD_STATS_BYTES, MAX_STAGED_FIELD_STATS_CACHE_BYTES,
             StagedFieldStatsCache, field_stats_bytes,
         };
         use std::path::Path;
@@ -3025,7 +3300,7 @@ mod tests {
             let stats =
                 Vec::with_capacity((MAX_INLINE_FIELD_STATS_BYTES - 1024) / size_of::<FieldStat>());
             let bytes = field_stats_bytes(&stats);
-            cache.insert(Path::new(key), 50, stats, bytes);
+            cache.insert(Path::new(key), 50, InlineFieldStats::Complete(stats), bytes);
             assert!(cache.bytes <= MAX_STAGED_FIELD_STATS_CACHE_BYTES);
         }
         assert!(cache.remove(Path::new("a")).is_none());
@@ -3177,9 +3452,10 @@ mod tests {
         for rows in [1024, 8192, 32768, 65536] {
             let started = Instant::now();
             for _ in 0..3 {
-                let stats =
-                    super::collect_field_stats_with_batch_size("bench", &path, &schema, 50, rows)
-                        .unwrap();
+                let stats = super::collect_field_stats_with_batch_size(
+                    "bench", &path, &schema, 50, rows, false,
+                )
+                .unwrap();
                 assert_eq!(stats.len(), HIGH_CARD_FIELDS + LOW_CARD_FIELDS);
             }
             println!(
@@ -3630,7 +3906,7 @@ mod tests {
 
     #[test]
     fn native_numeric_counts_and_hll_match_legacy_display_bytes() {
-        use super::{FieldStatsAccumulator, HyperLogLog, format_arrow_value};
+        use super::{FieldStatsAccumulator, HyperLogLog, InlineFieldStats, format_arrow_value};
         use arrow_array::{Float32Array, UInt64Array};
 
         let schema = Arc::new(Schema::new(vec![
@@ -3716,7 +3992,21 @@ mod tests {
             new().update_inline(&batches[0], bytes).unwrap().finish(),
             exact
         );
-        assert!(new().update_inline(&batches[0], bytes - 1).is_none());
+        // Over the budget, only the largest field is left to the reread.
+        let Some(InlineFieldStats::Partial(partial)) = new()
+            .update_inline(&batches[0], bytes - 1)
+            .unwrap()
+            .finish_inline(usize::MAX)
+        else {
+            panic!("one field is over the budget");
+        };
+        assert_eq!(partial.reread.len(), 1);
+        let kept: Vec<_> = exact
+            .iter()
+            .filter(|stat| stat.field_name != partial.reread[0])
+            .cloned()
+            .collect();
+        assert_eq!(partial.exact, kept);
         assert!(new().update_inline(&batch, usize::MAX).is_none());
 
         acc.update(&batches[1]);
@@ -3735,7 +4025,7 @@ mod tests {
 
     #[test]
     fn inline_budget_includes_final_float_display_strings() {
-        use super::{FieldStatsAccumulator, field_stats_bytes};
+        use super::FieldStatsAccumulator;
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, false)]));
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -3751,10 +4041,279 @@ mod tests {
         };
         let native_bytes = collect().retained_bytes();
         let exact = collect().finish_inline(usize::MAX).unwrap();
-        let bytes = field_stats_bytes(&exact);
+        let bytes = exact.bytes();
         assert!(bytes > native_bytes);
         assert_eq!(collect().finish_inline(bytes).unwrap(), exact);
         assert!(collect().finish_inline(bytes - 1).is_none());
+    }
+
+    /// Rows `range` of a file with columns of few and of many distinct values,
+    /// strings, numbers and a nested type among both.
+    fn mixed_cardinality_batch(range: std::ops::Range<i64>) -> RecordBatch {
+        use arrow_array::{ArrayRef, types::Int64Type};
+        let list = |values: Vec<i64>| {
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                values
+                    .into_iter()
+                    .map(|v| (v % 5 != 0).then(|| vec![Some(v), None])),
+            )) as ArrayRef
+        };
+        let rows = || range.clone();
+        RecordBatch::try_from_iter_with_nullable([
+            (
+                "level",
+                Arc::new(StringArray::from_iter(
+                    rows().map(|i| [Some("info"), Some("warn"), None][i as usize % 3]),
+                )) as ArrayRef,
+                true,
+            ),
+            (
+                // Repeated values among unique ones, so that the approximate
+                // top values depend on the order and chunks they arrive in.
+                "trace",
+                Arc::new(StringArray::from_iter_values(rows().map(|i| {
+                    if i % 3 == 0 {
+                        format!("hot-{}", i % 21)
+                    } else {
+                        format!("trace-{i}")
+                    }
+                }))) as ArrayRef,
+                true,
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from_iter(
+                    rows().map(|i| (i % 7 != 0).then_some(200 + i % 4)),
+                )) as ArrayRef,
+                true,
+            ),
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(
+                    rows().map(|i| if i % 4 == 0 { i % 40 } else { i }),
+                )) as ArrayRef,
+                true,
+            ),
+            ("tags", list(rows().map(|i| i % 11).collect()), true),
+            ("spans", list(rows().collect()), true),
+            (
+                "latency",
+                Arc::new(Float64Array::from_iter_values(
+                    rows().map(|i| (i % 13) as f64 * 0.5),
+                )) as ArrayRef,
+                true,
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn partial_stats_resolve_to_those_of_a_full_reread() {
+        use super::{
+            FieldStatsAccumulator, InlineFieldStats, MAX_INLINE_FIELD_STATS_BYTES,
+            cache_staged_partial_field_stats, resolve_field_stats, take_staged_field_stats,
+        };
+
+        let batches = [
+            mixed_cardinality_batch(0..900),
+            mixed_cardinality_batch(900..3100),
+            mixed_cardinality_batch(3100..4000),
+        ];
+        let schema = batches[0].schema();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("partial.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1300))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            schema.clone(),
+            Some(props),
+        )
+        .unwrap();
+        for batch in &batches {
+            writer.write(batch).unwrap();
+        }
+        writer.close().unwrap();
+
+        // The schema at publication is in another order, has a field the
+        // file lacks, and lacks an exact and a reread field of the file.
+        let field = |name: &str| schema.field_with_name(name).unwrap().clone();
+        let published = Schema::new(vec![
+            field("id"),
+            field("status"),
+            Field::new("missing_in_file", DataType::Utf8, true),
+            field("trace"),
+            field("level"),
+        ]);
+        for max_field_statistics in [0, 5, 50] {
+            let collect = || {
+                batches
+                    .iter()
+                    .try_fold(
+                        FieldStatsAccumulator::new("logs", &schema, max_field_statistics),
+                        |acc, batch| acc.update_inline(batch, MAX_INLINE_FIELD_STATS_BYTES),
+                    )
+                    .unwrap()
+                    .finish_inline(MAX_INLINE_FIELD_STATS_BYTES)
+                    .unwrap()
+            };
+            let InlineFieldStats::Partial(partial) = collect() else {
+                panic!("some fields have too many distinct values");
+            };
+            assert_eq!(partial.reread, ["trace", "id", "spans"]);
+            for (schema, fields_in_file) in [(schema.as_ref(), 7), (&published, 4)] {
+                cache_staged_partial_field_stats(&path, max_field_statistics, partial.clone());
+                let resolved = resolve_field_stats("logs", &path, schema, max_field_statistics)
+                    .await
+                    .unwrap();
+                // The cached entry is consumed: this one rereads every column.
+                let full = resolve_field_stats("logs", &path, schema, max_field_statistics)
+                    .await
+                    .unwrap();
+                assert_eq!(resolved, full);
+                assert_eq!(full.len(), fields_in_file);
+            }
+
+            // Partial statistics are never handed out as those of the file.
+            cache_staged_partial_field_stats(&path, max_field_statistics, partial.clone());
+            assert_eq!(take_staged_field_stats(&path, max_field_statistics), None);
+
+            // Without a reread field to publish, the file is not opened.
+            let absent = dir.path().join("absent.parquet");
+            cache_staged_partial_field_stats(&absent, max_field_statistics, partial.clone());
+            let level = Schema::new(vec![field("level")]);
+            let resolved = resolve_field_stats("logs", &absent, &level, max_field_statistics)
+                .await
+                .unwrap();
+            assert_eq!(resolved, partial.exact[..1]);
+        }
+    }
+
+    #[test]
+    fn projected_reread_does_not_skip_corrupt_batches() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let batch = mixed_cardinality_batch(0..2048);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("damaged.parquet");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        let (offset, _) = metadata.row_group(0).column(1).byte_range();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0; 32]).unwrap();
+        let schema = batch.schema().project(&[1]).unwrap();
+        assert!(
+            super::collect_field_stats_with_batch_size(
+                "logs",
+                &path,
+                &schema,
+                50,
+                super::FIELD_STATS_BATCH_ROWS,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn inline_ranges_merge_like_one_accumulator() {
+        use super::{FieldStatsAccumulator, InlineFieldStats};
+
+        let schema = mixed_cardinality_batch(0..1).schema();
+        // At 600 rows every field stays exact; at 2,400 some overflow, though
+        // no range of 300 rows does by itself.
+        for rows in [600, 2400] {
+            let total = FieldStatsAccumulator::new("ranges", &schema, 5);
+            let sequential = FieldStatsAccumulator::new("ranges", &schema, 5)
+                .update_inline(&mixed_cardinality_batch(0..rows), usize::MAX)
+                .unwrap()
+                .finish_inline(usize::MAX)
+                .unwrap();
+            let ranges: Vec<_> = (0..rows / 300)
+                .map(|range| {
+                    let batch = mixed_cardinality_batch(range * 300..(range + 1) * 300);
+                    let range = total.for_range().update_inline(&batch, usize::MAX).unwrap();
+                    assert!(range.field_counts.iter().all(|(_, state)| state.is_exact()));
+                    range
+                })
+                .collect();
+            let merged = ranges
+                .into_iter()
+                .rev()
+                .try_fold(total, |total, range| total.merge_inline(range, usize::MAX))
+                .unwrap();
+
+            // Ranges counted after a field is deferred do not count it.
+            let next = merged
+                .for_range()
+                .update_inline(&mixed_cardinality_batch(0..10), usize::MAX)
+                .unwrap();
+            let deferred: Vec<_> = next
+                .field_counts
+                .iter()
+                .filter(|(_, state)| state.deferred)
+                .map(|(name, _)| name.clone())
+                .collect();
+            let merged = merged.finish_inline(usize::MAX).unwrap();
+            assert_eq!(merged, sequential, "{rows} rows");
+            match merged {
+                InlineFieldStats::Complete(_) => {
+                    assert_eq!(rows, 600);
+                    assert!(deferred.is_empty());
+                }
+                InlineFieldStats::Partial(partial) => {
+                    assert_eq!(rows, 2400);
+                    assert_eq!(partial.reread, ["trace", "id", "spans"]);
+                    assert_eq!(partial.reread, deferred);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_budget_defers_the_largest_fields() {
+        use super::{FieldStatsAccumulator, InlineFieldStats};
+        use arrow_array::ArrayRef;
+
+        let text = |len: usize| {
+            Arc::new(StringArray::from_iter_values(
+                (0..100).map(|i| format!("{i:0len$}")),
+            )) as ArrayRef
+        };
+        let batch =
+            RecordBatch::try_from_iter([("a", text(10)), ("body", text(4000)), ("c", text(20))])
+                .unwrap();
+        let schema = batch.schema();
+        let budget = 100_000;
+        let new = || FieldStatsAccumulator::new("budget", &schema, 100);
+        let all = new().update_inline(&batch, usize::MAX).unwrap();
+
+        let updated = new().update_inline(&batch, budget).unwrap();
+        assert!(updated.retained_bytes() <= budget);
+        let merged = new().merge_inline(new().update_inline(&batch, usize::MAX).unwrap(), budget);
+        let expected = updated.finish_inline(budget).unwrap();
+        assert_eq!(merged.unwrap().finish_inline(budget).unwrap(), expected);
+        // Over the budget only once finished, the same field is left out.
+        assert_eq!(all.finish_inline(budget).unwrap(), expected);
+        assert!(expected.bytes() <= budget);
+        let InlineFieldStats::Partial(partial) = expected else {
+            panic!("body is over the budget");
+        };
+        assert_eq!(partial.reread, ["body"]);
+        assert_eq!(partial.exact.len(), 2);
+
+        // The names of reread fields stay within the budget too.
+        let bytes = partial.bytes();
+        let tight = new()
+            .update_inline(&batch, budget)
+            .unwrap()
+            .finish_inline(bytes - 1)
+            .unwrap();
+        assert!(tight.bytes() < bytes);
     }
 
     #[test]

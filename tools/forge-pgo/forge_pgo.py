@@ -15,9 +15,10 @@ and matching Cargo.
          opt-level=3 for peak planning/query throughput.
 
 Pass 1 instruments only the `parseable` binary under whole-program LTO, trains
-on a self-contained local corpus (JSON flat + nested + wide1000 ingest, OTLP
-JSON + protobuf logs/metrics/traces, staging->Parquet conversion, and warm
-Parquet SQL queries), then pass 2 rebuilds ONLY the final `parseable` binary
+on a self-contained local corpus (JSON flat + nested + wide + high-cardinality
+ingest, OTLP JSON + protobuf logs/metrics/traces, staging->Parquet conversion,
+and validated SQL + PromQL range queries over staging and Parquet), then pass 2
+rebuilds ONLY the final `parseable` binary
 with the `.fprof` profiles while reusing every compiled library. Enforces
 `--no-llvm-fallback`, strips symbols post-link, and publishes
 `target/forge-pgo/release/parseable` + `parseable.build.json`.
@@ -34,6 +35,7 @@ import gzip
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -46,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 REPO = Path(__file__).resolve().parents[2]
 PUBLISH_DIR = Path("target") / "forge-pgo" / "release"
@@ -103,6 +106,24 @@ exec "$P_RUSTC" "$@"
 
 MATCHED = re.compile(r"pgo: matched (\d+)/(\d+) fns \((\d+) hot, (\d+) cold, (\d+) mismatched\)")
 AUTH = "Basic " + base64.b64encode(b"bench:bench-local-only").decode()
+
+# Every OTLP metric and trace batch is sent once per wire format. The `wire`
+# attribute keeps the two apart, so queries prove that both decoders ran.
+WIRES = {"json": "application/json", "protobuf": "application/x-protobuf"}
+SCRAPES = 24
+SCRAPE_SECONDS = 15
+COUNTER_SERIES = 16
+COUNTER_RESET = 10
+REGIONS = ("us-central", "us-west", "eu-west", "ap-south")
+HISTOGRAM_SERIES = 4
+HISTOGRAM_BOUNDS = (10.0, 50.0)
+HISTOGRAM_STEP = (2, 6, 2)
+TRACE_BATCHES = 8
+TRACE_SPANS = 48
+# One 64-character value per row overflows the 256 KiB Parquet dictionary limit
+# (5120 rows * 68 bytes), which takes the writer's plain-encoding fallback.
+CARD_BATCHES = 8
+CARD_ROWS = 640
 
 
 def build_flags(
@@ -264,11 +285,17 @@ def _f64(field_num: int, value: int) -> bytes:
     return _varint((field_num << 3) | 1) + struct.pack("<Q", value)
 
 
+def _dbl(field_num: int, value: float) -> bytes:
+    return _varint((field_num << 3) | 1) + struct.pack("<d", value)
+
+
 def _kv_pb(key: str, value) -> bytes:
     if isinstance(value, bool):
         av = _vi(2, 1 if value else 0)
     elif isinstance(value, int):
         av = _vi(3, value)
+    elif isinstance(value, float):
+        av = _dbl(4, value)
     else:
         av = _ld(1, str(value).encode())
     return _ld(1, key.encode()) + _ld(2, av)
@@ -279,6 +306,8 @@ def _kv_json(key: str, value) -> dict:
         av = {"boolValue": value}
     elif isinstance(value, int):
         av = {"intValue": str(value)}
+    elif isinstance(value, float):
+        av = {"doubleValue": value}
     else:
         av = {"stringValue": str(value)}
     return {"key": key, "value": av}
@@ -317,6 +346,292 @@ def make_otlp_logs(rows: int, ts_ns: int) -> tuple[bytes, bytes]:
         separators=(",", ":"),
     ).encode()
     return pb, js
+
+
+def _otlp_envelope(signal: str, items_pb: list[bytes], items_js: list[dict]) -> dict[str, bytes]:
+    """Wrap encoded metrics or spans in one resource and scope, per wire format."""
+    group, item = {"metrics": ("Metrics", "metrics"), "traces": ("Spans", "spans")}[signal]
+    resource = [("service.name", "forge-pgo"), ("service.instance.id", "pgo-1")]
+    res_pb = b"".join(_ld(1, _kv_pb(k, v)) for k, v in resource)
+    scope_pb = _ld(1, _ld(1, b"forge.pgo")) + b"".join(_ld(2, i) for i in items_pb)
+    js = {
+        f"resource{group}": [
+            {
+                "resource": {"attributes": [_kv_json(k, v) for k, v in resource]},
+                f"scope{group}": [{"scope": {"name": "forge.pgo"}, item: items_js}],
+            }
+        ]
+    }
+    return {
+        "json": json.dumps(js, separators=(",", ":")).encode(),
+        "protobuf": _ld(1, _ld(1, res_pb) + _ld(2, scope_pb)),
+    }
+
+
+def make_otlp_metrics(scrape: int, base_ns: int, wire: str) -> bytes:
+    """One scrape of a counter (integer), a gauge (double) and a classic histogram.
+
+    Counters grow by a constant step and half of them reset once, so every full
+    rate window has an exact value (see `promql_expectations`).
+    """
+    start = base_ns - SCRAPE_SECONDS * 1_000_000_000
+    ts = base_ns + scrape * SCRAPE_SECONDS * 1_000_000_000
+    times_pb = _f64(2, start) + _f64(3, ts)
+    times_js = {"startTimeUnixNano": str(start), "timeUnixNano": str(ts)}
+    counter_pb, counter_js, gauge_pb, gauge_js, hist_pb, hist_js = [], [], [], [], [], []
+
+    for i in range(COUNTER_SERIES):
+        region = i % len(REGIONS)
+        attrs = [("wire", wire), ("region", REGIONS[region]), ("series", f"s{i:02d}")]
+        attrs_pb = b"".join(_ld(7, _kv_pb(k, v)) for k, v in attrs)
+        attrs_js = [_kv_json(k, v) for k, v in attrs]
+        reset = i >= COUNTER_SERIES // 2 and scrape >= COUNTER_RESET
+        steps = scrape + 1 - (COUNTER_RESET if reset else 0)
+        total = steps * (region + 1) * SCRAPE_SECONDS
+        depth = scrape + i + 0.5
+        counter_pb.append(_ld(1, times_pb + _f64(6, total) + attrs_pb))
+        # Parseable's decoder takes `asInt` as a JSON number, not a decimal string.
+        counter_js.append({**times_js, "asInt": total, "attributes": attrs_js})
+        gauge_pb.append(_ld(1, times_pb + _dbl(4, depth) + attrs_pb))
+        gauge_js.append({**times_js, "asDouble": depth, "attributes": attrs_js})
+
+    for i in range(HISTOGRAM_SERIES):
+        attrs = [("wire", wire), ("replica", f"r{i}")]
+        buckets = [n * (scrape + 1) for n in HISTOGRAM_STEP]
+        count, total_ms = sum(buckets), 350.0 * (scrape + 1)
+        hist_pb.append(
+            _ld(
+                1,
+                times_pb
+                + _f64(4, count)
+                + _dbl(5, total_ms)
+                + _ld(6, struct.pack(f"<{len(buckets)}Q", *buckets))
+                + _ld(7, struct.pack(f"<{len(HISTOGRAM_BOUNDS)}d", *HISTOGRAM_BOUNDS))
+                + b"".join(_ld(9, _kv_pb(k, v)) for k, v in attrs),
+            )
+        )
+        hist_js.append(
+            {
+                **times_js,
+                "count": str(count),
+                "sum": total_ms,
+                "bucketCounts": [str(n) for n in buckets],
+                "explicitBounds": list(HISTOGRAM_BOUNDS),
+                "attributes": [_kv_json(k, v) for k, v in attrs],
+            }
+        )
+
+    # Aggregation temporality 2 is cumulative, the only one PromQL accepts.
+    metrics_pb = [
+        _ld(1, b"pgo_requests_total") + _ld(3, b"1") + _ld(7, b"".join(counter_pb) + _vi(2, 2) + _vi(3, 1)),
+        _ld(1, b"pgo_queue_depth") + _ld(3, b"1") + _ld(5, b"".join(gauge_pb)),
+        _ld(1, b"pgo_latency_ms") + _ld(3, b"ms") + _ld(9, b"".join(hist_pb) + _vi(2, 2)),
+    ]
+    metrics_js = [
+        {
+            "name": "pgo_requests_total",
+            "unit": "1",
+            "sum": {"dataPoints": counter_js, "aggregationTemporality": 2, "isMonotonic": True},
+        },
+        {"name": "pgo_queue_depth", "unit": "1", "gauge": {"dataPoints": gauge_js}},
+        {
+            "name": "pgo_latency_ms",
+            "unit": "ms",
+            "histogram": {"dataPoints": hist_js, "aggregationTemporality": 2},
+        },
+    ]
+    return _otlp_envelope("metrics", metrics_pb, metrics_js)[wire]
+
+
+def make_otlp_traces(batch: int, base_ns: int, wire: str) -> bytes:
+    """Four-span traces: a root plus three children, the last one failed.
+
+    A span is stored as one row, or as one row per event and link when it has any.
+    The failed span has one of each, so it takes two rows.
+    """
+    spans_pb, spans_js = [], []
+    for i in range(TRACE_SPANS):
+        role = i % 4
+        first = batch * TRACE_SPANS + i - role + 1
+        trace_id = hashlib.sha256(f"{wire}-trace-{first}".encode()).digest()[:16]
+        span_id = (first + role).to_bytes(8, "big")
+        parent = first.to_bytes(8, "big") if role else b""
+        start = base_ns + (first + role) * 1_000_000
+        end = start + (12 - role) * 1_000_000
+        name = ("POST /checkout", "SELECT orders", "cache.get", "payment.charge")[role]
+        kind, status = (3 if role else 2), (2 if role == 3 else 1)
+        attrs = [
+            ("wire", wire),
+            ("http.response.status_code", 503 if role == 3 else 200),
+            ("cache.hit", role == 2),
+            ("sample.ratio", 0.25),
+            ("order.id", f"order-{first:06d}"),
+        ]
+        span_pb = _ld(1, trace_id) + _ld(2, span_id)
+        span_js = {"traceId": trace_id.hex(), "spanId": span_id.hex()}
+        if role:
+            span_pb += _ld(4, parent)
+            span_js["parentSpanId"] = parent.hex()
+        span_pb += _ld(5, name.encode()) + _vi(6, kind) + _f64(7, start) + _f64(8, end)
+        span_pb += b"".join(_ld(9, _kv_pb(k, v)) for k, v in attrs)
+        span_js.update(
+            name=name,
+            kind=kind,
+            startTimeUnixNano=str(start),
+            endTimeUnixNano=str(end),
+            attributes=[_kv_json(k, v) for k, v in attrs],
+        )
+        if role == 3:
+            event = ("exception.message", "card declined")
+            link = ("link.reason", "retry")
+            span_pb += _ld(11, _f64(1, start + 1_000_000) + _ld(2, b"exception") + _ld(3, _kv_pb(*event)))
+            span_pb += _ld(13, _ld(1, trace_id) + _ld(2, parent) + _ld(4, _kv_pb(*link)))
+            span_js["events"] = [
+                {
+                    "timeUnixNano": str(start + 1_000_000),
+                    "name": "exception",
+                    "attributes": [_kv_json(*event)],
+                }
+            ]
+            span_js["links"] = [
+                {"traceId": trace_id.hex(), "spanId": parent.hex(), "attributes": [_kv_json(*link)]}
+            ]
+        span_pb += _ld(15, _vi(3, status))
+        span_js["status"] = {"code": status}
+        spans_pb.append(span_pb)
+        spans_js.append(span_js)
+    return _otlp_envelope("traces", spans_pb, spans_js)[wire]
+
+
+def card_id(kind: str, row: int) -> str:
+    return hashlib.sha256(f"{kind}-{row}".encode()).hexdigest()
+
+
+def make_card_logs(batch: int) -> bytes:
+    """Logs whose identifiers never repeat, across batches as well as within one."""
+    return json.dumps(
+        [
+            {
+                "row_id": row,
+                "service": ("checkout", "payments", "search")[row % 3],
+                "request_id": card_id("request", row),
+                "trace_id": card_id("trace", row)[:32],
+                "user": f"user-{row * 7919 % 100_003:06d}",
+                "path": f"/api/v1/orders/{row}/items/{row * 31 % 997}",
+                "duration_ms": row / 8,
+                "message": f"request {card_id('request', row)[:12]} handled in {row / 8} ms",
+            }
+            for row in range(batch * CARD_ROWS, (batch + 1) * CARD_ROWS)
+        ],
+        separators=(",", ":"),
+    ).encode()
+
+
+def sql_expectations() -> list[tuple[str, list[dict]]]:
+    card_rows = CARD_BATCHES * CARD_ROWS
+    probe = card_rows // 2 + 7
+    spans = TRACE_BATCHES * TRACE_SPANS
+    points = SCRAPES * (2 * COUNTER_SERIES + HISTOGRAM_SERIES)
+    return [
+        (
+            "SELECT COUNT(*) AS n, COUNT(DISTINCT request_id) AS ids FROM pgocard",
+            [{"n": card_rows, "ids": card_rows}],
+        ),
+        (f"SELECT row_id FROM pgocard WHERE request_id = '{card_id('request', probe)}'", [{"row_id": probe}]),
+        (
+            # The failed span of each trace adds a row for its link.
+            "SELECT wire, COUNT(*) AS n, COUNT(DISTINCT span_trace_id) AS ids FROM pgotraces "
+            "GROUP BY wire ORDER BY wire",
+            [{"wire": w, "n": spans + spans // 4, "ids": spans // 4} for w in WIRES],
+        ),
+        (
+            "SELECT wire, COUNT(*) AS n FROM pgotraces WHERE span_status_code = 2 AND event_name = 'exception' "
+            "GROUP BY wire ORDER BY wire",
+            [{"wire": w, "n": spans // 4} for w in WIRES],
+        ),
+        (
+            "SELECT wire, COUNT(*) AS n FROM pgometrics WHERE metric_name <> 'target_info' "
+            "GROUP BY wire ORDER BY wire",
+            [{"wire": w, "n": points} for w in WIRES],
+        ),
+    ]
+
+
+def promql_expectations() -> list[tuple[str, dict[tuple, list[float]]]]:
+    """PromQL queries with the value of every series at each step from scrape 4 on."""
+    steps = range(4, SCRAPES)
+    series_per_region = COUNTER_SERIES // len(REGIONS)
+    # The median is the third of the six observations in the 10..50 bucket.
+    low, high = HISTOGRAM_BOUNDS
+    rank = sum(HISTOGRAM_STEP) / 2 - HISTOGRAM_STEP[0]
+    median = low + (high - low) * rank / HISTOGRAM_STEP[1]
+    return [
+        (
+            # Resets are corrected and each window is covered by four scrapes, so
+            # the rate of one series is its step over the scrape interval.
+            'sum by (region, wire) (rate(pgo_requests_total{job="forge-pgo"}[1m]))',
+            {
+                (("region", region), ("wire", wire)): [float(series_per_region * (i + 1))] * len(steps)
+                for i, region in enumerate(REGIONS)
+                for wire in WIRES
+            },
+        ),
+        (
+            "max by (wire) (pgo_queue_depth)",
+            {(("wire", wire),): [step + COUNTER_SERIES - 0.5 for step in steps] for wire in WIRES},
+        ),
+        (
+            "histogram_quantile(0.5, sum by (le, wire) (rate(pgo_latency_ms_bucket[1m])))",
+            {(("wire", wire),): [median] * len(steps) for wire in WIRES},
+        ),
+    ]
+
+
+def await_result(label: str, fetch, matches):
+    """Return the first matching result. Freshly ingested rows may take a moment to show."""
+    deadline = time.monotonic() + 30
+    while True:
+        result = fetch()
+        if matches(result):
+            return result
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Unexpected training result for {label}: {json.dumps(result)[:800]}")
+        time.sleep(0.25)
+
+
+def run_promql(port: int, base_ns: int) -> int:
+    """Run the range queries over the metrics corpus and check every sample."""
+    base = base_ns // 1_000_000_000
+    times = [base + step * SCRAPE_SECONDS for step in range(4, SCRAPES)]
+    headers = {"X-P-Stream": "pgometrics", "Content-Type": "application/x-www-form-urlencoded"}
+    total = 0
+    for query, expected in promql_expectations():
+        body = urllib.parse.urlencode(
+            {"query": query, "start": times[0], "end": times[-1], "step": f"{SCRAPE_SECONDS}s"}
+        ).encode()
+
+        def matches(reply) -> bool:
+            data = reply.get("data", {})
+            if reply.get("status") != "success" or data.get("resultType") != "matrix":
+                return False
+            rows = {tuple(sorted(row["metric"].items())): row.get("values", []) for row in data["result"]}
+            return (
+                len(data["result"]) == len(expected)
+                and rows.keys() == expected.keys()
+                and all(
+                    [ts for ts, _ in rows[key]] == times
+                    and all(math.isclose(float(v), want, rel_tol=1e-9) for (_, v), want in zip(rows[key], values))
+                    for key, values in expected.items()
+                )
+            )
+
+        await_result(
+            query,
+            lambda: json.loads(http_req(port, "POST", "/prometheus/api/v1/query_range", body, headers)),
+            matches,
+        )
+        total += len(expected) * len(times)
+    return total
 
 
 def run_training_corpus(binary: Path, train_dir: Path, profiles_dir: Path | None) -> dict:
@@ -409,6 +724,9 @@ def run_training_corpus(binary: Path, train_dir: Path, profiles_dir: Path | None
     ).encode()
     otlp_pb, otlp_js = make_otlp_logs(50, time.time_ns() - 60_000_000_000)
     otlp_js_gz = gzip.compress(otlp_js)
+    # Whole seconds, with the last scrape about four minutes old: inside the SQL
+    # window and PromQL's default ingest delay for both phases.
+    metrics_ns = (int(time.time()) // SCRAPE_SECONDS * SCRAPE_SECONDS - 600) * 1_000_000_000
 
     def run_queries(port: int) -> int:
         queries = [
@@ -426,6 +744,14 @@ def run_training_corpus(binary: Path, train_dir: Path, profiles_dir: Path | None
             if not rows:
                 raise RuntimeError(f"Empty training query result for: {sql}")
             total += len(rows)
+        for sql, expected in sql_expectations():
+            body = json.dumps({"query": sql, "startTime": "2h", "endTime": "now+2m"}).encode()
+            await_result(
+                sql,
+                lambda: json.loads(http_req(port, "POST", "/api/v1/query", body)),
+                lambda rows: rows == expected,
+            )
+            total += len(expected)
         return total
 
     # Phase 1: ingest + staging queries + SIGTERM flush to Parquet
@@ -453,25 +779,50 @@ def run_training_corpus(binary: Path, train_dir: Path, profiles_dir: Path | None
                 8,
             ),
         ]
+        jobs += [("/api/v1/ingest", make_card_logs(b), {"X-P-Stream": "pgocard"}, 1) for b in range(CARD_BATCHES)]
+        for signal_name, make, batches in (
+            ("metrics", make_otlp_metrics, SCRAPES),
+            ("traces", make_otlp_traces, TRACE_BATCHES),
+        ):
+            for wire, content_type in WIRES.items():
+                for batch in range(batches):
+                    payload = make(batch, metrics_ns, wire)
+                    headers = {"X-P-Stream": f"pgo{signal_name}", "Content-Type": content_type}
+                    if batch % 4 == 0:
+                        payload = gzip.compress(payload, mtime=0)
+                        headers["Content-Encoding"] = "gzip"
+                    jobs.append((f"/v1/{signal_name}", payload, headers, 1))
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             for fut in [pool.submit(post_batch, j) for j in jobs]:
                 fut.result()
         staging_q = run_queries(port)
+        staging_promql = run_promql(port, metrics_ns)
     finally:
         stop(proc, logf, "phase1")
 
     parquet_files = list(data_dir.rglob("*.parquet"))
     if not parquet_files:
         raise RuntimeError(f"Expected Parquet files after SIGTERM flush under {data_dir}")
+    converted = {part for p in parquet_files for part in p.relative_to(data_dir).parts}
+    missing = {"pgocard", "pgometrics", "pgotraces"} - converted
+    if missing:
+        raise RuntimeError(f"No Parquet files for {sorted(missing)} under {data_dir}")
 
     # Phase 2: restart & query Parquet
     proc, port, logf = start("phase2")
     try:
         parquet_q = run_queries(port)
+        parquet_promql = run_promql(port, metrics_ns)
     finally:
         stop(proc, logf, "phase2")
 
-    return {"parquet_files": len(parquet_files), "staging_query_rows": staging_q, "parquet_query_rows": parquet_q}
+    return {
+        "parquet_files": len(parquet_files),
+        "staging_query_rows": staging_q,
+        "parquet_query_rows": parquet_q,
+        "staging_promql_samples": staging_promql,
+        "parquet_promql_samples": parquet_promql,
+    }
 
 
 def git_revision() -> str:

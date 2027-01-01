@@ -1149,83 +1149,107 @@ pub async fn setup_otel_stream(
     dataset_tags: Vec<DatasetTag>,
     dataset_labels: Vec<String>,
 ) -> Result<(String, LogSource, LogSourceEntry, Option<String>), PostError> {
+    let (stream_name, log_source, time_partition) = prepare_otel_stream(
+        req,
+        log_source,
+        known_fields,
+        telemetry_type,
+        dataset_tags,
+        dataset_labels,
+    )
+    .await?;
+    let entry = otel_source_entry(&log_source, known_fields);
+    Ok((stream_name, log_source, entry, time_partition))
+}
+
+fn otel_source_entry(source: &LogSource, fields: &[&str]) -> LogSourceEntry {
+    LogSourceEntry::new(
+        source.clone(),
+        fields.iter().map(|&s| s.to_owned()).collect(),
+    )
+}
+
+// The HTTP handlers need no owned copy of the known fields. Build one only
+// when creating a stream or persisting a new format or field.
+async fn prepare_otel_stream(
+    req: &HttpRequest,
+    log_source: LogSource,
+    known_fields: &[&str],
+    telemetry_type: TelemetryType,
+    dataset_tags: Vec<DatasetTag>,
+    dataset_labels: Vec<String>,
+) -> Result<(String, LogSource, Option<String>), PostError> {
     let Some(stream_name) = optional_header_str(req.headers(), STREAM_NAME_HEADER_KEY)? else {
         return Err(PostError::Header(ParseHeaderError::MissingStreamName));
     };
-
     let stream_name = stream_name.to_owned();
-
-    let log_source_entry = LogSourceEntry::new(
-        log_source.clone(),
-        known_fields.iter().map(|&s| s.to_string()).collect(),
-    );
-
     let tenant_id = get_tenant_id_from_request(req)?;
-    // The OTLP endpoints authorize `Action::Ingest` against the header stream,
-    // and `check_auth` matches any stream-scoped permission against internal
-    // streams, so refuse them here exactly like the `/api/v1/ingest` and
-    // `/api/v1/logstream/{name}` handlers do. One stream lookup answers this
-    // directly instead of locking every stream of the tenant to list the
-    // internal stream names.
-    if is_internal_stream(&stream_name, &tenant_id) {
-        return Err(PostError::InternalStream(stream_name));
-    }
-    let (stream, _existed) = PARSEABLE
-        .ensure_stream_with(
-            &stream_name,
-            StreamType::UserDefined,
-            None,
-            vec![log_source_entry.clone()],
-            telemetry_type,
-            &tenant_id,
-            // The caller's tags, and those the request names in its header
-            || {
-                let mut tags = dataset_tags;
-                for tag in dataset_tags_from_headers(req.headers(), &log_source)? {
-                    if !tags.contains(&tag) {
-                        tags.push(tag);
+    let stream = if let Ok(stream) = PARSEABLE.get_stream(&stream_name, &tenant_id) {
+        stream
+    } else {
+        PARSEABLE
+            .ensure_stream_with(
+                &stream_name,
+                StreamType::UserDefined,
+                None,
+                vec![otel_source_entry(&log_source, known_fields)],
+                telemetry_type,
+                &tenant_id,
+                || {
+                    let mut tags = dataset_tags;
+                    for tag in dataset_tags_from_headers(req.headers(), &log_source)? {
+                        if !tags.contains(&tag) {
+                            tags.push(tag);
+                        }
                     }
-                }
-                Ok(tags)
-            },
-            dataset_labels,
-        )
-        .await?;
-    // Validate stream compatibility under a single metadata read lock (no clones).
-    let time_partition = {
-        let metadata = stream.metadata.read().expect(crate::LOCK_EXPECT);
-        match log_source {
-            LogSource::OtelLogs => {
-                // For logs, reject if stream is metrics or traces
-                metadata
-                    .log_source
-                    .iter()
-                    .find(|&stream_log_source_entry| {
-                        stream_log_source_entry.log_source_format != LogSource::OtelTraces
-                            && stream_log_source_entry.log_source_format != LogSource::OtelMetrics
-                    })
-                    .ok_or(PostError::IncorrectLogFormat(stream_name.clone()))?;
-            }
-            LogSource::OtelMetrics | LogSource::OtelTraces => {
-                // For metrics/traces, only allow same type
-                metadata
-                    .log_source
-                    .iter()
-                    .find(|&stream_log_source_entry| {
-                        stream_log_source_entry.log_source_format == log_source
-                    })
-                    .ok_or(PostError::IncorrectLogFormat(stream_name.clone()))?;
-            }
-            _ => {}
-        }
-        metadata.time_partition.clone()
+                    Ok(tags)
+                },
+                dataset_labels,
+            )
+            .await?
+            .0
     };
-
-    PARSEABLE
-        .add_update_log_source_on_stream(&stream, log_source_entry.clone(), &tenant_id)
-        .await?;
-
-    Ok((stream_name, log_source, log_source_entry, time_partition))
+    let (time_partition, needs_update) = {
+        let metadata = stream.metadata.read().expect(crate::LOCK_EXPECT);
+        // Stream-scoped permissions also match internal streams. Refuse
+        // them even if the stream appeared during concurrent creation.
+        if metadata.stream_type == StreamType::Internal {
+            return Err(PostError::InternalStream(stream_name));
+        }
+        let existing = metadata
+            .log_source
+            .iter()
+            .find(|entry| entry.log_source_format == log_source);
+        let compatible = match log_source {
+            LogSource::OtelLogs => metadata.log_source.iter().any(|entry| {
+                !matches!(
+                    entry.log_source_format,
+                    LogSource::OtelTraces | LogSource::OtelMetrics
+                )
+            }),
+            LogSource::OtelMetrics | LogSource::OtelTraces => existing.is_some(),
+            _ => true,
+        };
+        if !compatible {
+            return Err(PostError::IncorrectLogFormat(stream_name));
+        }
+        let needs_update = existing.is_none_or(|entry| {
+            known_fields
+                .iter()
+                .any(|&field| !entry.fields.contains(field))
+        });
+        (metadata.time_partition.clone(), needs_update)
+    };
+    if needs_update {
+        PARSEABLE
+            .add_update_log_source_on_stream(
+                &stream,
+                otel_source_entry(&log_source, known_fields),
+                &tenant_id,
+            )
+            .await?;
+    }
+    Ok((stream_name, log_source, time_partition))
 }
 
 // Handler for POST /v1/logs to ingest OTEL logs
@@ -1236,7 +1260,7 @@ pub async fn handle_otel_logs_ingestion(
     body: BoundedBytes,
 ) -> Result<HttpResponse, PostError> {
     let body = body.0;
-    let (stream_name, log_source, ..) = setup_otel_stream(
+    let (stream_name, log_source, ..) = prepare_otel_stream(
         &req,
         LogSource::OtelLogs,
         &OTEL_LOG_KNOWN_FIELD_LIST,
@@ -1264,7 +1288,7 @@ pub async fn handle_otel_metrics_ingestion(
     body: BoundedBytes,
 ) -> Result<HttpResponse, PostError> {
     let body = body.0;
-    let (stream_name, log_source, ..) = setup_otel_stream(
+    let (stream_name, log_source, ..) = prepare_otel_stream(
         &req,
         LogSource::OtelMetrics,
         &OTEL_METRICS_KNOWN_FIELD_LIST,
@@ -1298,7 +1322,7 @@ pub async fn handle_otel_traces_ingestion(
     body: BoundedBytes,
 ) -> Result<HttpResponse, PostError> {
     let body = body.0;
-    let (stream_name, log_source, ..) = setup_otel_stream(
+    let (stream_name, log_source, ..) = prepare_otel_stream(
         &req,
         LogSource::OtelTraces,
         &OTEL_TRACES_KNOWN_FIELD_LIST,
@@ -2465,7 +2489,7 @@ mod otel_internal_stream_tests {
     }
 
     /// `POST /v1/logs`, `/v1/metrics` and `/v1/traces` all stage their writes
-    /// through `setup_otel_stream`, which must refuse internal streams exactly
+    /// through `prepare_otel_stream`, which must refuse internal streams exactly
     /// like the `/api/v1/ingest` and `/api/v1/logstream/{name}` handlers do.
     #[tokio::test]
     async fn otel_ingestion_rejects_internal_streams() {
@@ -2781,6 +2805,30 @@ mod dataset_tag_tests {
             // Refused before the stream is created
             assert_eq!(stream_tags(&stream), None, "{signal}");
         }
+    }
+
+    #[tokio::test]
+    async fn existing_otel_stream_borrows_known_fields() {
+        use futures::FutureExt;
+
+        crate::parseable::install_default_test_parseable();
+        let stream = new_stream_name("knownfields");
+        let request = otel_request(&stream, None);
+        let prepare = || {
+            prepare_otel_stream(
+                &request,
+                LogSource::OtelMetrics,
+                &OTEL_METRICS_KNOWN_FIELD_LIST,
+                TelemetryType::Metrics,
+                vec![],
+                vec![],
+            )
+        };
+        prepare().await.unwrap();
+        let (result, allocated) = crate::test_alloc::measure(|| prepare().now_or_never());
+        let (name, _, _) = result.expect("no metadata write on repeat").unwrap();
+        assert_eq!(name, stream);
+        assert!(allocated.peak <= 256, "known fields copied: {allocated:?}");
     }
 
     /// Two first requests for one stream: the one that does not get to create

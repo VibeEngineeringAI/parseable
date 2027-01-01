@@ -102,6 +102,7 @@ impl RollingInput {
 
     /// Series IDs are dense in order of first appearance. The producer owns
     /// the unique label dictionary and charges it to this same budget.
+    #[inline]
     pub fn push(
         &mut self,
         id: usize,
@@ -115,37 +116,52 @@ impl RollingInput {
         if self.rows == MAX_ROLLING_SAMPLES {
             return Err(limit("rolling sample limit exceeded"));
         }
+        if let Some(series) = self.series.get_mut(id)
+            && series.samples.len() < series.samples.capacity()
+        {
+            series.samples.push(sample);
+            self.rows += 1;
+            return Ok(());
+        }
+        self.push_growing(id, sample, budget)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_growing(
+        &mut self,
+        id: usize,
+        sample: Sample,
+        budget: &mut ExecutionBudget,
+    ) -> Result<(), PromqlError> {
         if id == self.series.len() {
             budget.charge_state(size_of::<SeriesBuffer>())?;
             self.series.push(SeriesBuffer::default());
         }
         let samples = &self.series[id].samples;
-        if samples.len() == samples.capacity() {
-            let growth = samples.len().max(4) * size_of::<Sample>();
-            if self.buffered > 0
-                && (self.buffered + growth > self.buffer_limit
-                    || growth + BLOCK > budget.remaining())
-            {
-                // Stable series cardinality can reuse the same allocations
-                // across runs. Release them for new series or memory pressure.
-                // A skew change can leave one tiny vector forcing short
-                // runs. Rebalance when less than half the capacity was used.
-                let occupied = self.rows * RECORD - self.spilled as usize;
-                let reuse = !samples.is_empty()
-                    && occupied >= self.buffered / 2
-                    && budget.remaining() > BLOCK + self.series.len() * size_of::<Run>() + growth;
-                self.flush(budget, reuse)?;
-            }
-            let samples = &mut self.series[id].samples;
-            if samples.capacity() == samples.len() {
-                let extra = samples.len().max(4);
-                let bytes = extra * size_of::<Sample>();
-                budget.charge_state(bytes)?;
-                samples.reserve_exact(extra);
-                self.buffered += bytes;
-            }
+        let growth = samples.len().max(4) * size_of::<Sample>();
+        if self.buffered > 0
+            && (self.buffered + growth > self.buffer_limit || growth + BLOCK > budget.remaining())
+        {
+            // Stable series cardinality can reuse the same allocations
+            // across runs. Release them for new series or memory pressure.
+            // A skew change can leave one tiny vector forcing short
+            // runs. Rebalance when less than half the capacity was used.
+            let occupied = self.rows * RECORD - self.spilled as usize;
+            let reuse = !samples.is_empty()
+                && occupied >= self.buffered / 2
+                && budget.remaining() > BLOCK + self.series.len() * size_of::<Run>() + growth;
+            self.flush(budget, reuse)?;
         }
-        self.series[id].samples.push(sample);
+        let samples = &mut self.series[id].samples;
+        if samples.capacity() == samples.len() {
+            let extra = samples.len().max(4);
+            let bytes = extra * size_of::<Sample>();
+            budget.charge_state(bytes)?;
+            samples.reserve_exact(extra);
+            self.buffered += bytes;
+        }
+        samples.push(sample);
         self.rows += 1;
         Ok(())
     }
@@ -263,27 +279,37 @@ impl RollingInput {
             cursors[i].refill(file)?;
             queue.push(Reverse((cursors[i].time(), i)));
         }
-        while let Some(Reverse((timestamp_ms, i))) = queue.pop() {
+        while let Some(Reverse((mut timestamp_ms, i))) = queue.pop() {
             let cursor = &mut cursors[i];
-            let value = f64::from_le_bytes(
-                cursor.block[cursor.pos + 8..cursor.pos + RECORD]
-                    .try_into()
-                    .unwrap(),
-            );
-            visit(
-                Sample {
-                    timestamp_ms,
-                    value,
-                },
-                budget,
-            )?;
-            cursor.pos += RECORD;
-            cursor.run.remaining -= 1;
-            if cursor.run.remaining > 0 {
+            // Other runs cannot advance while this one wins. Keep the same
+            // run-index tie break as the heap, including across refills.
+            let next = queue.peek().map_or((i64::MAX, usize::MAX), |key| key.0);
+            loop {
+                let value = f64::from_le_bytes(
+                    cursor.block[cursor.pos + 8..cursor.pos + RECORD]
+                        .try_into()
+                        .unwrap(),
+                );
+                visit(
+                    Sample {
+                        timestamp_ms,
+                        value,
+                    },
+                    budget,
+                )?;
+                cursor.pos += RECORD;
+                cursor.run.remaining -= 1;
+                if cursor.run.remaining == 0 {
+                    break;
+                }
                 if cursor.pos == BLOCK {
                     cursor.refill(file)?;
                 }
-                queue.push(Reverse((cursor.time(), i)));
+                timestamp_ms = cursor.time();
+                if (timestamp_ms, i) > next {
+                    queue.push(Reverse((timestamp_ms, i)));
+                    break;
+                }
             }
         }
         budget.release(scratch + run_capacity * size_of::<Run>())
@@ -657,6 +683,55 @@ mod tests {
             assert_eq!(rows[0].samples.len(), n as usize / 2);
             assert_eq!(reads.get(), n as usize * RECORD);
             assert!(budget.peak_state_bytes() < 2 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn drain_merges_alternating_and_tied_runs_in_run_order_across_refills() {
+        // Bit r places a timestamp in run r: solo winners, pairs, and full ties.
+        const RUNS_AT: [u8; 8] = [0b111, 0b001, 0b010, 0b100, 0b011, 0b110, 0b101, 0b001];
+        let sample = |i: usize, run: usize| Sample {
+            timestamp_ms: i as i64 - 1800,
+            value: match (i / 8 % 2, run) {
+                (0, 1) => -0.0,
+                (0, _) => 0.0,
+                _ => (run * 10_000 + i) as f64,
+            },
+        };
+        // Run 0 also wins a long streak that refills while the others wait.
+        let has = |i: usize, run: usize| match i {
+            800..2000 => run == 0,
+            _ => RUNS_AT[i % 8] & (1 << run) != 0,
+        };
+        let mut input = RollingInput::new(|| Ok(Box::new(Memory::default())));
+        let mut budget = ExecutionBudget::default();
+        for run in 0..3 {
+            let mut pushed = 0;
+            for i in (0..3600).rev().filter(|&i| has(i, run)) {
+                input.push(0, sample(i, run), &mut budget).unwrap();
+                pushed += 1;
+            }
+            assert!(pushed > 2 * BLOCK / RECORD, "each run must refill twice");
+            input.flush(&mut budget, false).unwrap();
+        }
+        input.prepare(1, &mut budget).unwrap();
+
+        let bits = |s: Sample| (s.timestamp_ms, s.value.to_bits());
+        let expected: Vec<_> = (0..3600)
+            .flat_map(|i| (0..3).map(move |run| (i, run)))
+            .filter(|&(i, run)| has(i, run))
+            .map(|(i, run)| bits(sample(i, run)))
+            .collect();
+        let mut got = Vec::new();
+        input
+            .drain_series(0, &mut budget, |s, _| {
+                got.push(bits(s));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(got.len(), expected.len());
+        for (at, (got, expected)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(got, expected, "record {at}");
         }
     }
 
