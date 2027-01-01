@@ -80,9 +80,9 @@ runs:
         if [ -n "${FORGE_VERSION:-}" ]; then
           forge_version="$FORGE_VERSION"
         elif [ "$forge_source" = "fork" ]; then
-          forge_version="v0.2.3-rk2"
+          forge_version="v0.3.0-rk1"
         else
-          forge_version="v0.2.3"
+          forge_version="v0.3.0"
         fi
         host=$(rustc -vV | sed -n 's/^host: //p')
         FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$forge_version" "$host" "$forge_source"

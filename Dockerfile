@@ -40,7 +40,7 @@ ENV NEXT_ASSETS_PATH=/parseable/frontend/dist
 ARG PARSEABLE_TARGET_CPU=portable
 ARG PARSEABLE_BUILD_TOOL=forge
 ARG FORGE_SOURCE=fork
-ARG FORGE_VERSION=v0.2.3-rk2
+ARG FORGE_VERSION=v0.3.0-rk1
 ARG VERGEN_GIT_SHA
 RUN if [ "$PARSEABLE_BUILD_TOOL" = "forge" ]; then \
         host=$(rustc --print host-tuple); \
